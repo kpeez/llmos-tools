@@ -181,7 +181,7 @@ describe("session-start in a cloud session", () => {
     );
   });
 
-  test("a session at the workspace root loads personal memory, not llmos memory", () => {
+  test("a session at the workspace root does not inject vault MEMORY.md", () => {
     const fixture = cloudFixture();
     writeFile(join(fixture.root, "projects", "llmos", "memory", "MEMORY.md"), "- llmos-fact\n");
     writeFile(
@@ -189,8 +189,7 @@ describe("session-start in a cloud session", () => {
       "- personal-fact\n",
     );
     const result = runCloud(fixture);
-    expect(result.stdout).toContain(join(fixture.root, "projects", "personal", "memory"));
-    expect(result.stdout).toContain("- personal-fact");
+    expect(result.stdout).not.toContain("- personal-fact");
     expect(result.stdout).not.toContain("- llmos-fact");
   });
 
@@ -234,9 +233,7 @@ describe("session-start in a cloud session without a search index", () => {
     const result = runCloud(fixture, { PATH: fake.path });
     expect(result.stdout).toContain("search index is building in the background");
     expect(await awaitBuild(fake.marker)).toBe(
-      `qmd collection add ${fixture.root} --name llmos\n` +
-        `qmd collection add ${fixture.root} --name memory --mask projects/*/memory/*.md\n` +
-        "llmos reindex --no-embed\n",
+      `qmd collection add ${fixture.root} --name llmos\nllmos reindex --no-embed\n`,
     );
   });
 

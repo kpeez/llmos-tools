@@ -87,20 +87,54 @@ function setup(): { tmp: string; origin: string; a: Host; clone: (name: string) 
   return { tmp, origin, a: clone("host-a"), clone };
 }
 
-function stop(tmp: string, host: Host, env: Record<string, string> = {}) {
-  return runHook("stop", { session_id: "s" }, tmp, {
-    root: host.vault,
-    env: { ...host.env, ...env },
+const SYNC_MODULE = join(import.meta.dir, "../../src/hooks/sync.ts");
+
+function runSync(
+  fn: "syncOnStart" | "syncOnStop",
+  tmp: string,
+  host: Host,
+  env: Record<string, string>,
+) {
+  const code =
+    fn === "syncOnStart"
+      ? `import { syncOnStart } from ${JSON.stringify(SYNC_MODULE)}; const note = syncOnStart(process.argv[1], process.env); if (note) process.stdout.write(note + "\\n");`
+      : `import { syncOnStop } from ${JSON.stringify(SYNC_MODULE)}; syncOnStop(process.argv[1], process.env);`;
+  const proc = Bun.spawnSync({
+    cmd: [process.execPath, "-e", code, host.vault],
+    cwd: host.vault,
+    env: {
+      PATH: "/usr/bin:/bin",
+      HOME: join(tmp, "home"),
+      ...host.env,
+      ...env,
+    },
+    stdout: "pipe",
+    stderr: "pipe",
   });
+  return {
+    exitCode: proc.exitCode,
+    stdout: proc.stdout.toString(),
+    stderr: proc.stderr.toString(),
+  };
+}
+
+function stop(tmp: string, host: Host, env: Record<string, string> = {}) {
+  return runSync("syncOnStop", tmp, host, env);
 }
 
 function start(tmp: string, host: Host, env: Record<string, string> = {}) {
-  return runHook("session-start", { session_id: "s" }, tmp, {
-    root: host.vault,
-    cwd: host.vault,
-    env: { ...host.env, ...env },
-  });
+  return runSync("syncOnStart", tmp, host, env);
 }
+
+test("session-start and stop hooks no longer pull or push shared memory", () => {
+  const { tmp, origin, a, clone } = setup();
+  const b = clone("host-b");
+  writeFile(join(a.vault, MEMORY), "- seed\n- local-edit\n");
+  const stopRes = runHook("stop", { session_id: "s" }, tmp, { root: a.vault, env: a.env });
+  expect(stopRes.exitCode).toBe(0);
+  expect(git(a.repo, "status", "--porcelain")).toContain(MEMORY);
+  expect(originHead(origin)).toBe(git(b.repo, "rev-parse", "HEAD"));
+});
 
 function noRebase(host: Host): boolean {
   return ["rebase-merge", "rebase-apply"].every(

@@ -8,13 +8,13 @@ import { existsSync } from "node:fs";
 import net from "node:net";
 import { join, resolve } from "node:path";
 import { stateDir } from "./heartbeat.ts";
-import { MEMORY_COLLECTION, qmdLocation } from "./qmd-location.ts";
+import { qmdLocation } from "./qmd-location.ts";
 import { startDetached } from "./run.ts";
 import type { ServiceStatus } from "./service.ts";
 
 export type Env = Record<string, string | undefined>;
 
-export const SERVICE_COLLECTIONS = ["llmos", MEMORY_COLLECTION] as const;
+export const SERVICE_COLLECTIONS = ["llmos"] as const;
 /** A Unix socket path must fit `sockaddr_un` (104 bytes on macOS). */
 export const MAX_SOCKET_PATH = 100;
 

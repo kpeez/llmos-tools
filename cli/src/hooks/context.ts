@@ -205,10 +205,8 @@ function writeContext(root: string, targets: string[]): string {
 
 function memoryWriteContext(): string {
   return (
-    "Shared project memory (projects/<project>/memory/): keep MEMORY.md as a concise " +
-    "index under 200 lines without YAML frontmatter; write topic .md files with YAML " +
-    "frontmatter (`name`, `description`, and `metadata.type`). " +
-    "Do not add durable-vault `categories`, `created`, or `project` properties."
+    "Shared agent memory moved to ecphory; projects/<project>/memory/ is a read-only archive. " +
+    "Use ecphory (or its MCP tools) instead of writing Markdown memory notes."
   );
 }
 

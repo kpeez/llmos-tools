@@ -26,10 +26,6 @@ do not hand-edit it. Each section is the command's `--help` text.
 | `health` | Report vault hygiene: orphans, dead-ends, unresolved wikilinks, schema violations, stale inbox items, overdue jobs, and qmd index gaps. |
 | `list` | Print every note in the vault with its frontmatter and body as JSON. |
 | `mcp` | Serve the llmOS vault tools to an agent over MCP on stdin and stdout. |
-| `memory forget` | Delete one shared memory: its topic note and its MEMORY.md index line. |
-| `memory save` | Save one shared memory: a topic note and its MEMORY.md index line. |
-| `memory scope` | Print which project's shared memory a session uses, and its index path. |
-| `memory search` | Search one project's shared memory notes; semantic by default. |
 | `move` | Move or rename a note via obsidian-cli, rewriting every backlink. |
 | `neighbors` | Print one note's outgoing links, backlinks, and shared-topic siblings. |
 | `read` | Print one note's frontmatter and body as JSON. |
@@ -669,141 +665,6 @@ Example:
   llmos mcp
 ```
 
-## `memory forget`
-
-```text
-Usage: llmos memory forget <name> [--project NAME] [--workspace PATH] [--vault NAME]
-
-Delete one shared memory: its topic note and its MEMORY.md index line.
-
-Use when a memory is wrong or no longer true. Removes `<dir>/<name>.md`
-and its index line; fails when neither exists.
-Updates the qmd keyword index too, as `memory save` does.
-Do NOT use to change a memory -- `memory save` with the same name replaces it.
-
-Arguments:
-  name  The memory's name (its file name without .md).
-
-Options:
-  --project    Vault project folder under projects/ whose memory to use. Wins over --workspace.
-  --workspace  Folder of the session: the vault project of its Git repository, else personal. Default: the current folder.
-  --vault      Must be "llmos". Default: llmos.
-
-Example output:
-  {"path": "projects/llmos-tools/memory/use-uv.md",
-    "index": "projects/llmos-tools/memory/MEMORY.md"}
-
-Example:
-  llmos memory forget use-uv --project llmos-tools
-```
-
-## `memory save`
-
-```text
-Usage: llmos memory save <name> <description> <body> [--type user|feedback|project|reference] [--title TEXT] [--project NAME] [--workspace PATH] [--vault NAME]
-
-Save one shared memory: a topic note and its MEMORY.md index line.
-
-Use when an agent learns a fact that another agent or a later session can
-use: a user preference, a correction, a project constraint, or a pointer to
-an outside resource. Writes `<dir>/<name>.md` with the frontmatter Claude
-Code writes (`name`, `description`, `metadata.node_type: memory`,
-`metadata.type`, `metadata.modified`) and adds or replaces its line in
-`MEMORY.md`. Saving a name again replaces that memory's body and keeps its
-other properties. Fails, and writes nothing, when the index would pass 200
-lines or 25000 bytes, because agents load only that much: merge or
-forget memories first.
-Then updates the qmd keyword index (no model), so `memory search --keyword`
-finds the memory at once. A running llmOS service also embeds it in the
-background; a save never starts the service or loads a model.
-Do NOT use for durable knowledge notes -- those follow the vault's
-authoring.md.
-
-Arguments:
-  name         Lowercase slug of the memory and its file name, such as use-uv.
-  description  One line that says when the memory is relevant.
-  body         The fact; for feedback and project, add **Why:** and **How to apply:**.
-
-Options:
-  --type       user (who the user is), feedback (how to work), project (ongoing work), or reference (a pointer). Default: project.
-  --title      Link text of the index line. Default: the name with spaces.
-  --project    Vault project folder under projects/ whose memory to use. Wins over --workspace.
-  --workspace  Folder of the session: the vault project of its Git repository, else personal. Default: the current folder.
-  --vault      Must be "llmos". Default: llmos.
-
-Example output:
-  {"path": "projects/llmos-tools/memory/use-uv.md",
-    "index": "projects/llmos-tools/memory/MEMORY.md", "created": true}
-
-Example:
-  llmos memory save use-uv "Run Python through uv" "Use uv run, never bare python." --type feedback
-```
-
-## `memory scope`
-
-```text
-Usage: llmos memory scope [--project NAME] [--workspace PATH] [--vault NAME]
-
-Print which project's shared memory a session uses, and its index path.
-
-Use when an agent or plugin must know where shared project memory lives
-before it reads or writes it. A workspace inside a Git repository
-whose name matches a folder under `projects/` uses that project, by the
-session-start hook's rule; any other workspace uses `personal`.
-`index_text` is the index as the session-start hook loads it: at most
-200 lines and 25000 bytes, marked when cut, or null.
-
-Options:
-  --project    Vault project folder under projects/ whose memory to use. Wins over --workspace.
-  --workspace  Folder of the session: the vault project of its Git repository, else personal. Default: the current folder.
-  --vault      Must be "llmos". Default: llmos.
-
-Example output:
-  {"project": "llmos-tools", "dir": "projects/llmos-tools/memory",
-    "index": "projects/llmos-tools/memory/MEMORY.md",
-    "index_path": "/Users/me/vault/projects/llmos-tools/memory/MEMORY.md",
-    "index_text": "# Memory index\n\n- [Use uv](use-uv.md) — ..."}
-
-Example:
-  llmos memory scope --workspace ~/code/llmos-tools
-```
-
-## `memory search`
-
-```text
-Usage: llmos memory search <query> [--keyword] [--limit N] [--project NAME] [--workspace PATH] [--vault NAME]
-
-Search one project's shared memory notes; semantic by default.
-
-Use when an agent needs the memories that match a task and the index lines
-do not settle it. Searches the `memory` qmd collection (the top-level notes
-of every `projects/*/memory/` folder) and keeps the topic notes of the
-scope's memory folder, not the index. While that collection is missing, it
-searches the `llmos` collection instead; `doctor` says how to add it.
-Semantic search needs the embedding model. A running llmOS service
-(`service serve`) has it loaded, so the search takes about 1 s; without
-the service, the first call in a process loads the model. --keyword needs no
-model and finds a saved memory at once. Semantic search finds it after the
-service embeds it in the background, or after `reindex`.
-
-Arguments:
-  query  What to search for.
-
-Options:
-  --keyword    BM25 keyword search instead of vector search.
-  --limit      Maximum number of results. Default: 5.
-  --project    Vault project folder under projects/ whose memory to use. Wins over --workspace.
-  --workspace  Folder of the session: the vault project of its Git repository, else personal. Default: the current folder.
-  --vault      Must be "llmos". Default: llmos.
-
-Example output:
-  [{"path": "projects/llmos-tools/memory/use-uv.md",
-    "title": "use-uv", "score": 0.82, "line": 9, "snippet": "..."}]
-
-Example:
-  llmos memory search "python packaging" --project llmos-tools
-```
-
 ## `move`
 
 ```text
@@ -907,9 +768,6 @@ embedding model when there is work), and `qmd cleanup` (orphaned vectors,
 inactive documents, LLM cache, FTS compaction, vacuum; this step covers
 the whole index) through the qmd SDK. Two embeds never run at once: a
 second one fails while another process holds qmd's embed lock.
-A reindex of `llmos` also scans the `memory` collection when it exists
-("memory" in the report; null otherwise), because memory notes change outside
-`llmos memory` too.
 --no-embed runs only the scan: keyword search is current at once and no
 model loads; "embed" and "cleanup" are null. The plugin's Stop hook runs it
 after a turn when a vault write set the dirty flag, then triggers background
@@ -923,7 +781,6 @@ Options:
 
 Example output:
   {"update": {"indexed": 1, "updated": 2, "unchanged": 890, "removed": 0, "skipped": 0},
-   "memory": {"indexed": 0, "updated": 1, "unchanged": 40, "removed": 0, "skipped": 0},
    "embed": {"docsProcessed": 3, "chunksEmbedded": 9, "errors": 0, "durationMs": 2100},
    "cleanup": {"cacheCount": 4, "orphanedVectors": 120, "inactiveDocs": 1, "orphanedContent": 1}}
 
@@ -1012,7 +869,7 @@ Example:
 ## `service serve`
 
 ```text
-Usage: llmos service serve [--embed llmos|memory]
+Usage: llmos service serve [--embed llmos]
 
 Run the llmOS service: one warm qmd model set for every agent session on this host.
 

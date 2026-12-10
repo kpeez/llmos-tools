@@ -7,7 +7,7 @@
  * its description and parameter help come from that command, so help text
  * has one source. The server keeps one vault model, loaded again only when
  * a note's file changes on disk (other sessions and tools edit the vault
- * too). Its qmd work (`search`, `memory_search`) goes to the llmOS service
+ * too). Its qmd work (`search`) goes to the llmOS service
  * (`service.ts`), which keeps the search models loaded for every session on
  * the host; this server starts the service when it finds none. With the
  * service down, the server uses its own qmd store, as it did before the
@@ -28,7 +28,6 @@
 import { existsSync, statSync } from "node:fs";
 import { relative } from "node:path";
 import type { Readable, Writable } from "node:stream";
-import { fileURLToPath } from "node:url";
 import { McpServer, type ToolAnnotations } from "@modelcontextprotocol/server";
 import { StdioServerTransport, serveStdio } from "@modelcontextprotocol/server/stdio";
 import type { QMDStore } from "@tobilu/qmd";
@@ -38,25 +37,8 @@ import { COMMANDS, searchMode } from "./commands.ts";
 import { controlCharacters } from "./control-characters.ts";
 import { DAILY_DIR } from "./layout.ts";
 import { SERVER_NAME } from "./mcp-names.ts";
-import {
-  forgetMemory,
-  MEMORY_TYPES,
-  type MemoryInput,
-  MemoryRefused,
-  type MemoryScope,
-  memoryScope,
-  projectScope,
-  saveMemory,
-} from "./memory.ts";
-import {
-  openQmd,
-  qmdLocation,
-  type Searcher,
-  searchMemoryNotes,
-  storeSearcher,
-  validateSearchQuery,
-} from "./qmd.ts";
-import { afterMemoryWrite, requestVaultEmbed, viaService } from "./service-client.ts";
+import { openQmd, qmdLocation, type Searcher, storeSearcher, validateSearchQuery } from "./qmd.ts";
+import { requestVaultEmbed, viaService } from "./service-client.ts";
 import { VaultModel, walkVault } from "./vault.ts";
 import { realTarget, WriteRefused } from "./vault-file.ts";
 import { stampNote } from "./write.ts";
@@ -96,14 +78,6 @@ function searchQuery(max: number) {
     });
 }
 
-const MEMORY_PROJECT =
-  "Vault project folder under projects/ whose memory to use; the session-start context " +
-  "names it. Default: the project of the session's folder, when the client names one.";
-const MEMORY_NOTE =
-  "In this server: pass project. Without it, the scope comes from the session's folder " +
-  "(the client's first root, else the folder the agent started the server in), and the " +
-  "call fails when the client names none.";
-
 function command(name: string): Command {
   const found = COMMANDS.find((entry) => entry.name === name);
   if (found === undefined) throw new Error(`no llmos command named '${name}'`);
@@ -117,7 +91,7 @@ function help(source: Command, name: string): string {
   return text;
 }
 
-/** What a tool call needs: the handler context, the warm qmd store, and the client's roots. */
+/** What a tool call needs: the handler context and the warm qmd store. */
 interface CallState {
   context: Context;
   store(): Promise<QMDStore>;
@@ -126,8 +100,6 @@ interface CallState {
    * it does not), else this server's own warm store.
    */
   searcher(): Searcher;
-  /** The client's root folders, first is the session's; empty when it offers none. */
-  roots(): Promise<string[]>;
 }
 
 interface Tool {
@@ -172,31 +144,6 @@ function stamp(state: CallState, root: string, paths: string[]): void {
 
 const READ: ToolAnnotations = { readOnlyHint: true, openWorldHint: false };
 
-/**
- * The memory scope of a tool call. The named vault project wins. Without
- * one, the session's folder picks it: the client's first root (Claude Code
- * sends the project), then `CLAUDE_PROJECT_DIR`, then the folder the
- * launcher started in (`LLMOS_SESSION_CWD`). The server's own folder is
- * its install, never the session's, so with no signal the call fails
- * rather than guess. A tool takes a project name, never a path.
- */
-async function memoryScopeOf(
-  state: CallState,
-  root: string,
-  project: unknown,
-): Promise<MemoryScope> {
-  if (typeof project === "string") return projectScope(root, project);
-  const env = state.context.env;
-  const folder =
-    (await state.roots())[0] ?? env.CLAUDE_PROJECT_DIR ?? env.LLMOS_SESSION_CWD ?? null;
-  if (!folder) {
-    throw new MemoryRefused(
-      "this client names no session folder; pass project (the session-start context names it)",
-    );
-  }
-  return memoryScope(root, folder);
-}
-
 function readTool(name: string, source: Command, extra: Partial<Tool> = {}): Tool {
   const note = line(1024).describe(help(source, "note"));
   return {
@@ -222,9 +169,6 @@ function tools(): Tool[] {
   const thought = command("daily append-thought");
   const fileInbox = command("file-inbox");
   const setProperty = command("set-property");
-  const memorySave = command("memory save");
-  const memorySearchCommand = command("memory search");
-  const memoryForgetCommand = command("memory forget");
   return [
     readTool("read", readCommand, {
       schema: z.strictObject({
@@ -345,91 +289,6 @@ function tools(): Tool[] {
       },
     },
     {
-      name: "memory_save",
-      command: memorySave,
-      schema: z.strictObject({
-        name: line(80).describe(help(memorySave, "name")),
-        description: line(300).describe(help(memorySave, "description")),
-        body: prose(20_000).describe(help(memorySave, "body")),
-        type: z.enum(MEMORY_TYPES).describe(help(memorySave, "type")),
-        title: line(120).optional().describe(help(memorySave, "title")),
-        project: line(100).optional().describe(MEMORY_PROJECT),
-      }),
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: true,
-        idempotentHint: true,
-        openWorldHint: false,
-      },
-      note: MEMORY_NOTE,
-      async call(args, state) {
-        const root = rootOf(state);
-        const input: MemoryInput = {
-          name: args.name as string,
-          description: args.description as string,
-          body: args.body as string,
-          type: args.type as MemoryInput["type"],
-        };
-        if (args.title !== undefined) input.title = args.title as string;
-        const scope = await memoryScopeOf(state, root, args.project);
-        const saved = saveMemory(root, scope, input, new Date(), state.context.env);
-        await afterMemoryWrite(state.context.env);
-        return { json: saved };
-      },
-    },
-    {
-      name: "memory_search",
-      command: memorySearchCommand,
-      schema: z.strictObject({
-        query: line(1000).describe(help(memorySearchCommand, "query")),
-        keyword: z.boolean().optional().describe(help(memorySearchCommand, "keyword")),
-        limit: z
-          .int()
-          .min(1)
-          .max(20)
-          .optional()
-          .describe(`${help(memorySearchCommand, "limit")} Default: 5.`),
-        project: line(100).optional().describe(MEMORY_PROJECT),
-      }),
-      annotations: READ,
-      note: `${MEMORY_NOTE} The models stay loaded between calls (the llmOS service), as in search.`,
-      async call(args, state) {
-        const root = rootOf(state);
-        const hits = await searchMemoryNotes(
-          state.searcher(),
-          await memoryScopeOf(state, root, args.project),
-          args.query as string,
-          {
-            limit: (args.limit as number | undefined) ?? 5,
-            mode: args.keyword === true ? "keyword" : "semantic",
-          },
-        );
-        return { json: hits };
-      },
-    },
-    {
-      name: "memory_forget",
-      command: memoryForgetCommand,
-      schema: z.strictObject({
-        name: line(80).describe(help(memoryForgetCommand, "name")),
-        project: line(100).optional().describe(MEMORY_PROJECT),
-      }),
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: true,
-        idempotentHint: false,
-        openWorldHint: false,
-      },
-      note: MEMORY_NOTE,
-      async call(args, state) {
-        const root = rootOf(state);
-        const scope = await memoryScopeOf(state, root, args.project);
-        const forgotten = forgetMemory(root, scope, args.name as string, state.context.env);
-        await afterMemoryWrite(state.context.env);
-        return { json: forgotten };
-      },
-    },
-    {
       name: "daily_append_thought",
       command: thought,
       schema: z.strictObject({ text: prose(20_000).describe(help(thought, "text")) }),
@@ -509,7 +368,6 @@ export const INSTRUCTIONS = `Tools for the shared llmOS Obsidian vault (the vaul
 Prefer them to the llmos command line: arguments need no shell quoting, and the vault model and search models stay loaded.
 Read: read (one note; section for one heading, properties_only for the frontmatter), list (the properties of every note under a folder), neighbors and subgraph (links), check (unlinked references and Markdown that renders wrongly), health (vault hygiene), search (qmd keyword by default; semantic: true for vector search; structured lex:/vec: lines to combine keyword and vector search without LLM query expansion; hybrid: true only when those miss).
 Write: daily_append_thought (a paragraph under ## Thoughts in today's daily note), file_inbox (file an inbox note; needs the running Obsidian app), set_property (one frontmatter property). Write tools stamp updated themselves.
-Memory: memory_save (one shared project memory: a topic note and its MEMORY.md index line), memory_search (the memories that match a query; semantic by default), memory_forget (delete one memory). Save a fact any agent can use; one session's progress is not a memory.
 Before creating or materially editing a note, follow the vault's AGENTS.md and authoring.md. Paths are vault-relative; nothing outside the vault is read or written.`;
 
 /**
@@ -607,19 +465,6 @@ async function invoke(
   }
 }
 
-/** The client's root folders, asked fresh each call (roots can change); empty when it offers none. */
-async function clientRoots(server: McpServer): Promise<string[]> {
-  if (!server.server.getClientCapabilities()?.roots) return [];
-  try {
-    const { roots } = await server.server.listRoots(undefined, { timeout: 2_000 });
-    return roots.flatMap((entry) =>
-      entry.uri.startsWith("file://") ? [fileURLToPath(entry.uri)] : [],
-    );
-  } catch {
-    return [];
-  }
-}
-
 export function createServer(state: ServerState): McpServer {
   const server = new McpServer(
     { name: SERVER_NAME, version: "1" },
@@ -634,7 +479,6 @@ export function createServer(state: ServerState): McpServer {
         async (query, options) => storeSearcher(await state.openStore())(query, options),
         { start: true },
       ),
-    roots: () => clientRoots(server),
   };
   for (const tool of tools()) {
     server.registerTool(

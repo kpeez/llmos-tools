@@ -145,7 +145,7 @@ folder. `readText` takes only a `VaultFile`, and the note writes of `write.ts`
 take one from `resolveInVault`.
 
 Two checks in `../biome.json` guard this door in `vault.ts`, `write.ts`,
-`memory.ts`, `schema.ts`, `digest.ts`, `daily.ts`, `authoring.ts`, `health.ts`,
+`schema.ts`, `digest.ts`, `daily.ts`, `authoring.ts`, `health.ts`,
 `mcp.ts`, `commands.ts`, and `src/hooks/context.ts`:
 
 - `noRestrictedImports` bans `readFileSync`, `readFile`, `promises`, a default
@@ -182,8 +182,8 @@ A hook writes its output only through `emit()`, which gives each event the
 envelope its harness reads. Hook, MCP, and memory code never writes to a
 console or to stdout, and never reads the process folder to find its scope.
 
-`lint/hook-channels.grit` applies to `src/hooks/`, `src/mcp.ts`, and
-`src/memory.ts`, except the hook entry points (`main.ts`, `pre-tool-use.ts`)
+`lint/hook-channels.grit` applies to `src/hooks/` and `src/mcp.ts`,
+except the hook entry points (`main.ts`, `pre-tool-use.ts`)
 and `runtime.ts`. It fails on `process.stdout`, `Bun.stdout`, `process.cwd`
 (called or not), any use of the names `console` and `globalThis`,
 destructuring `stdout` or `cwd` from `process`, `Bun`, or a `require` of

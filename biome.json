@@ -37,7 +37,6 @@
       "includes": [
         "**/cli/src/hooks/**",
         "**/cli/src/mcp.ts",
-        "**/cli/src/memory.ts",
         "!**/cli/src/hooks/main.ts",
         "!**/cli/src/hooks/pre-tool-use.ts",
         "!**/cli/src/hooks/runtime.ts"
@@ -48,7 +47,6 @@
       "includes": [
         "**/cli/src/vault.ts",
         "**/cli/src/write.ts",
-        "**/cli/src/memory.ts",
         "**/cli/src/schema.ts",
         "**/cli/src/digest.ts",
         "**/cli/src/daily.ts",
@@ -65,7 +63,6 @@
       "includes": [
         "**/cli/src/vault.ts",
         "**/cli/src/write.ts",
-        "**/cli/src/memory.ts",
         "**/cli/src/schema.ts",
         "**/cli/src/digest.ts",
         "**/cli/src/daily.ts",

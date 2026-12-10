@@ -17,7 +17,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname } from "node:path";
 import { locate, update } from "../git.ts";
-import { MEMORY_COLLECTION, MEMORY_PATTERN, qmdLocation } from "../qmd-location.ts";
+import { qmdLocation } from "../qmd-location.ts";
 import { remainingMs, startDetached } from "../run.ts";
 import { isDir, isFile, joinPath } from "./common.ts";
 import { linkAgentDirs } from "./links.ts";
@@ -70,9 +70,9 @@ function repositories(vaultRepository: string): string[] {
 
 /**
  * Start the keyword index build when the qmd index is missing: a fresh cloud
- * checkout has none, and `search` and `memory_search` need it. The build adds
- * the `llmos` and memory collections, then reindexes. The build outlives the hook, which
- * must not wait for it. Returns a context line, or `null` when the index exists.
+ * checkout has none, and `search` needs it. The build adds the `llmos`
+ * collection, then reindexes. The build outlives the hook, which must not
+ * wait for it. Returns a context line, or `null` when the index exists.
  */
 function buildIndex(root: string, env: Env): string | null {
   if (existsSync(qmdLocation(env).dbPath)) return null;
@@ -82,15 +82,7 @@ function buildIndex(root: string, env: Env): string | null {
   const log = joinPath(tmpdir(), "llmos-index-build.log");
   try {
     startDetached(
-      [
-        "sh",
-        "-c",
-        'qmd collection add "$1" --name llmos && qmd collection add "$1" --name "$2" --mask "$3" && llmos reindex --no-embed',
-        "sh",
-        root,
-        MEMORY_COLLECTION,
-        MEMORY_PATTERN,
-      ],
+      ["sh", "-c", 'qmd collection add "$1" --name llmos && llmos reindex --no-embed', "sh", root],
       { env, stdout: Bun.file(log), stderr: Bun.file(log) },
     );
   } catch {
@@ -115,7 +107,7 @@ export function cloudAttachHint(env: Env, hooksScript: string): string | null {
     `The llmOS vault is not in this cloud session yet. Before other work, attach it: call the add_repo tool for ${repository}, ` +
     `clone it to ${root} as the tool result says, and call register_repo_root with that directory. ` +
     `Then run \`echo '{}' | bun ${hooksScript} session-start\` and treat its output as session context: ` +
-    "it gives the llmOS vault rules and the project's shared memory index, and starts the search index build."
+    "it gives the llmOS vault rules and starts the search index build."
   );
 }
 

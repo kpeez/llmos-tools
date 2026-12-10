@@ -28,21 +28,10 @@ import {
   renameSync,
   rmSync,
   symlinkSync,
-  writeFileSync,
 } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
-import { MEMORY_DIR } from "../layout.ts";
 import { type Checkout, checkoutAt, projectSlug } from "../project.ts";
-import {
-  expandUser,
-  isDict,
-  isDir,
-  isFile,
-  isSymlink,
-  isUnder,
-  joinPath,
-  readText,
-} from "./common.ts";
+import { expandUser, isDir, isFile, isSymlink, isUnder, joinPath, readText } from "./common.ts";
 
 interface Repository extends Checkout {
   root: string;
@@ -63,7 +52,6 @@ interface LinkSpec {
 }
 
 const SCRATCH_REL = ".agents/scratch";
-const CLAUDE_SETTINGS_REL = ".claude/settings.local.json";
 
 const LINKS: LinkSpec[] = [
   {
@@ -120,51 +108,8 @@ function exclude(repository: Repository, path: string): void {
   appendFileSync(file, `${separator}${line}\n`);
 }
 
-function readJsonObject(path: string): Record<string, unknown> | null {
-  if (!exists(path)) return {};
-  if (isSymlink(path) || !isFile(path)) return null;
-  try {
-    const parsed: unknown = JSON.parse(readText(path));
-    return isDict(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-export function hasAutoMemoryDir(projectPath: string, root: string): boolean {
-  const repository = repositoryAt(projectPath, root);
-  if (repository === null) return false;
-  const memoryDir = joinPath(root, "projects", repository.slug, MEMORY_DIR);
-  const settingsPath = joinPath(repository.main, CLAUDE_SETTINGS_REL);
-  if (isSymlink(settingsPath) || !isFile(settingsPath)) return false;
-  try {
-    const parsed: unknown = JSON.parse(readText(settingsPath));
-    return isDict(parsed) && parsed.autoMemoryDirectory === memoryDir;
-  } catch {
-    return false;
-  }
-}
-
-function provisionMemory(repository: Repository): void {
-  const memoryDir = joinPath(repository.root, "projects", repository.slug, MEMORY_DIR);
-  mkdirSync(memoryDir, { recursive: true });
-  const settingsPath = joinPath(repository.main, CLAUDE_SETTINGS_REL);
-  if (isSymlink(dirname(settingsPath))) return;
-  const existing = readJsonObject(settingsPath);
-  if (existing === null) return;
-  if (existing.autoMemoryDirectory !== memoryDir) {
-    mkdirSync(dirname(settingsPath), { recursive: true });
-    writeFileSync(
-      settingsPath,
-      `${JSON.stringify({ ...existing, autoMemoryDirectory: memoryDir }, null, 2)}\n`,
-    );
-  }
-  exclude(repository, CLAUDE_SETTINGS_REL);
-}
-
 /**
- * Make the missing links of the worktree containing `path` and provision shared
- * project memory (`projects/<slug>/memory` and `.claude/settings.local.json`).
+ * Make the missing links of the worktree containing `path`.
  * Returns one note per link made or failed; none when the repository is not a
  * vault project or has every link already. A failed step never stops the rest.
  */
@@ -190,11 +135,6 @@ export function linkAgentDirs(path: string, root: string): string[] {
     } catch (error) {
       notes.push(`Linking ${link} failed: ${message(error)}`);
     }
-  }
-  try {
-    provisionMemory(repository);
-  } catch (error) {
-    notes.push(`Provisioning shared memory for ${repository.main} failed: ${message(error)}`);
   }
   return notes;
 }

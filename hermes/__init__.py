@@ -18,9 +18,8 @@ for Claude Code, runs `bun dist/<bundle>.js <event>`, and maps the output back
 - `pre_verify`, after the agent edited files, sends it back to commit and push
   the vault notes it changed this turn, at most twice.
 
-`register` also registers the `llmos` memory provider (`memory_provider.py`).
-Hermes uses it only when the profile sets `memory.provider: llmos`; then the
-session-start context leaves out the memory index, which the provider loads.
+`register` also registers the `llmos` memory provider (`memory_provider.py`),
+which delegates to `ecphory` when the profile sets `memory.provider: llmos`.
 
 Every failure returns None: a raised error or a timeout in `pre_tool_call`
 would make Hermes block the tool call.
@@ -137,16 +136,6 @@ def _command(event: str) -> list[str] | None:
 
 def _env() -> dict[str, str]:
     return {**os.environ, "PLUGIN_ROOT": str(PLUGIN_ROOT)}
-
-
-def _memory_provider_active() -> bool:
-    """Whether this profile selects the llmos memory provider, which loads the index itself."""
-    try:
-        from hermes_cli.config import load_config_readonly
-    except ImportError:
-        return False
-    memory = load_config_readonly().get("memory") or {}
-    return isinstance(memory, dict) and memory.get("provider") == "llmos"
 
 
 def _run(
@@ -271,8 +260,7 @@ def _fail_open(hook: Callable[..., Any]) -> Callable[..., Any]:
 def on_pre_llm_call(session_id=None, is_first_turn=False, task_id=None, **_: Any):
     if not is_first_turn:
         return None
-    loaded = {"LLMOS_MEMORY_INDEX_LOADED": "1"} if _memory_provider_active() else None
-    result = _run("session-start", _payload(session_id, cwd=_cwd(task_id)), loaded)
+    result = _run("session-start", _payload(session_id, cwd=_cwd(task_id)))
     text = result.stdout.strip() if result else ""
     return {"context": text} if text else None
 

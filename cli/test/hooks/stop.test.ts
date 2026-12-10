@@ -23,7 +23,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { QMDStore } from "@tobilu/qmd";
 import { serveService } from "../../src/service.ts";
-import { cli, indexVault, isolatedEnv, makeVault } from "../helpers.ts";
+import { indexVault, isolatedEnv, makeVault } from "../helpers.ts";
 import {
   dirtyFlag,
   makeVault as emptyVault,
@@ -231,41 +231,6 @@ test("a flag folder that other users can write is never used", () => {
   expect(result.exitCode).toBe(0);
   expect(calls(log)).toEqual([]);
   expect(result.stderr).toContain("is not a private folder of this user");
-});
-
-test("a memory note written outside llmos is found by memory search after the Stop hook", async () => {
-  const root = makeVault({ "projects/demo/demo.md": "# demo\n" });
-  const env = isolatedEnv();
-  await indexVault(root, env, { llmos: "**/*.md", memory: "projects/*/memory/*.md" });
-  // Claude Code writes memory notes itself; the stamp hook marks the turn dirty.
-  mkdirSync(join(root, "projects/demo/memory"), { recursive: true });
-  writeFileSync(
-    join(root, "projects/demo/memory/heron.md"),
-    "---\nname: heron\ndescription: The heron\nmetadata:\n  node_type: memory\n  type: project\n---\n\nThe heron nests by the weir.\n",
-  );
-  const search = async () => {
-    const result = await cli(root, ["memory", "search", "weir", "--keyword", "--project", "demo"], {
-      env,
-    });
-    return (JSON.parse(result.stdout) as { path: string }[]).map((hit) => hit.path);
-  };
-  expect(await search()).toEqual([]);
-
-  const tmp = temporaryFolder();
-  const binDir = join(tmp, "bin");
-  mkdirSync(binDir);
-  const entry = join(import.meta.dir, "..", "..", "bin", "llmos.ts");
-  writeFileSync(join(binDir, "llmos"), `#!/bin/sh\nexec "${process.execPath}" "${entry}" "$@"\n`);
-  chmodSync(join(binDir, "llmos"), 0o755);
-  const flag = setFlag(tmp, root);
-  const result = runHook("stop", { session_id: "sess-1" }, tmp, {
-    root,
-    env: { ...env, HOME: join(tmp, "home"), PATH: `${binDir}:/usr/bin:/bin` },
-  });
-
-  expect(result.exitCode).toBe(0);
-  expect(existsSync(flag)).toBe(false);
-  expect(await search()).toEqual(["projects/demo/memory/heron.md"]);
 });
 
 test("after reindex, asks a running service to embed llmos in the background", async () => {

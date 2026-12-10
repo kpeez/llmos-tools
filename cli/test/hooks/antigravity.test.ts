@@ -111,7 +111,7 @@ const CASES: [
         {
           systemMessage: {
             systemMessage: expect.stringMatching(
-              new RegExp(`^(?=[\\s\\S]*llmOS root: ${p.vault}\\.)(?=[\\s\\S]*# Vault Memory)`),
+              new RegExp(`^(?=[\\s\\S]*llmOS root: ${p.vault}\\.)(?![\\s\\S]*# Vault Memory)`),
             ),
           },
         },

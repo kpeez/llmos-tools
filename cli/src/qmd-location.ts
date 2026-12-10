@@ -1,20 +1,10 @@
-/** Where the `qmd` command keeps its index and config, and the memory collection. No qmd import, so hooks can use it. */
+/** Where the `qmd` command keeps its index and config. No qmd import, so hooks can use it. */
 
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
 export type Env = Record<string, string | undefined>;
-
-/**
- * The qmd collection of the memory notes: the vault root with the pattern
- * `MEMORY_PATTERN`, which takes only the top-level notes of each project's
- * memory folder. It sits beside `llmos` in one index, and qmd stores a
- * vector by content hash, so a note in both collections has one vector.
- */
-export const MEMORY_COLLECTION = "memory";
-
-export const MEMORY_PATTERN = "projects/*/memory/*.md";
 
 export interface QmdLocation {
   dbPath: string;

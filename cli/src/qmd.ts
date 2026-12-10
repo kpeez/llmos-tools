@@ -17,16 +17,9 @@ import { existsSync, readFileSync } from "node:fs";
 import type { ExpandedQuery, QMDStore } from "@tobilu/qmd";
 import { parse as parseYaml } from "yaml";
 import { controlCharacters } from "./control-characters.ts";
-import type { MemoryScope } from "./memory.ts";
-import {
-  type Env,
-  MEMORY_COLLECTION,
-  MEMORY_PATTERN,
-  type QmdLocation,
-  qmdLocation,
-} from "./qmd-location.ts";
+import { type Env, type QmdLocation, qmdLocation } from "./qmd-location.ts";
 
-export { type Env, MEMORY_COLLECTION, MEMORY_PATTERN, type QmdLocation, qmdLocation };
+export { type Env, type QmdLocation, qmdLocation };
 
 interface ConfiguredModels {
   embed?: string;
@@ -392,57 +385,6 @@ export function storeSearcher(store: QMDStore): Searcher {
 }
 
 /**
- * Search the memory notes of `scope`. qmd has no path filter, so this asks
- * for more hits than `limit` and keeps the notes of the scope's folder, never
- * its index. In the `memory` collection that is all the filtering there is.
- * Any other collection (the `llmos` fallback, while the `memory` collection
- * is missing) also holds the subfolders of the memory folder, which are not
- * shared memory, so this keeps only the topic notes directly in the folder.
- */
-export async function searchMemory(
-  searcher: Searcher,
-  scope: MemoryScope,
-  query: string,
-  options: { collection: string; limit: number; mode: SearchMode },
-): Promise<SearchHit[]> {
-  const hits = await searcher(query, {
-    ...options,
-    limit: Math.min(options.limit * 10, 200),
-  });
-  const prefix = `${scope.dir}/`.toLowerCase();
-  const index = scope.index.toLowerCase();
-  const topLevelOnly = options.collection !== MEMORY_COLLECTION;
-  return hits
-    .filter((hit) => {
-      const path = hit.path.toLowerCase();
-      if (!path.startsWith(prefix) || path === index) return false;
-      return !topLevelOnly || !path.slice(prefix.length).includes("/");
-    })
-    .slice(0, options.limit);
-}
-
-/**
- * Search memory in the `memory` collection, else in `llmos` while the
- * `memory` collection is missing.
- */
-export async function searchMemoryNotes(
-  searcher: Searcher,
-  scope: MemoryScope,
-  query: string,
-  options: { limit: number; mode: SearchMode },
-): Promise<SearchHit[]> {
-  try {
-    return await searchMemory(searcher, scope, query, {
-      ...options,
-      collection: MEMORY_COLLECTION,
-    });
-  } catch (error) {
-    if (!(error instanceof QmdCollectionMissing)) throw error;
-    return searchMemory(searcher, scope, query, { ...options, collection: "llmos" });
-  }
-}
-
-/**
  * Active documents of `collection` that have no stored vector at all. A
  * coarser count than `unembeddedCount`: a document with only some of its
  * chunks embedded counts as embedded. 0 without the collection.
@@ -477,11 +419,6 @@ type ScanCounts = {
 
 export interface ReindexResult {
   update: ScanCounts;
-  /**
-   * The scan of the `memory` collection, which a reindex of `llmos` runs too
-   * when that collection exists; `null` otherwise.
-   */
-  memory: ScanCounts | null;
   /** `null` when the embed step was skipped (`embed: false`). */
   embed: {
     docsProcessed: number;
@@ -506,11 +443,6 @@ export interface ReindexResult {
  *
  * With `embed: false` only the scan runs: the keyword index is current, no
  * model loads, and vectors for changed documents wait for a full reindex.
- *
- * A reindex of `llmos` also scans the `memory` collection when it exists:
- * memory search reads only that collection, and its notes change outside
- * `llmos memory` too (Claude Code's own writes, the memory sync, hand edits).
- * Embedding `llmos` covers them, since qmd keys vectors by content hash.
  */
 export async function reindex(
   store: QMDStore,
@@ -518,29 +450,20 @@ export async function reindex(
   options: { embed?: boolean } = {},
 ): Promise<ReindexResult> {
   await requireCollection(store, collection);
-  const scan = async (name: string): Promise<ScanCounts> => {
-    const scanned = await store.update({ collections: [name] });
-    return {
-      indexed: scanned.indexed,
-      updated: scanned.updated,
-      unchanged: scanned.unchanged,
-      removed: scanned.removed,
-      skipped: scanned.skipped,
-    };
+  const scanned = await store.update({ collections: [collection] });
+  const update: ScanCounts = {
+    indexed: scanned.indexed,
+    updated: scanned.updated,
+    unchanged: scanned.unchanged,
+    removed: scanned.removed,
+    skipped: scanned.skipped,
   };
-  const update = await scan(collection);
-  const names = (await store.listCollections()).map((entry) => entry.name);
-  const memory =
-    collection === "llmos" && names.includes(MEMORY_COLLECTION)
-      ? await scan(MEMORY_COLLECTION)
-      : null;
-  if (options.embed === false) return { update, memory, embed: null, cleanup: null };
+  if (options.embed === false) return { update, embed: null, cleanup: null };
   const embed = await store.embed({ collection });
   const { Maintenance } = await import("@tobilu/qmd");
   const cleanup = new Maintenance(store.internal).run();
   return {
     update,
-    memory,
     embed: {
       docsProcessed: embed.docsProcessed,
       chunksEmbedded: embed.chunksEmbedded,
