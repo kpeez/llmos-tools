@@ -101,7 +101,7 @@ describe("with Obsidian unreachable", () => {
       expect(existsSync(join(root, "notes/alpha.md"))).toBe(true);
       if (withCli) {
         expect(readFileSync(app.log, "utf8")).toBe(
-          "vault=llmOS move path=notes/alpha.md to=archive/alpha.md\n",
+          "vault=llmOS eval code=app.vault.getConfig('alwaysUpdateLinks')\n",
         );
       }
     });

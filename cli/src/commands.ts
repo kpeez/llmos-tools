@@ -31,9 +31,10 @@ import {
   readMemoryIndex,
   saveMemory,
 } from "./memory.ts";
-import { runObsidian } from "./obsidian.ts";
+import { moveNote } from "./obsidian.ts";
 import {
   indexedPaths,
+  needsModel,
   openQmd,
   type QmdLocation,
   qmdLocation,
@@ -43,9 +44,16 @@ import {
   search,
   searchMemoryNotes,
   unembeddedCount,
+  validateSearchQuery,
 } from "./qmd.ts";
 import { readConfig, validated } from "./root.ts";
-import { afterMemoryWrite, servicePaths, serviceStatus, viaService } from "./service-client.ts";
+import {
+  afterMemoryWrite,
+  SERVICE_COLLECTIONS,
+  servicePaths,
+  serviceStatus,
+  viaService,
+} from "./service-client.ts";
 import { captureSource } from "./sources.ts";
 import { expandDailyTemplate, expandNamedTemplate } from "./template.ts";
 import { findNotePath, type Note, type NoteRecord, readSource, type VaultModel } from "./vault.ts";
@@ -60,6 +68,7 @@ import {
   appendContent,
   appendThought,
   createNote,
+  deleteNote,
   newTarget,
   removeProperty,
   setProperty,
@@ -232,10 +241,6 @@ function ensureDaily(root: string, context: Context): string {
     }
   }
   return relative;
-}
-
-function withoutFinalNewline(text: string): string {
-  return text.endsWith("\n") ? text.slice(0, -1) : text;
 }
 
 /** The collection's indexed paths and the index's unembedded count; nulls when qmd is unavailable. */
@@ -475,8 +480,9 @@ digest on the host that runs its timer (the \`digested\` date on
 categories/Reviews.md, max 3 days). Run the job to clear it; for
 \`daily-activity\`, read its journal on that host first. qmd_unembedded
 counts the documents in the whole qmd index that still need embedding (the
-plugin's Stop hook updates only keyword search); it is informational and does
-not change the exit code. Run \`reindex\` to embed them.
+plugin's Stop hook updates keyword search and triggers background embedding
+through the warm llmOS service); it is informational and does not change the
+exit code. Run \`reindex\` to embed synchronously.
 Do NOT use when you only need one relation on one note -- \`neighbors\` is
 cheaper and does not walk the whole vault.`,
   arguments: [],
@@ -659,7 +665,10 @@ const move: Command = {
   description: `Use when an agent needs to relocate or rename a note -- the sanctioned
 alternative to raw \`mv\`/\`git mv\` (the PreToolUse Bash guard denies those
 inside a vault and points here). Requires Obsidian to be running, because
-only the app rewrites backlinks; exits 3 when it is not.
+only the app rewrites backlinks; exits 3 when it is not. Confirms
+\`alwaysUpdateLinks\` is enabled in the running app before moving and
+verifies the source and destination on disk afterwards, because
+\`obsidian-cli\` exits 0 on some errors.
 Do NOT use when you'd reach for raw \`mv\`/\`rm\` on a vault note -- see the
 guard hook's message for why.`,
   arguments: [
@@ -672,15 +681,37 @@ guard hook's message for why.`,
   run(values, context) {
     const root = context.root(vaultName(values));
     const note = context.model(root).resolveNote(str(values, "note"));
-    newTarget(root, str(values, "to")); // the destination must stay inside the vault
-    const output = runObsidian(
-      root,
-      "move",
-      note.path,
-      { to: str(values, "to") },
-      context.obsidian,
-    );
-    return { text: withoutFinalNewline(output) };
+    const result = moveNote(root, note.path, str(values, "to"), context.obsidian);
+    return {
+      text:
+        result.status === "timed-out-moved"
+          ? `Moved: ${result.from} -> ${result.to} (obsidian-cli timed out while Obsidian finished; verify backlinks with llmos check)`
+          : `Moved: ${result.from} -> ${result.to}`,
+    };
+  },
+};
+
+const deleteCommand: Command = {
+  name: "delete",
+  summary: "Move a note to .trash/ by an exclusive rename that never overwrites.",
+  description: `Use when an agent needs to remove a vault note (such as an ingested inbox
+drop) safely instead of raw \`rm\`. Moves the note into \`.trash/\` with a
+unique timestamped name using an exclusive rename that never overwrites an
+existing file. Works with Obsidian closed and sets the dirty flag for
+reindexing. Refuses notes outside the vault, dot folders, and missing files.
+Do NOT use to relocate or rename a note -- use \`move\` so Obsidian rewrites
+backlinks.`,
+  arguments: [
+    { name: "note", help: "Note name (wikilink-style resolution) or vault-relative path." },
+  ],
+  options: vaultOption("Which registered vault the note lives in."),
+  exampleOutput: "Deleted: raw/drop.md -> .trash/drop-20261007T000000Z-a1b2c3d4.md",
+  example: "llmos delete raw/drop.md --vault llmos",
+  run(values, context) {
+    const root = context.root(vaultName(values));
+    const note = context.model(root).resolveNote(str(values, "note"));
+    const trashed = deleteNote(root, note.path);
+    return { text: `Deleted: ${note.path} -> ${trashed}` };
   },
 };
 
@@ -811,7 +842,7 @@ attempted.`,
       if (note.frontmatterError) throw note.frontmatterError;
       realTarget(root, note.path); // and a link that leaves the vault is never filed
 
-      runObsidian(root, "move", note.path, { to: relative }, context.obsidian);
+      moveNote(root, note.path, relative, context.obsidian);
     }
     stampProperties(root, relative, stamps);
     return { text: `Filed: ${name} -> ${relative}` };
@@ -1202,29 +1233,42 @@ function localSearcher(location: QmdLocation): Searcher {
 const searchCommand: Command = {
   name: "search",
   summary:
-    "Search a qmd collection for notes: keyword by default, --semantic for vector search, --hybrid for qmd's full pipeline.",
+    "Search a qmd collection for notes: keyword by default, --semantic for vector search, --hybrid or structured lex:/vec: queries.",
   description: `Use when an agent needs notes about a topic and does not know their names.
 Searches the qmd index through the qmd SDK, the same index the \`qmd\`
-command uses. Three modes; times are for an M-series Mac:
+command uses. Three modes plus structured queries:
 - keyword (default): BM25 on the query's words. No model, tens of
   milliseconds. Best when you know words the note uses.
-- --semantic: vector similarity with the embedding model. About 0.8 s,
-  plus about 2 s to load the model on the first call in a process. Finds
-  notes by meaning when the words differ.
-- --hybrid: qmd's full pipeline: query expansion, keyword and vector
-  retrieval, and reranking, with three models. About 13 to 22 s per query
-  with the models loaded, and up to 35 s when it loads them. Use it only
-  when the other modes miss. It includes vector retrieval, so --semantic
-  adds nothing to it.
-Semantic and hybrid search see only embedded notes; \`health\` counts the
-notes that still need \`reindex\`.
+- --semantic: vector similarity with the embedding model. Finds notes by
+  meaning when the words differ.
+- structured query (\`lex:\` and \`vec:\` lines, optional \`hyde:\` and \`intent:\`):
+  pass newline-separated typed lines such as
+  \`lex: "exact phrase" -noise\\nvec: conceptual meaning\`. Skips the slow 1.7B
+  query-expansion model, fuses BM25 and vector hits with RRF, and reranks
+  unless \`--no-rerank\` is passed.
+- --hybrid: qmd's full pipeline: LLM query expansion, keyword and vector
+  retrieval, and reranking, with three models. Slow; prefer structured
+  \`lex:\`/\`vec:\` queries first.
+Model-backed searches use the warm llmOS service and start it when down, so
+loaded models stay warm across calls. Semantic, structured \`vec:\`, and hybrid
+searches see only embedded notes; the Stop hook embeds after vault writes and
+\`health\` counts any notes still waiting.
 Do NOT use when you know the note -- use \`read\` or \`neighbors\`.`,
-  arguments: [{ name: "query", help: "What to search for." }],
+  arguments: [
+    {
+      name: "query",
+      help: "Plain search text, or newline-separated lex:/vec:/hyde:/intent: lines.",
+    },
+  ],
   options: {
     semantic: { type: "boolean", help: "Vector search with the embedding model." },
     hybrid: {
       type: "boolean",
       help: "qmd's full pipeline: query expansion, keyword and vector retrieval, reranking.",
+    },
+    "no-rerank": {
+      type: "boolean",
+      help: "Skip LLM reranking on structured or --hybrid queries (RRF fusion only).",
     },
     collection: {
       type: "string",
@@ -1240,20 +1284,24 @@ Do NOT use when you know the note -- use \`read\` or \`neighbors\`.`,
   example: 'llmos search "qmd index" --limit 5',
   async run(values, context) {
     const query = str(values, "query");
+    const queryError = validateSearchQuery(query);
+    if (queryError !== null) throw new UsageError(queryError);
+    const mode = searchMode(values);
+    const rerank = values["no-rerank"] === true ? false : undefined;
     const options = {
       collection: str(values, "collection"),
       limit: count(values, "limit", 1),
-      mode: searchMode(values),
+      mode,
+      ...(rerank !== undefined ? { rerank } : {}),
     };
     const location = qmdLocation(context.env);
     if (!existsSync(location.dbPath)) {
       throw new Error(`no qmd index at ${location.dbPath}; add the collection with qmd first`);
     }
     return {
-      json: await viaService(context.env, localSearcher(location), { start: false })(
-        query,
-        options,
-      ),
+      json: await viaService(context.env, localSearcher(location), {
+        start: needsModel(query, mode, rerank),
+      })(query, options),
     };
   },
 };
@@ -1440,8 +1488,9 @@ A reindex of \`llmos\` also scans the \`memory\` collection when it exists
 \`llmos memory\` too.
 --no-embed runs only the scan: keyword search is current at once and no
 model loads; "embed" and "cleanup" are null. The plugin's Stop hook runs it
-after a turn when a vault write set the dirty flag since the last reindex. Run plain \`reindex\` by hand to
-embed; \`health\` reports documents that still need embedding.
+after a turn when a vault write set the dirty flag, then triggers background
+embedding through the warm llmOS service. Run plain \`reindex\` by hand to
+embed and clean up synchronously; \`health\` reports documents still waiting.
 Do NOT use when you only want to search -- use \`search\`.`,
   arguments: [],
   options: {
@@ -1476,12 +1525,13 @@ Do NOT use when you only want to search -- use \`search\`.`,
 const serviceServe: Command = {
   name: "service serve",
   summary: "Run the llmOS service: one warm qmd model set for every agent session on this host.",
-  description: `Use rarely by hand: \`llmos mcp\` starts the service itself when it finds
-none, detached, and its search tools and the search verbs then use it. The
-service keeps the qmd models loaded, so a semantic search takes about 1 s
-instead of a cold model load, and it embeds new shared memories in the
-background after \`memory save\`. It listens on the Unix socket
-\`service.sock\` in the llmOS state folder (\`$XDG_STATE_HOME/llmos\`, else
+  description: `Use rarely by hand: \`llmos mcp\`, model-backed \`llmos search\`, and the
+Stop hook start the service detached when they find none. The service keeps
+the qmd models loaded, so a semantic or structured \`lex:\`/\`vec:\` search
+avoids a cold model load, and it embeds changed vault notes in the background
+after writes. With \`--embed NAME\`, it queues that collection for background
+embedding as soon as it binds. It listens on the Unix socket \`service.sock\`
+in the llmOS state folder (\`$XDG_STATE_HOME/llmos\`, else
 \`~/.local/state/llmos\`; the folder is mode 0700, the socket 0600), and
 speaks one JSON request per line (docs/service.md). It stops after 30
 minutes without a request. Only one service runs per host: a second
@@ -1491,14 +1541,25 @@ using or starting it; \`LLMOS_SERVICE_IDLE_MS\` changes the idle limit.
 Do NOT use to stop the service -- send it SIGTERM (\`service status\` gives
 the pid).`,
   arguments: [],
-  options: {},
+  options: {
+    embed: {
+      type: "string",
+      choices: SERVICE_COLLECTIONS,
+      metavar: "NAME",
+      help: "Queue this collection for background embedding as soon as the service binds.",
+    },
+  },
   exampleOutput: "the llmOS service stopped",
   example: "llmos service serve",
-  async run(_values, context) {
+  async run(values, context) {
     const { ServiceInUse, serveService } = await import("./service.ts");
+    const embed = optionalStr(values, "embed");
     let running: Awaited<ReturnType<typeof serveService>>;
     try {
-      running = await serveService({ env: context.env });
+      running = await serveService({
+        env: context.env,
+        ...(embed !== undefined ? { embedOnStart: [embed] } : {}),
+      });
     } catch (error) {
       if (error instanceof ServiceInUse) return { text: error.message };
       throw error;
@@ -1634,6 +1695,7 @@ export const COMMANDS: readonly Command[] = [
   discoverCommand,
   create,
   move,
+  deleteCommand,
   append,
   setPropertyCommand,
   removePropertyCommand,

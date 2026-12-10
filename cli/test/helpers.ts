@@ -2,14 +2,16 @@
 
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   renameSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { type CliResult, type Context, runCli } from "../src/cli.ts";
 import { COMMANDS } from "../src/commands.ts";
 import type { ObsidianRunner } from "../src/obsidian.ts";
@@ -94,16 +96,32 @@ export interface RecordedObsidian {
   runner: ObsidianRunner;
 }
 
+export interface RecordedObsidianOptions {
+  notRunning?: boolean;
+  /** Initial `alwaysUpdateLinks` value in the simulated app (default: true). */
+  linksOn?: boolean;
+  /** If true, `setConfig('alwaysUpdateLinks', true)` does not flip the value. */
+  refuseSetLinks?: boolean;
+}
+
 /**
  * An obsidian-cli stand-in that records every call and does what the app
- * would: `move` renames the file.
+ * would: `eval` reads/sets `alwaysUpdateLinks` and `move` renames the file.
  * With `notRunning`, it fails the way obsidian-cli does when the app is closed.
  */
-export function recordedObsidian(root: string, notRunning = false): RecordedObsidian {
+export function recordedObsidian(
+  root: string,
+  notRunningOrOptions: boolean | RecordedObsidianOptions = false,
+): RecordedObsidian {
+  const options: RecordedObsidianOptions =
+    typeof notRunningOrOptions === "boolean"
+      ? { notRunning: notRunningOrOptions }
+      : notRunningOrOptions;
+  let linksOn = options.linksOn ?? true;
   const calls: string[][] = [];
   const runner: ObsidianRunner = (argv) => {
     calls.push(argv);
-    if (notRunning) {
+    if (options.notRunning) {
       return {
         exitCode: 1,
         stdout: "",
@@ -114,11 +132,28 @@ export function recordedObsidian(root: string, notRunning = false): RecordedObsi
     const params = Object.fromEntries(
       argv.slice(2).map((arg) => [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)]),
     );
+    if (argv[1] === "eval") {
+      const code = params.code ?? "";
+      if (code.includes("getConfig('alwaysUpdateLinks')")) {
+        return { exitCode: 0, stdout: `=> ${linksOn}\n`, stderr: "" };
+      }
+      if (code.includes("setConfig('alwaysUpdateLinks', true)")) {
+        if (!options.refuseSetLinks) linksOn = true;
+        return { exitCode: 0, stdout: "=> undefined\n", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "Error: unexpected eval\n", stderr: "" };
+    }
     const path = params.path as string;
     if (argv[1] === "move") {
-      mkdirSync(dirname(join(root, params.to as string)), { recursive: true });
-      renameSync(join(root, path), join(root, params.to as string));
-      return { exitCode: 0, stdout: `Moved: ${path} -> ${params.to}\n`, stderr: "" };
+      const rawTo = params.to as string;
+      const toPath =
+        rawTo.endsWith("/") ||
+        (existsSync(join(root, rawTo)) && statSync(join(root, rawTo)).isDirectory())
+          ? join(rawTo, basename(path))
+          : rawTo;
+      mkdirSync(dirname(join(root, toPath)), { recursive: true });
+      renameSync(join(root, path), join(root, toPath));
+      return { exitCode: 0, stdout: `Moved: ${path} -> ${toPath}\n`, stderr: "" };
     }
     return { exitCode: 1, stdout: "", stderr: `unexpected call: ${argv.join(" ")}` };
   };

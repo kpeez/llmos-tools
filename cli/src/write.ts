@@ -38,7 +38,7 @@ import {
   unlinkSync,
   writeSync,
 } from "node:fs";
-import { basename, dirname, join, relative as relativePath } from "node:path";
+import { basename, dirname, extname, join, relative as relativePath } from "node:path";
 import { bodyWithThought } from "./daily.ts";
 import { markDirty } from "./dirty.ts";
 import { Frontmatter, MissingFrontmatter } from "./frontmatter.ts";
@@ -144,13 +144,74 @@ export function writeNote(root: string, relative: string, text: string): void {
   atomicReplace(root, resolveInVault(root, relative), text);
 }
 
-/** Delete the note at `relative`; refused when it is missing or outside the vault. */
-export function deleteNote(root: string, relative: string): void {
+const TRASH_DIR = ".trash";
+const MAX_TRASH_ATTEMPTS = 8;
+
+function trashStamp(now: Date): string {
+  return now
+    .toISOString()
+    .replace(/[-:]/g, "")
+    .replace(/\.\d+Z$/, "Z");
+}
+
+function defaultTrashName(real: string, now: Date): string {
+  const ext = extname(real);
+  const stem = basename(real, ext);
+  return `${stem}-${trashStamp(now)}-${crypto.randomUUID().slice(0, 8)}${ext}`;
+}
+
+/**
+ * Move the note at `relative` into `.trash/` by an exclusive link-and-unlink
+ * that never overwrites an existing file; refused when missing, outside the
+ * vault, in a dot folder, or when `.trash` is not a real folder inside the
+ * vault. Returns the vault-relative path inside `.trash/`.
+ */
+export function deleteNote(
+  root: string,
+  relative: string,
+  options?: { trashName?: () => string; now?: Date },
+): string {
   if (!present(insideVault(root, relative))) {
     throw new WriteRefused(`no file at ${relative}`);
   }
-  unlinkSync(resolveInVault(root, relative));
-  markDirty(root);
+  const real = resolveInVault(root, relative);
+  const realRoot = realpathSync(root);
+  const trashDir = join(realRoot, TRASH_DIR);
+  if (!present(trashDir)) mkdirSync(trashDir, { recursive: true });
+  const trashStat = lstatSync(trashDir);
+  if (trashStat.isSymbolicLink() || !trashStat.isDirectory()) {
+    throw new WriteRefused(`'${TRASH_DIR}' is not a folder inside the vault`);
+  }
+  const now = options?.now ?? new Date();
+  const attempts = options?.trashName ? 1 : MAX_TRASH_ATTEMPTS;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    const name = options?.trashName ? options.trashName() : defaultTrashName(real, now);
+    if (name === "" || name === "." || name === ".." || /[/\\]/.test(name)) {
+      throw new WriteRefused(`invalid trash file name ${JSON.stringify(name)}`);
+    }
+    const target = join(trashDir, name);
+    try {
+      // linkSync fails atomically with EEXIST if target already exists, so
+      // an earlier file in .trash/ is never overwritten.
+      linkSync(real, target);
+    } catch (error) {
+      if ((error as { code?: unknown }).code === "EEXIST") continue;
+      throw error;
+    }
+    try {
+      unlinkSync(real);
+    } catch (error) {
+      try {
+        unlinkSync(target);
+      } catch {}
+      throw error;
+    }
+    markDirty(root);
+    return `${TRASH_DIR}/${name}`;
+  }
+  throw new WriteRefused(
+    `could not move '${relative}' to ${TRASH_DIR}/ without overwriting an existing file`,
+  );
 }
 
 const NOTE_LOCK_WAIT_MS = 10_000;

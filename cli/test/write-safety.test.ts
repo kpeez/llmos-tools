@@ -11,7 +11,7 @@ import { join } from "node:path";
 import { UsageError, type Values } from "../src/cli.ts";
 import { COMMANDS } from "../src/commands.ts";
 import { WriteRefused } from "../src/vault-file.ts";
-import { appendContent, createNote, setProperty } from "../src/write.ts";
+import { appendContent, createNote, deleteNote, setProperty } from "../src/write.ts";
 import { cli, makeVault, read, recordedObsidian, scratch } from "./helpers.ts";
 
 const NOTE = "---\nstatus: draft\n---\n\n# Note\n";
@@ -82,6 +82,43 @@ describe("write targets", () => {
     expect(read(root, "real/new.md")).toBe("# New\n");
   });
 
+  test("deleteNote moves to .trash/ exclusively, never overwrites, and refuses unsafe .trash", () => {
+    const root = makeVault({
+      "notes/alpha.md": NOTE,
+      ".trash/taken.md": "# Earlier trash\n",
+    });
+    // Forced name collision: exclusive linkSync fails with EEXIST, leaving both files intact.
+    expect(() => deleteNote(root, "notes/alpha.md", { trashName: () => "taken.md" })).toThrow(
+      WriteRefused,
+    );
+    expect(read(root, ".trash/taken.md")).toBe("# Earlier trash\n");
+    expect(read(root, "notes/alpha.md")).toBe(NOTE);
+
+    // Distinct name succeeds and leaves the earlier trash file untouched.
+    const trashed = deleteNote(root, "notes/alpha.md", { trashName: () => "fresh.md" });
+    expect(trashed).toBe(".trash/fresh.md");
+    expect(existsSync(join(root, "notes/alpha.md"))).toBe(false);
+    expect(read(root, ".trash/fresh.md")).toBe(NOTE);
+    expect(read(root, ".trash/taken.md")).toBe("# Earlier trash\n");
+
+    // .trash as a symlink pointing outside the vault is refused.
+    const away = outside();
+    const linkedTrashVault = makeVault({ "notes/alpha.md": NOTE });
+    symlinkSync(away, join(linkedTrashVault, ".trash"));
+    expect(() => deleteNote(linkedTrashVault, "notes/alpha.md")).toThrow(WriteRefused);
+    expect(read(linkedTrashVault, "notes/alpha.md")).toBe(NOTE);
+    expect(readdirSync(away)).toEqual(["secret.md"]);
+
+    // .trash as a regular file is refused.
+    const fileTrashVault = makeVault({ "notes/alpha.md": NOTE, ".trash": "not a dir\n" });
+    expect(() => deleteNote(fileTrashVault, "notes/alpha.md")).toThrow(WriteRefused);
+    expect(read(fileTrashVault, "notes/alpha.md")).toBe(NOTE);
+
+    // Deleting a dot-folder note or missing note is refused.
+    expect(() => deleteNote(root, ".trash/taken.md")).toThrow(WriteRefused);
+    expect(() => deleteNote(root, "notes/missing.md")).toThrow(WriteRefused);
+  });
+
   test("a vault reached through a symlinked root still accepts its own notes", async () => {
     const root = makeVault({ "notes/alpha.md": NOTE });
     const alias = join(scratch("alias"), "vault");
@@ -133,6 +170,8 @@ describe("every path-taking command refuses to escape the vault", () => {
     ],
     ["move into a linked folder", ["move", "alpha", "linkdir/new.md"]],
     ["move from outside", ["move", "{away}/secret.md", "notes/moved.md"]],
+    ["delete a linked note", ["delete", "link.md"]],
+    ["delete from outside", ["delete", "{away}/secret.md"]],
     ["file-inbox into a linked folder", ["file-inbox", "capture", "linkdir/new.md"]],
     ["file-inbox from a linked note", ["file-inbox", "link.md", "knowledge/filed.md"]],
     ["file-inbox from outside", ["file-inbox", "{away}/secret.md", "knowledge/filed.md"]],

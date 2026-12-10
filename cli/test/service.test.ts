@@ -308,6 +308,41 @@ describe("the fallback", () => {
     expect((await serviceStatus(env))?.requests).toBeGreaterThanOrEqual(2);
     await service.close();
   });
+
+  test("accepts structured lex: queries with rerank: false and rejects plain multi-line queries", async () => {
+    const { env } = await indexedEnv();
+    const service = await serveService({ env });
+    const [ok, bad] = await raw(service.socket, [
+      `${JSON.stringify({
+        id: 1,
+        method: "search",
+        params: {
+          query: "lex: zebrafish",
+          collection: "llmos",
+          limit: 5,
+          mode: "keyword",
+          rerank: false,
+        },
+      })}\n`,
+      `${JSON.stringify({
+        id: 2,
+        method: "search",
+        params: {
+          query: "plain\nmultiline",
+          collection: "llmos",
+          limit: 5,
+          mode: "keyword",
+        },
+      })}\n`,
+    ]);
+    expect(ok).toMatchObject({ id: 1, ok: true });
+    expect(ok?.result?.map((hit) => hit.path)).toEqual([
+      "notes/alpha.md",
+      "projects/demo/memory/tank.md",
+    ]);
+    expect(bad).toMatchObject({ id: 2, ok: false, error: { code: "bad_request" } });
+    await service.close();
+  });
 });
 
 describe("memory writes", () => {
@@ -404,5 +439,67 @@ describe("memory writes", () => {
     expect((await cli(root, SAVE, { env })).exitCode).toBe(0);
     await Bun.sleep(500);
     expect(await serviceStatus(env)).toBeNull();
+  });
+});
+
+describe("vault embeddings in the warm service", () => {
+  test("embedOnStart queues background embedding for llmos as soon as the service binds", async () => {
+    const { env } = await indexedEnv();
+    const { openQmd } = await import("../src/qmd.ts");
+    const embeds: string[] = [];
+    const service = await serveService({
+      env,
+      embedOnStart: ["llmos"],
+      openStore: async (location) => {
+        const real = await openQmd(location, false);
+        return {
+          internal: real.internal,
+          listCollections: () => real.listCollections(),
+          embed: async ({ collection }: { collection: string }) => {
+            embeds.push(collection);
+            return {};
+          },
+          close: () => real.close(),
+        } as unknown as QMDStore;
+      },
+    });
+    await waitFor("startup embed", () => embeds.length > 0);
+    expect(embeds).toEqual(["llmos"]);
+    await service.close();
+  });
+
+  test("embed with update: true scans before embedding", async () => {
+    const { env } = await indexedEnv();
+    const { openQmd } = await import("../src/qmd.ts");
+    const events: string[] = [];
+    const service = await serveService({
+      env,
+      openStore: async (location) => {
+        const real = await openQmd(location, false);
+        return {
+          internal: real.internal,
+          listCollections: () => real.listCollections(),
+          searchVector: async () => [],
+          update: async ({ collections }: { collections: string[] }) => {
+            events.push(`update:${collections.join(",")}`);
+            return real.update({ collections });
+          },
+          embed: async ({ collection }: { collection: string }) => {
+            events.push(`embed:${collection}`);
+            return {};
+          },
+          close: () => real.close(),
+        } as unknown as QMDStore;
+      },
+    });
+    const reply = await callService(env, "embed", {
+      collection: "llmos",
+      update: true,
+      index: env.INDEX_PATH,
+    });
+    expect(reply).toEqual({ kind: "ok", result: { accepted: true } });
+    await waitFor("update and embed", () => events.includes("embed:llmos"));
+    expect(events).toEqual(["update:llmos", "embed:llmos"]);
+    await service.close();
   });
 });

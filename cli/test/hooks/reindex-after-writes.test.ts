@@ -44,7 +44,8 @@ async function turn(): Promise<Turn> {
   writeFileSync(join(bin, "llmos"), `#!/bin/sh\nexec "${process.execPath}" "${ENTRY}" "$@"\n`);
   writeFileSync(
     join(bin, "obsidian-cli"),
-    `#!/bin/sh\n[ "$2" = move ] || exit 1\nfrom="${root}/\${3#path=}"\nto="${root}/\${4#to=}"\n` +
+    `#!/bin/sh\nif [ "$2" = eval ]; then echo "=> true"; exit 0; fi\n` +
+      `[ "$2" = move ] || exit 1\nfrom="${root}/\${3#path=}"\nto="${root}/\${4#to=}"\n` +
       'mkdir -p "$(dirname "$to")" && mv "$from" "$to"\n',
   );
   chmodSync(join(bin, "llmos"), 0o755);

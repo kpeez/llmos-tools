@@ -10,9 +10,17 @@ search, and one model set of memory per process.
 
 - `llmos mcp` sends its `search` and `memory_search` calls to the service. When
   it finds no service, it starts one in the background. That call runs in the
-  server's own qmd store.
-- `llmos search` and `llmos memory search` use the service when it runs. They
-  never start it.
+  server's own qmd store. After vault write tools (`daily_append_thought`,
+  `file_inbox`, `set_property`), `llmos mcp` asks a running service to scan and
+  embed `llmos` in the background (`update: true`).
+- `llmos search` uses the service when it runs, and starts it detached on
+  model-backed searches (`--semantic`, `--hybrid`, or structured `lex:`/`vec:`
+  queries that use vectors or reranking). `llmos memory search` uses the
+  service when it runs and never starts it.
+- The Stop hook updates keyword search when the vault dirty flag is set, then
+  asks the service to embed `llmos` in the background. When no service runs,
+  it starts `llmos service serve --embed llmos` detached so embeddings stay
+  fresh and the model stays warm.
 - `llmos memory save` and `llmos memory forget` (and the matching MCP tools)
   update the keyword index of the `memory` collection, which needs no model.
   When a service runs, they also ask it to embed the memory collection in the
@@ -73,8 +81,8 @@ read up to the newline.
 | Method | Params | Result |
 | --- | --- | --- |
 | `status` | none | `pid`, `started_at`, `index`, `requests`, `idle_stop_ms`, `models` (`embed`, `rerank`, `generate`), `embedding` |
-| `search` | `query` (1 to 1000 characters, no control characters), `collection` (`llmos` or `memory`), `limit` (1 to 200), `mode` (`keyword`, `semantic`, or `hybrid`) | the hits, as `llmos search` prints them |
-| `embed` | `collection` (`llmos` or `memory`) | `{"accepted": true}`; the embed runs in the background |
+| `search` | `query` (1 to 2000 characters: single-line plain text or structured `lex:`/`vec:`/`hyde:`/`intent:` lines, no other control characters), `collection` (`llmos` or `memory`), `limit` (1 to 200), `mode` (`keyword`, `semantic`, or `hybrid`), optional `rerank` (`boolean`) | the hits, as `llmos search` prints them |
+| `embed` | `collection` (`llmos` or `memory`), optional `update` (`boolean`, scan files before embedding) | `{"accepted": true}`; the embed runs in the background |
 
 Every method also takes an optional `index`, the qmd index path the caller
 means. The service answers `index_mismatch` when it serves another index.

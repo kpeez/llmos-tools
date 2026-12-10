@@ -196,6 +196,10 @@ describe("read tools", () => {
       const hits = JSON.parse((await client.call("search", { query: "zebrafish" })).text);
       expect(hits.map((hit: { path: string }) => hit.path)).toEqual(["notes/beta.md"]);
     }
+    const structured = JSON.parse(
+      (await client.call("search", { query: "lex: zebrafish", rerank: false })).text,
+    );
+    expect(structured.map((hit: { path: string }) => hit.path)).toEqual(["notes/beta.md"]);
     await close();
   });
 

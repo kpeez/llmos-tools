@@ -68,9 +68,9 @@ const handlers: Handlers<"session-start" | "post-tool-use" | "stop"> = {
     // Loaded only here: the frontmatter and vault code costs startup time.
     context: await (await import("./stamp.ts")).postToolUse(data),
   }),
-  stop: () => {
+  stop: async () => {
     try {
-      stop();
+      await stop();
     } catch (error) {
       warn(`unexpected failure: ${error instanceof Error ? error.message : String(error)}`);
     }

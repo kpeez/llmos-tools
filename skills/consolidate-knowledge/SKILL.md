@@ -26,7 +26,10 @@ The cluster slug (such as `macaque-face-recognition`), the member notes that
 restate the cluster's works, and the scope: the papers and datasets this run
 covers. Keep the scope to what one review can hold. Other works stay as plain
 citations in the hub. To pick a cluster, run `llmos discover`: it ranks
-candidate clusters, uncovered ones first.
+candidate clusters, uncovered ones first. To find related notes across the
+vault without paying for LLM query expansion, run structured `lex:` and `vec:`
+queries with `llmos search $'lex: <terms>\nvec: <concept>'` (add `--no-rerank`
+for fast RRF-only fusion).
 
 ## Steps
 

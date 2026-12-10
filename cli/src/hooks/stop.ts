@@ -3,9 +3,12 @@
  * `memory` collection when it exists, only if a write to the configured vault
  * left its dirty flag (`../dirty.ts`), in this session or in any other process.
  *
- * It never embeds: loading the embedding model takes seconds, too long for
- * the end of every turn. Embedding is done by running `llmos reindex`
- * by hand; `llmos health` reports how many documents still need it.
+ * After the keyword scan succeeds and clears the dirty flag, it triggers
+ * background embedding for `llmos` so vectors stay fresh without blocking the
+ * turn: it asks the warm llmOS service (`service.ts`) to embed `llmos`, starts
+ * `llmos service serve --embed llmos` detached when the service is down, or
+ * runs `qmd embed -c llmos` detached when only `qmd` is on `PATH`. Nothing runs
+ * when `LLMOS_SERVICE=off` or no qmd index exists yet.
  *
  * It runs `llmos reindex --no-embed` when `llmos` is on `PATH`; a reindex of
  * `llmos` also scans `memory`. If that install lacks the flag or the verb, or
@@ -20,8 +23,11 @@
  * hook's stdout as JSON, and `llmos reindex` prints a JSON report.
  */
 
+import { existsSync } from "node:fs";
 import { clearDirty, dirtyToken } from "../dirty.ts";
-import { run as runProcess } from "../run.ts";
+import { qmdLocation } from "../qmd-location.ts";
+import { run as runProcess, startDetached } from "../run.ts";
+import { callService, serviceDisabled, startService } from "../service-rpc.ts";
 import { COLLECTION, resolvedRoot } from "./common.ts";
 
 export function warn(message: string): void {
@@ -54,7 +60,39 @@ function run(label: string, command: string[]): string | null {
   }
 }
 
-export function stop(): void {
+/**
+ * Ask the warm llmOS service to embed `llmos` in the background, or start it
+ * detached with `--embed llmos` when down (falling back to detached `qmd embed`
+ * when `llmos` is absent). Never blocks on embedding and never creates an index.
+ */
+async function triggerEmbed(cli: string | null): Promise<void> {
+  if (serviceDisabled(process.env)) return;
+  const dbPath = qmdLocation(process.env).dbPath;
+  if (!existsSync(dbPath)) return;
+  const reply = await callService(
+    process.env,
+    "embed",
+    { collection: COLLECTION, index: dbPath },
+    2000,
+  );
+  if (reply.kind === "ok") return;
+  if (reply.kind === "down") {
+    if (cli !== null) {
+      startService(process.env, { embed: COLLECTION, cliPath: cli });
+      return;
+    }
+    const qmd = Bun.which("qmd");
+    if (qmd !== null) {
+      try {
+        startDetached([qmd, "embed", "-c", COLLECTION], {
+          env: { ...process.env, GGML_METAL_NO_RESIDENCY: "1" },
+        });
+      } catch {}
+    }
+  }
+}
+
+export async function stop(): Promise<void> {
   const root = resolvedRoot();
   if (root === null) return;
   const token = dirtyToken(root);
@@ -65,6 +103,7 @@ export function stop(): void {
     const failure = run("llmos reindex --no-embed", [cli, "reindex", "--no-embed"]);
     if (failure === null) {
       clearDirty(root, token);
+      await triggerEmbed(cli);
       return;
     }
     failures.push(failure);
@@ -78,6 +117,7 @@ export function stop(): void {
   if (failure === null) {
     if (failures.length > 0) warn(`${failures[0]}; ran qmd update instead`);
     clearDirty(root, token);
+    await triggerEmbed(null);
     return;
   }
   failures.push(failure);

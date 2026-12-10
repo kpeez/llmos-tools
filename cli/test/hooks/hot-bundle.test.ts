@@ -21,3 +21,16 @@ test("the entry point of the hot events bundles no YAML, memory, or vault-model 
   expect(inputs.length).toBeGreaterThan(0);
   expect(inputs.filter((path) => HEAVY.some((heavy) => path.includes(heavy)))).toEqual([]);
 });
+
+test("the hook bundle never pulls in @tobilu/qmd", async () => {
+  const build = await Bun.build({
+    entrypoints: [entryOf("stop")],
+    target: "bun",
+    metafile: true,
+  });
+  expect(build.success).toBe(true);
+  const inputs = Object.keys(build.metafile?.inputs ?? {});
+  expect(
+    inputs.filter((path) => path.includes("@tobilu/qmd") || path.endsWith("/src/qmd.ts")),
+  ).toEqual([]);
+});

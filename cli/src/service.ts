@@ -47,7 +47,6 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import type { QMDStore } from "@tobilu/qmd";
 import * as z from "zod";
-import { controlCharacters } from "./control-characters.ts";
 import { tryLock } from "./lock.ts";
 import {
   isEmbedLockBusy,
@@ -57,6 +56,7 @@ import {
   qmdLocation,
   type SearchMode,
   search,
+  validateSearchQuery,
 } from "./qmd.ts";
 import {
   MAX_SOCKET_PATH,
@@ -89,20 +89,27 @@ export class ServiceError extends Error {
   }
 }
 
-const CONTROL = controlCharacters();
 const index = z.string().min(1).max(4096).optional();
 const searchParams = z.strictObject({
   query: z
     .string()
     .min(1)
-    .max(1000)
-    .refine((value) => !CONTROL.test(value), "must be one line without control characters"),
+    .max(2000)
+    .superRefine((value, ctx) => {
+      const error = validateSearchQuery(value);
+      if (error !== null) ctx.addIssue({ code: "custom", message: error });
+    }),
   collection: z.enum(SERVICE_COLLECTIONS),
   limit: z.int().min(1).max(200),
   mode: z.enum(["keyword", "semantic", "hybrid"]),
+  rerank: z.boolean().optional(),
   index,
 });
-const embedParams = z.strictObject({ collection: z.enum(SERVICE_COLLECTIONS), index });
+const embedParams = z.strictObject({
+  collection: z.enum(SERVICE_COLLECTIONS),
+  update: z.boolean().optional(),
+  index,
+});
 const statusParams = z.strictObject({ index });
 const request = z.strictObject({
   id: z.union([z.number(), z.string().max(100), z.null()]).optional(),
@@ -158,6 +165,8 @@ export interface ServiceOptions {
   openStore?: (location: QmdLocation) => Promise<QMDStore>;
   /** The wait before an embed tries again while another process holds the embed lock. */
   embedRetryMs?: number;
+  /** Collections to embed in the background as soon as the service binds. */
+  embedOnStart?: string[];
 }
 
 export interface RunningService {
@@ -204,7 +213,7 @@ class Service {
   private opened: QMDStore | null = null;
   private requests = 0;
   private readonly startedAt = new Date().toISOString();
-  private readonly pendingEmbeds = new Set<string>();
+  private readonly pendingEmbeds = new Map<string, boolean>();
   private embedding = false;
   private closed = false;
   readonly location: QmdLocation;
@@ -296,6 +305,7 @@ class Service {
             collection: params.collection,
             limit: params.limit,
             mode: params.mode as SearchMode,
+            ...(params.rerank !== undefined ? { rerank: params.rerank } : {}),
           });
         } catch (error) {
           if (error instanceof QmdCollectionMissing) {
@@ -308,8 +318,7 @@ class Service {
         const params = embedParams.parse(rawParams);
         this.checkIndex(params);
         await this.openStore();
-        this.pendingEmbeds.add(params.collection);
-        void this.drainEmbeds();
+        this.queueEmbed(params.collection, params.update === true);
         return { accepted: true };
       }
       default:
@@ -317,15 +326,22 @@ class Service {
     }
   }
 
+  queueEmbed(collection: string, update = false): void {
+    const prior = this.pendingEmbeds.get(collection) ?? false;
+    this.pendingEmbeds.set(collection, prior || update);
+    void this.drainEmbeds();
+  }
+
   private async drainEmbeds(): Promise<void> {
     if (this.embedding) return;
     this.embedding = true;
     try {
       while (!this.closed) {
-        const collection = this.pendingEmbeds.values().next().value;
-        if (collection === undefined) break;
+        const entry = this.pendingEmbeds.entries().next().value;
+        if (entry === undefined) break;
+        const [collection, update] = entry;
         this.pendingEmbeds.delete(collection);
-        await this.embedOnce(collection);
+        await this.embedOnce(collection, update);
       }
     } finally {
       this.embedding = false;
@@ -337,8 +353,21 @@ class Service {
    * `llmos reindex`. While another process holds the lock, wait and try again:
    * that process may have scanned the collection before the change.
    */
-  private async embedOnce(collection: string): Promise<void> {
-    const store = await this.openStore();
+  private async embedOnce(collection: string, update: boolean): Promise<void> {
+    let store: QMDStore;
+    try {
+      store = await this.openStore();
+    } catch (error) {
+      process.stderr.write(`llmos service: embed of ${collection} skipped: ${error}\n`);
+      return;
+    }
+    if (update) {
+      try {
+        await store.update({ collections: [collection] });
+      } catch (error) {
+        process.stderr.write(`llmos service: update of ${collection} failed: ${error}\n`);
+      }
+    }
     const wait = this.options.embedRetryMs ?? 5000;
     for (let attempt = 0; attempt < 24 && !this.closed; attempt++) {
       try {
@@ -491,6 +520,10 @@ export async function serveService(options: ServiceOptions): Promise<RunningServ
     chmodSync(paths.socket, 0o600);
   });
   idle();
-  void service.warm();
+  if (options.embedOnStart && options.embedOnStart.length > 0) {
+    for (const collection of options.embedOnStart) service.queueEmbed(collection);
+  } else {
+    void service.warm();
+  }
   return { socket: paths.socket, done, close };
 }

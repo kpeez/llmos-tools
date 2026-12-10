@@ -17,6 +17,7 @@ do not hand-edit it. Each section is the command's `--help` text.
 | `daily append-thought` | Append `text` under today's daily note's `## Thoughts` heading. |
 | `daily get-or-create` | Print today's daily note as JSON, creating it from the daily template if it is missing. |
 | `daily recent` | Print the last `n` daily notes' frontmatter and body as JSON, most recent first. |
+| `delete` | Move a note to .trash/ by an exclusive rename that never overwrites. |
 | `discover` | Rank clusters of notes that restate the same works, as candidates to consolidate. |
 | `docs` | Regenerate the vault-cli skill's command reference and verb table from this CLI. |
 | `doctor` | Check this host's llmOS prerequisites (read-only). |
@@ -34,7 +35,7 @@ do not hand-edit it. Each section is the command's `--help` text.
 | `read` | Print one note's frontmatter and body as JSON. |
 | `reindex` | Update, embed, and clean up the qmd index for a collection. |
 | `remove-property` | Remove a property from a note. |
-| `search` | Search a qmd collection for notes: keyword by default, --semantic for vector search, --hybrid for qmd's full pipeline. |
+| `search` | Search a qmd collection for notes: keyword by default, --semantic for vector search, --hybrid or structured lex:/vec: queries. |
 | `service serve` | Run the llmOS service: one warm qmd model set for every agent session on this host. |
 | `service status` | Say whether the llmOS service runs, and what it holds. |
 | `set-property` | Set a property on a note. |
@@ -366,6 +367,34 @@ Example:
   llmos daily recent --n 7
 ```
 
+## `delete`
+
+```text
+Usage: llmos delete <note> [--vault NAME]
+
+Move a note to .trash/ by an exclusive rename that never overwrites.
+
+Use when an agent needs to remove a vault note (such as an ingested inbox
+drop) safely instead of raw `rm`. Moves the note into `.trash/` with a
+unique timestamped name using an exclusive rename that never overwrites an
+existing file. Works with Obsidian closed and sets the dirty flag for
+reindexing. Refuses notes outside the vault, dot folders, and missing files.
+Do NOT use to relocate or rename a note -- use `move` so Obsidian rewrites
+backlinks.
+
+Arguments:
+  note  Note name (wikilink-style resolution) or vault-relative path.
+
+Options:
+  --vault  Which registered vault the note lives in. Default: llmos.
+
+Example output:
+  Deleted: raw/drop.md -> .trash/drop-20261007T000000Z-a1b2c3d4.md
+
+Example:
+  llmos delete raw/drop.md --vault llmos
+```
+
 ## `discover`
 
 ```text
@@ -565,8 +594,9 @@ digest on the host that runs its timer (the `digested` date on
 categories/Reviews.md, max 3 days). Run the job to clear it; for
 `daily-activity`, read its journal on that host first. qmd_unembedded
 counts the documents in the whole qmd index that still need embedding (the
-plugin's Stop hook updates only keyword search); it is informational and does
-not change the exit code. Run `reindex` to embed them.
+plugin's Stop hook updates keyword search and triggers background embedding
+through the warm llmOS service); it is informational and does not change the
+exit code. Run `reindex` to embed synchronously.
 Do NOT use when you only need one relation on one note -- `neighbors` is
 cheaper and does not walk the whole vault.
 
@@ -784,7 +814,10 @@ Move or rename a note via obsidian-cli, rewriting every backlink.
 Use when an agent needs to relocate or rename a note -- the sanctioned
 alternative to raw `mv`/`git mv` (the PreToolUse Bash guard denies those
 inside a vault and points here). Requires Obsidian to be running, because
-only the app rewrites backlinks; exits 3 when it is not.
+only the app rewrites backlinks; exits 3 when it is not. Confirms
+`alwaysUpdateLinks` is enabled in the running app before moving and
+verifies the source and destination on disk afterwards, because
+`obsidian-cli` exits 0 on some errors.
 Do NOT use when you'd reach for raw `mv`/`rm` on a vault note -- see the
 guard hook's message for why.
 
@@ -879,8 +912,9 @@ A reindex of `llmos` also scans the `memory` collection when it exists
 `llmos memory` too.
 --no-embed runs only the scan: keyword search is current at once and no
 model loads; "embed" and "cleanup" are null. The plugin's Stop hook runs it
-after a turn when a vault write set the dirty flag since the last reindex. Run plain `reindex` by hand to
-embed; `health` reports documents that still need embedding.
+after a turn when a vault write set the dirty flag, then triggers background
+embedding through the warm llmOS service. Run plain `reindex` by hand to
+embed and clean up synchronously; `health` reports documents still waiting.
 Do NOT use when you only want to search -- use `search`.
 
 Options:
@@ -931,33 +965,38 @@ Example:
 ## `search`
 
 ```text
-Usage: llmos search <query> [--semantic] [--hybrid] [--collection NAME] [--limit N]
+Usage: llmos search <query> [--semantic] [--hybrid] [--no-rerank] [--collection NAME] [--limit N]
 
-Search a qmd collection for notes: keyword by default, --semantic for vector search, --hybrid for qmd's full pipeline.
+Search a qmd collection for notes: keyword by default, --semantic for vector search, --hybrid or structured lex:/vec: queries.
 
 Use when an agent needs notes about a topic and does not know their names.
 Searches the qmd index through the qmd SDK, the same index the `qmd`
-command uses. Three modes; times are for an M-series Mac:
+command uses. Three modes plus structured queries:
 - keyword (default): BM25 on the query's words. No model, tens of
   milliseconds. Best when you know words the note uses.
-- --semantic: vector similarity with the embedding model. About 0.8 s,
-  plus about 2 s to load the model on the first call in a process. Finds
-  notes by meaning when the words differ.
-- --hybrid: qmd's full pipeline: query expansion, keyword and vector
-  retrieval, and reranking, with three models. About 13 to 22 s per query
-  with the models loaded, and up to 35 s when it loads them. Use it only
-  when the other modes miss. It includes vector retrieval, so --semantic
-  adds nothing to it.
-Semantic and hybrid search see only embedded notes; `health` counts the
-notes that still need `reindex`.
+- --semantic: vector similarity with the embedding model. Finds notes by
+  meaning when the words differ.
+- structured query (`lex:` and `vec:` lines, optional `hyde:` and `intent:`):
+  pass newline-separated typed lines such as
+  `lex: "exact phrase" -noise\nvec: conceptual meaning`. Skips the slow 1.7B
+  query-expansion model, fuses BM25 and vector hits with RRF, and reranks
+  unless `--no-rerank` is passed.
+- --hybrid: qmd's full pipeline: LLM query expansion, keyword and vector
+  retrieval, and reranking, with three models. Slow; prefer structured
+  `lex:`/`vec:` queries first.
+Model-backed searches use the warm llmOS service and start it when down, so
+loaded models stay warm across calls. Semantic, structured `vec:`, and hybrid
+searches see only embedded notes; the Stop hook embeds after vault writes and
+`health` counts any notes still waiting.
 Do NOT use when you know the note -- use `read` or `neighbors`.
 
 Arguments:
-  query  What to search for.
+  query  Plain search text, or newline-separated lex:/vec:/hyde:/intent: lines.
 
 Options:
   --semantic    Vector search with the embedding model.
   --hybrid      qmd's full pipeline: query expansion, keyword and vector retrieval, reranking.
+  --no-rerank   Skip LLM reranking on structured or --hybrid queries (RRF fusion only).
   --collection  qmd collection to search. Default: llmos.
   --limit       Maximum number of results. Default: 10.
 
@@ -973,16 +1012,17 @@ Example:
 ## `service serve`
 
 ```text
-Usage: llmos service serve
+Usage: llmos service serve [--embed llmos|memory]
 
 Run the llmOS service: one warm qmd model set for every agent session on this host.
 
-Use rarely by hand: `llmos mcp` starts the service itself when it finds
-none, detached, and its search tools and the search verbs then use it. The
-service keeps the qmd models loaded, so a semantic search takes about 1 s
-instead of a cold model load, and it embeds new shared memories in the
-background after `memory save`. It listens on the Unix socket
-`service.sock` in the llmOS state folder (`$XDG_STATE_HOME/llmos`, else
+Use rarely by hand: `llmos mcp`, model-backed `llmos search`, and the
+Stop hook start the service detached when they find none. The service keeps
+the qmd models loaded, so a semantic or structured `lex:`/`vec:` search
+avoids a cold model load, and it embeds changed vault notes in the background
+after writes. With `--embed NAME`, it queues that collection for background
+embedding as soon as it binds. It listens on the Unix socket `service.sock`
+in the llmOS state folder (`$XDG_STATE_HOME/llmos`, else
 `~/.local/state/llmos`; the folder is mode 0700, the socket 0600), and
 speaks one JSON request per line (docs/service.md). It stops after 30
 minutes without a request. Only one service runs per host: a second
@@ -991,6 +1031,9 @@ returns when the service stops. `LLMOS_SERVICE=off` stops every client from
 using or starting it; `LLMOS_SERVICE_IDLE_MS` changes the idle limit.
 Do NOT use to stop the service -- send it SIGTERM (`service status` gives
 the pid).
+
+Options:
+  --embed  Queue this collection for background embedding as soon as the service binds.
 
 Example output:
   the llmOS service stopped

@@ -9,7 +9,16 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { QMDStore } from "@tobilu/qmd";
 import { searchMode } from "../src/commands.ts";
-import { documentVectors, openQmd, qmdLocation, search } from "../src/qmd.ts";
+import {
+  documentVectors,
+  needsModel,
+  openQmd,
+  parseStructuredQuery,
+  qmdLocation,
+  StructuredQueryError,
+  search,
+  validateSearchQuery,
+} from "../src/qmd.ts";
 import { cli, isolatedEnv, makeVault, writeFiles } from "./helpers.ts";
 
 const NOTES = {
@@ -142,6 +151,97 @@ describe("search modes", () => {
     expect(searchMode({ semantic: true })).toBe("semantic");
     expect(searchMode({ hybrid: true })).toBe("hybrid");
     expect(searchMode({ semantic: true, hybrid: true })).toBe("hybrid");
+  });
+
+  test("structured lex:/vec:/hyde:/intent: queries route to store.search({ queries }) without expansion", async () => {
+    const calls: string[] = [];
+    const query = [
+      "intent: find aquarium heating requirements",
+      'lex: "zebrafish tank" heater',
+      "vec: fish tank temperature control",
+      "hyde: Keep the zebrafish aquarium heated to 28 C.",
+    ].join("\n");
+    const hits = await search(recordingStore(calls), query, {
+      collection: "llmos",
+      limit: 3,
+      mode: "keyword",
+      rerank: false,
+    });
+    expect(calls).toEqual([
+      `hybrid ${JSON.stringify({
+        queries: [
+          { type: "lex", query: '"zebrafish tank" heater', line: 2 },
+          { type: "vec", query: "fish tank temperature control", line: 3 },
+          { type: "hyde", query: "Keep the zebrafish aquarium heated to 28 C.", line: 4 },
+        ],
+        intent: "find aquarium heating requirements",
+        rerank: false,
+        collection: "llmos",
+        limit: 3,
+      })}`,
+    ]);
+    expect(hits[0]).toMatchObject({ path: "notes/alpha.md", title: "Alpha", score: 0.5 });
+  });
+
+  test("parseStructuredQuery, validateSearchQuery, and needsModel handle valid and invalid forms", () => {
+    expect(parseStructuredQuery("zebrafish")).toBeNull();
+    expect(parseStructuredQuery("lex: zebrafish\nvec: fish tank")).toEqual({
+      queries: [
+        { type: "lex", query: "zebrafish", line: 1 },
+        { type: "vec", query: "fish tank", line: 2 },
+      ],
+    });
+    expect(validateSearchQuery("lex: zebrafish\nvec: fish tank")).toBeNull();
+    expect(validateSearchQuery("x\ny")).toContain("missing a lex:/vec:/hyde:/intent: prefix");
+    expect(validateSearchQuery("zebrafish\n")).toContain("lex:, vec:, hyde:, or intent:");
+    expect(validateSearchQuery("lex: ")).toContain("must include text");
+    expect(validateSearchQuery("intent: find notes")).toContain("intent: cannot appear alone");
+    expect(validateSearchQuery("intent: a\nintent: b\nlex: c")).toContain("only one intent:");
+    expect(validateSearchQuery("expand: a\nlex: b")).toContain("cannot be mixed");
+    expect(() => parseStructuredQuery("x\ny")).toThrow(StructuredQueryError);
+
+    expect(needsModel("zebrafish", "keyword")).toBe(false);
+    expect(needsModel("zebrafish", "semantic")).toBe(true);
+    expect(needsModel("zebrafish", "hybrid")).toBe(true);
+    expect(needsModel("lex: zebrafish", "keyword", false)).toBe(false);
+    expect(needsModel("lex: zebrafish", "keyword", true)).toBe(true);
+    expect(needsModel("lex: zebrafish\nvec: fish tank", "keyword", false)).toBe(true);
+  });
+
+  test("llmos search runs a structured lex: query with --no-rerank against a real index", async () => {
+    const { root, env } = await indexedVault();
+    const result = await cli(root, ["search", "lex: zebrafish", "--no-rerank"], { env });
+    expect(result.exitCode).toBe(0);
+    const hits = JSON.parse(result.stdout) as { path: string }[];
+    expect(hits.map((hit) => hit.path)).toEqual(["notes/alpha.md"]);
+
+    const bad = await cli(root, ["search", "plain\nmultiline"], { env });
+    expect(bad.exitCode).toBe(2);
+    expect(bad.stderr).toContain("missing a lex:/vec:/hyde:/intent: prefix");
+  });
+
+  test("openQmd(location, false) honors models in index.yml without syncing collections", async () => {
+    const { env } = await indexedVault();
+    const config = join(env.QMD_CONFIG_DIR as string, "index.yml");
+    const customEmbed = "hf:example/custom-embed-GGUF/custom-embed-Q8_0.gguf";
+    const customRerank = "hf:example/custom-rerank-GGUF/custom-rerank-Q8_0.gguf";
+    // Replace index.yml with a different collection list AND custom models:
+    // syncConfig=false must preserve the DB's existing `llmos` collection while
+    // picking up the configured models.
+    writeFileSync(
+      config,
+      `models:\n  embed: ${customEmbed}\n  rerank: ${customRerank}\ncollections:\n  other:\n    path: /tmp/other\n    pattern: "**/*.md"\n`,
+    );
+    const store = await openQmd(qmdLocation(env), false);
+    try {
+      expect(store.internal.llm?.embedModelName).toBe(customEmbed);
+      expect(store.internal.llm?.rerankModelName).toBe(customRerank);
+      expect((await store.listCollections()).map((entry) => entry.name)).toEqual(["llmos"]);
+    } finally {
+      await store.close();
+    }
+    expect(process.env.QMD_EMBED_MODEL).toBeUndefined();
+    expect(process.env.QMD_RERANK_MODEL).toBeUndefined();
   });
 });
 

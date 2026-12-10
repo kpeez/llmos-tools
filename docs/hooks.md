@@ -60,7 +60,7 @@ The two flags stop Bun from loading the session's project `.env` and
 | PreToolUse (MCP writes)  | `pre-tool-use`  | `context.ts`  | Supplies the schema and authoring contract before `daily_append_thought`, `file_inbox`, and `set_property` |
 | PreToolUse (Bash)        | `pre-tool-use` (the guard part) | `guard.ts`    | Denies `obsidian-cli` note verbs without `file=`/`path=` and raw `mv`/`rm`/`find -delete` of vault notes, also inside wrappers, `bash -c`, and `$( )` (exit 2, reason on stderr) |
 | PostToolUse (Write/Edit) | `post-tool-use` | `stamp.ts`    | Normalizes and stamps frontmatter, reports authoring findings, and sets the dirty flag for every vault note the tool wrote, stamped or not; gives a shared memory topic note `metadata.node_type: memory` when it lacks it, and leaves memory notes otherwise unstamped and unchecked, except that every vault note, memory notes included, gets a finding when its frontmatter is not valid YAML |
-| Stop                     | `stop`          | `stop.ts`, `sync.ts` | Updates the keyword index **iff** the dirty flag is set, by this turn or by any other process: `llmos reindex --no-embed` (the `llmos` collection, and `memory` when it exists), else `qmd update -c llmos` (qmd scans every collection); never embeds. Then commits changed shared project memory and pushes it |
+| Stop                     | `stop`          | `stop.ts`, `sync.ts` | Updates the keyword index **iff** the dirty flag is set, by this turn or by any other process: `llmos reindex --no-embed` (the `llmos` collection, and `memory` when it exists), else `qmd update -c llmos` (qmd scans every collection); then triggers background embedding for `llmos` through the warm llmOS service (starting `llmos service serve --embed llmos` detached when down, or `qmd embed -c llmos` when `llmos` is absent). Then commits changed shared project memory and pushes it |
 
 ## OpenCode
 
@@ -200,8 +200,10 @@ flag is written to a new `0600` file and renamed into place, and read with
 Writes that bypass these paths do not set it: a Bash command, the Obsidian
 app, a memory sync pull, and the daily digest's own daily-note write. A hook
 failure never blocks the tool call, and the hooks never import qmd (it would cost about 48 ms per call).
-Embedding is left to a hand-run `llmos reindex`; `llmos health` counts the
-documents that still need it.
+After the keyword scan clears the dirty flag, the Stop hook asks the warm
+llmOS service to embed `llmos` in the background (starting `llmos service serve
+--embed llmos` detached when down, or `qmd embed -c llmos` when `llmos` is
+absent). `llmos health` counts any documents still waiting.
 
 In every session, local or cloud, the session-start hook links the agent
 folders of the session's project (`$CLAUDE_PROJECT_DIR`, else the payload

@@ -13,11 +13,16 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
   readFileSync,
+  rmSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import type { QMDStore } from "@tobilu/qmd";
+import { serveService } from "../../src/service.ts";
 import { cli, indexVault, isolatedEnv, makeVault } from "../helpers.ts";
 import {
   dirtyFlag,
@@ -261,4 +266,110 @@ test("a memory note written outside llmos is found by memory search after the St
   expect(result.exitCode).toBe(0);
   expect(existsSync(flag)).toBe(false);
   expect(await search()).toEqual(["projects/demo/memory/heron.md"]);
+});
+
+test("after reindex, asks a running service to embed llmos in the background", async () => {
+  const root = makeVault({ "notes/alpha.md": "# Alpha\n\nFresh content.\n" });
+  const tmp = temporaryFolder();
+  // Short state dir: macOS sockaddr_un limits Unix socket paths to 104 bytes.
+  const state = mkdtempSync(join(tmpdir(), "ls-"));
+  const env = isolatedEnv({ LLMOS_SERVICE: "on", XDG_STATE_HOME: state });
+  await indexVault(root, env, { llmos: "**/*.md" });
+
+  const { openQmd } = await import("../../src/qmd.ts");
+  const embeds: string[] = [];
+  const service = await serveService({
+    env,
+    openStore: async (location) => {
+      const real = await openQmd(location, false);
+      return {
+        internal: real.internal,
+        listCollections: () => real.listCollections(),
+        searchVector: async () => [],
+        embed: async ({ collection }: { collection: string }) => {
+          embeds.push(collection);
+          return {};
+        },
+        close: () => real.close(),
+      } as unknown as QMDStore;
+    },
+  });
+  try {
+    const log = join(tmp, "calls.log");
+    const binDir = join(tmp, "bin");
+    stub(binDir, "llmos", log);
+    const flag = dirtyFlag(tmp, root);
+    const stateFlag = join(state, "llmos", "dirty", flag.split("/").at(-1) as string);
+    mkdirSync(dirname(stateFlag), { recursive: true, mode: 0o700 });
+    writeFileSync(stateFlag, "tok\n");
+
+    const result = runHook("stop", { session_id: "sess-embed" }, tmp, {
+      root,
+      env: { ...env, PATH: `${binDir}:/usr/bin:/bin` },
+    });
+    expect(result.exitCode).toBe(0);
+    expect(existsSync(stateFlag)).toBe(false);
+    expect(calls(log)).toEqual(["llmos reindex --no-embed"]);
+    for (let i = 0; i < 60 && embeds.length === 0; i++) await Bun.sleep(25);
+    expect(embeds).toEqual(["llmos"]);
+  } finally {
+    await service.close();
+    rmSync(state, { recursive: true, force: true });
+  }
+});
+
+test("starts the warm service with --embed llmos when down and an index exists", async () => {
+  const tmp = temporaryFolder();
+  const state = mkdtempSync(join(tmpdir(), "ls-"));
+  try {
+    const log = join(tmp, "calls.log");
+    const binDir = join(tmp, "bin");
+    stub(binDir, "llmos", log);
+    const indexPath = join(tmp, "index.sqlite");
+    writeFileSync(indexPath, "");
+    const root = vaultOf(tmp);
+    const flag = dirtyFlag(tmp, root);
+    const stateFlag = join(state, "llmos", "dirty", flag.split("/").at(-1) as string);
+    mkdirSync(dirname(stateFlag), { recursive: true, mode: 0o700 });
+    writeFileSync(stateFlag, "tok\n");
+
+    const result = runHook("stop", { session_id: "sess-start" }, tmp, {
+      root,
+      env: {
+        PATH: `${binDir}:/usr/bin:/bin`,
+        INDEX_PATH: indexPath,
+        XDG_STATE_HOME: state,
+        LLMOS_SERVICE: "on",
+      },
+    });
+    expect(result.exitCode).toBe(0);
+    expect(existsSync(stateFlag)).toBe(false);
+    for (let i = 0; i < 60 && calls(log).length < 2; i++) await Bun.sleep(25);
+    expect(calls(log)).toEqual(["llmos reindex --no-embed", "llmos service serve --embed llmos"]);
+  } finally {
+    rmSync(state, { recursive: true, force: true });
+  }
+});
+
+test("falls back to detached qmd embed when llmos is absent and an index exists", async () => {
+  const tmp = temporaryFolder();
+  const log = join(tmp, "calls.log");
+  const binDir = join(tmp, "bin");
+  stub(binDir, "qmd", log);
+  const indexPath = join(tmp, "index.sqlite");
+  writeFileSync(indexPath, "");
+  const flag = setFlag(tmp);
+
+  const result = runHook("stop", { session_id: "sess-qmd-embed" }, tmp, {
+    root: vaultOf(tmp),
+    env: {
+      PATH: `${binDir}:/usr/bin:/bin`,
+      INDEX_PATH: indexPath,
+      LLMOS_SERVICE: "on",
+    },
+  });
+  expect(result.exitCode).toBe(0);
+  expect(existsSync(flag)).toBe(false);
+  for (let i = 0; i < 60 && calls(log).length < 2; i++) await Bun.sleep(25);
+  expect(calls(log)).toEqual(["qmd update -c llmos", "qmd embed -c llmos"]);
 });
