@@ -47,11 +47,11 @@ Then check the output:
 
 Every ingested drop leaves `raw/`. `file-inbox` moves it, or you delete it.
 After a capture from a drop, delete the drop, so the inbox does not list the
-same source twice. Git keeps its history. Use
-`obsidian-cli vault="llmOS" delete path="raw/<name>.md"`; a hook blocks raw
-`rm` on vault notes.
+same source twice. Git keeps its history. Use `llmos delete raw/<name>.md`;
+it moves the note into `.trash/` by an exclusive rename that never overwrites
+and works with Obsidian closed (a hook blocks raw `rm` on vault notes).
 
-`file-inbox` and `obsidian-cli delete` need the running Obsidian app.
+`file-inbox` needs the running Obsidian app so backlinks update.
 `file-inbox` exits 3 when the app is not running. Then leave the drop and say
 so.
 

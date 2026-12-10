@@ -4,8 +4,10 @@ import {
   existsSync,
   lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   realpathSync,
+  renameSync,
   statSync,
   symlinkSync,
   writeFileSync,
@@ -307,8 +309,117 @@ describe("headless writes", () => {
       stderr: "",
     });
     expect(open.calls).toEqual([
+      ["vault=llmOS", "eval", "code=app.vault.getConfig('alwaysUpdateLinks')"],
       ["vault=llmOS", "move", "path=notes/alpha.md", "to=archive/alpha.md"],
     ]);
+  });
+
+  test("move enables alwaysUpdateLinks when off, and refuses when it stays off", async () => {
+    const root = makeVault({ "notes/alpha.md": ALPHA });
+    const initiallyOff = recordedObsidian(root, { linksOn: false });
+    const moved = await cli(root, ["move", "alpha", "archive/alpha.md"], {
+      obsidian: initiallyOff.runner,
+    });
+    expect(moved.exitCode).toBe(0);
+    expect(initiallyOff.calls).toEqual([
+      ["vault=llmOS", "eval", "code=app.vault.getConfig('alwaysUpdateLinks')"],
+      ["vault=llmOS", "eval", "code=app.vault.setConfig('alwaysUpdateLinks', true)"],
+      ["vault=llmOS", "eval", "code=app.vault.getConfig('alwaysUpdateLinks')"],
+      ["vault=llmOS", "move", "path=notes/alpha.md", "to=archive/alpha.md"],
+    ]);
+    expect(existsSync(join(root, "notes/alpha.md"))).toBe(false);
+    expect(read(root, "archive/alpha.md")).toBe(ALPHA);
+
+    const root2 = makeVault({ "notes/alpha.md": ALPHA });
+    const refused = recordedObsidian(root2, { linksOn: false, refuseSetLinks: true });
+    const result = await cli(root2, ["move", "alpha", "archive/alpha.md"], {
+      obsidian: refused.runner,
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("alwaysUpdateLinks");
+    expect(refused.calls.map((call) => call[1])).toEqual(["eval", "eval", "eval"]);
+    expect(read(root2, "notes/alpha.md")).toBe(ALPHA);
+    expect(existsSync(join(root2, "archive/alpha.md"))).toBe(false);
+  });
+
+  test("move catches exit-0 errors and silent no-ops by verifying disk state", async () => {
+    const root = makeVault({ "notes/alpha.md": ALPHA });
+    const exitZeroError = (argv: string[]) =>
+      argv[1] === "eval"
+        ? { exitCode: 0, stdout: "=> true\n", stderr: "" }
+        : { exitCode: 0, stdout: "Error: target folder locked\n", stderr: "" };
+    const failed = await cli(root, ["move", "alpha", "archive/alpha.md"], {
+      obsidian: exitZeroError,
+    });
+    expect(failed.exitCode).toBe(1);
+    expect(failed.stderr).toContain("Error: target folder locked");
+    expect(read(root, "notes/alpha.md")).toBe(ALPHA);
+
+    const silentNoOp = (argv: string[]) =>
+      argv[1] === "eval"
+        ? { exitCode: 0, stdout: "=> true\n", stderr: "" }
+        : { exitCode: 0, stdout: "", stderr: "" };
+    const noop = await cli(root, ["move", "alpha", "archive/alpha.md"], {
+      obsidian: silentNoOp,
+    });
+    expect(noop.exitCode).toBe(1);
+    expect(noop.stderr).toContain("exited 0");
+    expect(noop.stderr).toContain("still in place");
+    expect(read(root, "notes/alpha.md")).toBe(ALPHA);
+  });
+
+  test("move refuses when destination already exists, handles folders, and reports timed-out moves", async () => {
+    const root = makeVault({
+      "notes/alpha.md": ALPHA,
+      "archive/taken.md": "# Taken\n",
+    });
+    const open = recordedObsidian(root);
+    const exists = await cli(root, ["move", "alpha", "archive/taken.md"], {
+      obsidian: open.runner,
+    });
+    expect(exists.exitCode).toBe(1);
+    expect(exists.stderr).toContain("destination already exists");
+    expect(open.calls).toEqual([]);
+
+    const intoFolder = await cli(root, ["move", "alpha", "archive/"], { obsidian: open.runner });
+    expect(intoFolder.exitCode).toBe(0);
+    expect(intoFolder.stdout).toBe("Moved: notes/alpha.md -> archive/alpha.md\n");
+    expect(existsSync(join(root, "notes/alpha.md"))).toBe(false);
+    expect(read(root, "archive/alpha.md")).toBe(ALPHA);
+
+    const root2 = makeVault({ "notes/alpha.md": ALPHA });
+    const timedOutAfterRename = (argv: string[]) => {
+      if (argv[1] === "eval") return { exitCode: 0, stdout: "=> true\n", stderr: "" };
+      mkdirSync(join(root2, "archive"), { recursive: true });
+      renameSync(join(root2, "notes/alpha.md"), join(root2, "archive/alpha.md"));
+      return { exitCode: 124, stdout: "", stderr: "obsidian-cli timed out after 30 s" };
+    };
+    const timed = await cli(root2, ["move", "alpha", "archive/alpha.md"], {
+      obsidian: timedOutAfterRename,
+    });
+    expect(timed.exitCode).toBe(0);
+    expect(timed.stdout).toContain("Moved: notes/alpha.md -> archive/alpha.md");
+    expect(timed.stdout).toContain("timed out while Obsidian finished");
+  });
+
+  test("delete moves notes to .trash/ without Obsidian and never overwrites earlier deletions", async () => {
+    const root = makeVault({ "raw/drop.md": "# First drop\n" });
+    const closed = recordedObsidian(root, true);
+    const first = await cli(root, ["delete", "raw/drop.md"], { obsidian: closed.runner });
+    expect(first.exitCode).toBe(0);
+    expect(first.stdout).toMatch(/^Deleted: raw\/drop\.md -> \.trash\/drop-.*\.md\n$/);
+    expect(existsSync(join(root, "raw/drop.md"))).toBe(false);
+    expect(closed.calls).toEqual([]);
+
+    writeFileSync(join(root, "raw/drop.md"), "# Second drop\n");
+    const second = await cli(root, ["delete", "raw/drop.md"], { obsidian: closed.runner });
+    expect(second.exitCode).toBe(0);
+    expect(existsSync(join(root, "raw/drop.md"))).toBe(false);
+
+    const trashed = readdirSync(join(root, ".trash")).sort();
+    expect(trashed).toHaveLength(2);
+    const bodies = trashed.map((name) => read(root, `.trash/${name}`)).sort();
+    expect(bodies).toEqual(["# First drop\n", "# Second drop\n"]);
   });
 });
 
@@ -322,7 +433,7 @@ describe("file-inbox", () => {
       obsidian: obsidian.runner,
     });
     expect(result.stdout).toBe("Filed: capture-1 -> knowledge/some-note.md\n");
-    expect(obsidian.calls.map((call) => call[1])).toEqual(["move"]);
+    expect(obsidian.calls.map((call) => call[1])).toEqual(["eval", "move"]);
     const filed = read(root, "knowledge/some-note.md");
     expect(filed).toBe(
       '---\ncategories:\n  - "[[Knowledge]]"\ncreated: 2026-07-16\n---\n\n# Capture\n',
@@ -389,5 +500,20 @@ describe("file-inbox", () => {
     });
     expect(result.exitCode).toBe(3);
     expect(read(root, "raw/capture-1.md")).toBe(capture);
+  });
+
+  test("fails cleanly when obsidian-cli exits 0 without moving the inbox note", async () => {
+    const root = makeVault({ "raw/capture-1.md": capture });
+    const silentNoOp = (argv: string[]) =>
+      argv[1] === "eval"
+        ? { exitCode: 0, stdout: "=> true\n", stderr: "" }
+        : { exitCode: 0, stdout: "", stderr: "" };
+    const result = await cli(root, ["file-inbox", "capture-1", "knowledge/x.md"], {
+      obsidian: silentNoOp,
+    });
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr).toContain("still in place");
+    expect(read(root, "raw/capture-1.md")).toBe(capture);
+    expect(existsSync(join(root, "knowledge/x.md"))).toBe(false);
   });
 });

@@ -48,8 +48,15 @@ import {
   projectScope,
   saveMemory,
 } from "./memory.ts";
-import { openQmd, qmdLocation, type Searcher, searchMemoryNotes, storeSearcher } from "./qmd.ts";
-import { afterMemoryWrite, viaService } from "./service-client.ts";
+import {
+  openQmd,
+  qmdLocation,
+  type Searcher,
+  searchMemoryNotes,
+  storeSearcher,
+  validateSearchQuery,
+} from "./qmd.ts";
+import { afterMemoryWrite, requestVaultEmbed, viaService } from "./service-client.ts";
 import { VaultModel, walkVault } from "./vault.ts";
 import { realTarget, WriteRefused } from "./vault-file.ts";
 import { stampNote } from "./write.ts";
@@ -75,6 +82,18 @@ function prose(max: number) {
     .min(1)
     .max(max)
     .refine((value) => !CONTROL_EXCEPT_LINES.test(value), "must not contain control characters");
+}
+
+/** Plain single-line query or structured `lex:`/`vec:`/`hyde:`/`intent:` query document. */
+function searchQuery(max: number) {
+  return z
+    .string()
+    .min(1)
+    .max(max)
+    .superRefine((value, ctx) => {
+      const error = validateSearchQuery(value);
+      if (error !== null) ctx.addIssue({ code: "custom", message: error });
+    });
 }
 
 const MEMORY_PROJECT =
@@ -292,9 +311,13 @@ function tools(): Tool[] {
       name: "search",
       command: searchCommand,
       schema: z.strictObject({
-        query: line(1000).describe(help(searchCommand, "query")),
+        query: searchQuery(2000).describe(help(searchCommand, "query")),
         semantic: z.boolean().optional().describe(help(searchCommand, "semantic")),
         hybrid: z.boolean().optional().describe(help(searchCommand, "hybrid")),
+        rerank: z
+          .boolean()
+          .optional()
+          .describe("Set false to skip LLM reranking on structured or hybrid queries (RRF only)."),
         limit: z
           .int()
           .min(1)
@@ -304,11 +327,10 @@ function tools(): Tool[] {
       }),
       annotations: READ,
       note:
-        "In this server: semantic: true selects vector search and hybrid: true the full " +
-        "pipeline (it wins when both are set). The search runs on the llmOS collection. The " +
-        "llmOS service keeps the models loaded for every session on this host, and the first " +
-        "search starts it when it is down; that search loads the models in this server, " +
-        "which qmd unloads after 5 minutes idle.",
+        "In this server: pass newline-separated lex:/vec:/hyde:/intent: lines for structured " +
+        "search without LLM query expansion, or semantic: true / hybrid: true for plain queries " +
+        "(hybrid wins when both are set). Pass rerank: false to skip LLM reranking. Runs on the " +
+        "llmOS collection through the warm llmOS service, starting it when down.",
       // The handler opens and closes its own store, which would load the
       // models again on every call that uses them; the service, or the
       // warm store when the service is down, keeps them.
@@ -317,6 +339,7 @@ function tools(): Tool[] {
           collection: COLLECTION,
           limit: (args.limit as number | undefined) ?? 10,
           mode: searchMode(args as Values),
+          ...(args.rerank !== undefined ? { rerank: args.rerank as boolean } : {}),
         });
         return { json: hits };
       },
@@ -415,6 +438,7 @@ function tools(): Tool[] {
         const root = rootOf(state);
         const outcome = await run(thought, { text: args.text as string }, state);
         stamp(state, root, [`${DAILY_DIR}/${state.context.today()}.md`]);
+        await requestVaultEmbed(state.context.env, COLLECTION, { start: false, update: true });
         return outcome;
       },
     },
@@ -441,6 +465,7 @@ function tools(): Tool[] {
         }
         const outcome = await run(fileInbox, { note, destination }, state);
         stamp(state, root, [target]);
+        await requestVaultEmbed(state.context.env, COLLECTION, { start: false, update: true });
         return outcome;
       },
     },
@@ -467,6 +492,7 @@ function tools(): Tool[] {
           state,
         );
         stamp(state, root, [note]);
+        await requestVaultEmbed(state.context.env, COLLECTION, { start: false, update: true });
         return outcome;
       },
     },
@@ -481,7 +507,7 @@ function describe(tool: Tool): string {
 
 export const INSTRUCTIONS = `Tools for the shared llmOS Obsidian vault (the vault in $LLMOS_ROOT or ~/.config/llmos/config.json).
 Prefer them to the llmos command line: arguments need no shell quoting, and the vault model and search models stay loaded.
-Read: read (one note; section for one heading, properties_only for the frontmatter), list (the properties of every note under a folder), neighbors and subgraph (links), check (unlinked references and Markdown that renders wrongly), health (vault hygiene), search (qmd keyword search by default; semantic: true for vector search, about 1 s; hybrid: true for query expansion and reranking, 13 to 22 s, only when the others miss).
+Read: read (one note; section for one heading, properties_only for the frontmatter), list (the properties of every note under a folder), neighbors and subgraph (links), check (unlinked references and Markdown that renders wrongly), health (vault hygiene), search (qmd keyword by default; semantic: true for vector search; structured lex:/vec: lines to combine keyword and vector search without LLM query expansion; hybrid: true only when those miss).
 Write: daily_append_thought (a paragraph under ## Thoughts in today's daily note), file_inbox (file an inbox note; needs the running Obsidian app), set_property (one frontmatter property). Write tools stamp updated themselves.
 Memory: memory_save (one shared project memory: a topic note and its MEMORY.md index line), memory_search (the memories that match a query; semantic by default), memory_forget (delete one memory). Save a fact any agent can use; one session's progress is not a memory.
 Before creating or materially editing a note, follow the vault's AGENTS.md and authoring.md. Paths are vault-relative; nothing outside the vault is read or written.`;
