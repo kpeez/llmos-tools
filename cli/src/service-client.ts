@@ -9,14 +9,7 @@
  * than it did without the service.
  */
 
-import { existsSync } from "node:fs";
-import {
-  MEMORY_COLLECTION,
-  openQmd,
-  QmdCollectionMissing,
-  qmdLocation,
-  type Searcher,
-} from "./qmd.ts";
+import { QmdCollectionMissing, qmdLocation, type Searcher } from "./qmd.ts";
 import {
   callService,
   type EmbedTriggerOutcome,
@@ -73,39 +66,4 @@ export function viaService(env: Env, local: Searcher, options: { start: boolean 
     }
     return local(query, search);
   };
-}
-
-/**
- * After a memory is saved or forgotten: bring the keyword index up to date
- * (no model), and ask a running service to embed the change in the
- * background. The index step uses the `memory` collection, else `llmos`
- * while the `memory` collection is missing. A service that is not running
- * is not started: a save never begins a model load. The note is already
- * written, so a failure here is a warning, returned as text.
- */
-export async function afterMemoryWrite(env: Env): Promise<string | null> {
-  const location = qmdLocation(env);
-  // Never create an index just to update it.
-  if (!existsSync(location.dbPath)) return null;
-  let collection: string | null = null;
-  try {
-    const store = await openQmd(location, false);
-    try {
-      const names = (await store.listCollections()).map((entry) => entry.name);
-      collection = names.includes(MEMORY_COLLECTION)
-        ? MEMORY_COLLECTION
-        : names.includes("llmos")
-          ? "llmos"
-          : null;
-      if (collection !== null) await store.update({ collections: [collection] });
-    } finally {
-      await store.close();
-    }
-  } catch (error) {
-    return `the search index was not updated: ${error instanceof Error ? error.message : error}`;
-  }
-  if (collection === MEMORY_COLLECTION) {
-    await callService(env, "embed", { collection, index: location.dbPath }, 5000);
-  }
-  return null;
 }

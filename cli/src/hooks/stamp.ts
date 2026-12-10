@@ -15,10 +15,10 @@
 
 import { existsSync, lstatSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { checkNote, type Finding, frontmatterFinding, INVALID_FRONTMATTER } from "../authoring.ts";
+import { checkNote, type Finding, INVALID_FRONTMATTER } from "../authoring.ts";
 import { markDirty } from "../dirty.ts";
 import { Frontmatter } from "../frontmatter.ts";
-import { isMemoryNote, MEMORY_INDEX } from "../layout.ts";
+import { isMemoryNote } from "../layout.ts";
 import { type Note, type NoteSource, readSource, VaultModel } from "../vault.ts";
 import { decodeText } from "../vault-file.ts";
 import { withNoteLock } from "../write.ts";
@@ -69,25 +69,6 @@ export function stampNote(path: string, date = localDate()): boolean {
   // birth time (Obsidian's created time), extended attributes, and hard links.
   if (stamped !== text) writeFileSync(path, stamped);
   return true;
-}
-
-/**
- * Give a shared memory topic note `metadata.node_type: memory`, as
- * `llmos memory save` and Claude Code write it, so no agent has to remember
- * the field. Other values keep their text, quoting, and comments. `MEMORY.md`,
- * a note with any `metadata.node_type`, a note whose `metadata` is not a map,
- * and a note the serializer refuses stay unchanged.
- */
-export function stampMemoryNote(path: string): void {
-  if (basename(path) === MEMORY_INDEX) return;
-  try {
-    const text = readText(path);
-    const frontmatter = Frontmatter.parse(text);
-    const metadata = frontmatter.properties.metadata;
-    if (metadata && typeof metadata === "object" && "node_type" in metadata) return;
-    const stamped = frontmatter.setInMap("metadata", "node_type", "memory").toString();
-    if (stamped !== text) writeFileSync(path, stamped);
-  } catch {}
 }
 
 interface Listed {
@@ -219,19 +200,6 @@ function authoringLines(root: string, paths: string[], listed: Listed[]): string
   return lines;
 }
 
-/** The invalid-frontmatter findings of memory notes, which get no other check. */
-function memoryLines(root: string, paths: string[]): string[] {
-  const lines: string[] = [];
-  for (const path of paths) {
-    try {
-      const relative = path.slice(root.length + 1);
-      const finding = frontmatterFinding(readSource(relative, readText(path)));
-      if (finding) lines.push(findingLine(relative, finding));
-    } catch {}
-  }
-  return lines;
-}
-
 export async function postToolUse(data: Payload): Promise<string | null> {
   const root = resolvedRoot();
   if (root === null) return null;
@@ -247,12 +215,12 @@ export async function postToolUse(data: Payload): Promise<string | null> {
 
   const rootPrefix = root.endsWith("/") ? root : `${root}/`;
   const durableTargets: string[] = [];
-  const memoryTargets: string[] = [];
   for (const target of targets) {
     const relative = target.slice(rootPrefix.length);
-    if (isMemoryNote(relative)) memoryTargets.push(target);
-    else durableTargets.push(target);
+    if (!isMemoryNote(relative)) durableTargets.push(target);
   }
+
+  if (durableTargets.length === 0) return null;
 
   // List the vault only when a durable note could have an unlinked-reference
   // finding (the listing is the slowest part of this hook), and start it before
@@ -266,19 +234,15 @@ export async function postToolUse(data: Payload): Promise<string | null> {
       root,
       () => {
         for (const target of durableTargets) stampNote(target);
-        for (const target of memoryTargets) stampMemoryNote(target);
       },
       STAMP_LOCK_WAIT_MS,
     );
   } catch {
     lines.push(
-      `The vault's note lock was busy for ${STAMP_LOCK_WAIT_MS / 1000} s, so this hook did not stamp or normalize ${targets.length} note(s). Another write holds the lock; the next write of each note stamps it.`,
+      `The vault's note lock was busy for ${STAMP_LOCK_WAIT_MS / 1000} s, so this hook did not stamp or normalize ${durableTargets.length} note(s). Another write holds the lock; the next write of each note stamps it.`,
     );
   }
-  lines.push(...memoryLines(root, memoryTargets));
-  if (durableTargets.length > 0) {
-    const listed = await listing;
-    if (listed) lines.push(...authoringLines(root, durableTargets, listed));
-  }
+  const listed = await listing;
+  if (listed) lines.push(...authoringLines(root, durableTargets, listed));
   return render(lines.slice(0, MAX_FINDINGS));
 }

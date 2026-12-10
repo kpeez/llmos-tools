@@ -29,15 +29,7 @@ import { basename, delimiter, join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { fileSha256, heartbeatPath, readHeartbeats } from "./heartbeat.ts";
 import { mcpCheck } from "./mcp-check.ts";
-import { MEMORY_TOOLS } from "./mcp-names.ts";
-import {
-  indexedPaths,
-  MEMORY_COLLECTION,
-  MEMORY_PATTERN,
-  openQmd,
-  qmdLocation,
-  unembeddedIn,
-} from "./qmd.ts";
+import { indexedPaths, openQmd, qmdLocation } from "./qmd.ts";
 import { run as runProcess } from "./run.ts";
 import { serviceDisabled, servicePaths, serviceStatus } from "./service-client.ts";
 
@@ -214,12 +206,6 @@ export async function doctor(env: Env): Promise<{ lines: string[]; exitCode: num
   let indexed = false;
   let retrieved = false;
   let collectionOk = false;
-  let memoryCollection: {
-    path: string;
-    pattern: string;
-    unembedded: number;
-    total: number;
-  } | null = null;
   if (!rootValid || root === null) {
     fail("qmd-collection", "blocked by vault-root failure", ROOT_REPAIR);
   } else if (!existsSync(location.dbPath)) {
@@ -242,17 +228,6 @@ export async function doctor(env: Env): Promise<{ lines: string[]; exitCode: num
         } else {
           collectionOk = true;
           pass("qmd-collection", `llmos -> ${path}`);
-          const memory = (await store.listCollections()).find(
-            (entry) => entry.name === MEMORY_COLLECTION,
-          );
-          if (memory) {
-            memoryCollection = {
-              path: realOrSelf(memory.pwd),
-              pattern: memory.glob_pattern,
-              unembedded: unembeddedIn(store, MEMORY_COLLECTION),
-              total: memory.active_count,
-            };
-          }
           indexed = (await indexedPaths(store, "llmos"))?.has("llmOS.md") ?? false;
           const document = await store.get("qmd://llmos/llmOS.md", { includeBody: true });
           const body = "body" in document ? document.body : undefined;
@@ -285,30 +260,6 @@ export async function doctor(env: Env): Promise<{ lines: string[]; exitCode: num
   } else {
     fail("qmd-index", "blocked by qmd-collection failure", collectionRepair);
     fail("qmd-retrieval", "blocked by qmd-collection failure", collectionRepair);
-  }
-
-  if (collectionOk && root !== null) {
-    const add = `qmd collection add "${root}" --name ${MEMORY_COLLECTION} --mask '${MEMORY_PATTERN}'`;
-    const found = memoryCollection as typeof memoryCollection;
-    if (found === null) {
-      fail(
-        "qmd-memory-collection",
-        "the memory collection is missing, so memory search uses the llmos collection and new memories are not embedded in the background",
-        add,
-      );
-    } else if (found.path !== root || found.pattern !== MEMORY_PATTERN) {
-      fail(
-        "qmd-memory-collection",
-        `memory is ${found.pattern} in ${found.path}, expected ${MEMORY_PATTERN} in ${root}`,
-        `qmd collection remove ${MEMORY_COLLECTION} && ${add}`,
-      );
-    } else {
-      pass("qmd-memory-collection", `memory -> ${found.path} (${found.pattern})`);
-      pass(
-        "memory-embeddings",
-        `${found.unembedded} of ${found.total} memory notes lack an embedding${found.unembedded > 0 ? " (llmos reindex embeds them; a running service does it after a save)" : ""}`,
-      );
-    }
   }
 
   // service: one warm model set for every session; it starts on first use, so "not running" is fine.
@@ -365,38 +316,6 @@ function insideInstalls(path: string, env: Env): boolean {
   }
 }
 
-/** A Hermes tool-filter entry: an exact name or an fnmatch glob (`*`, `?`). */
-function filterMatches(entry: string, name: string): boolean {
-  const pattern = entry
-    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
-    .replace(/\*/g, ".*")
-    .replace(/\?/g, ".");
-  return new RegExp(`^${pattern}$`).test(name);
-}
-
-/**
- * Whether Hermes registers none of the server's memory tools: the provider
- * serves them, so the MCP copies would be a second set. As Hermes reads
- * `tools`: `include` is a whitelist and wins; else `exclude` is a blacklist.
- */
-function hidesMemoryTools(server: unknown): boolean {
-  const tools =
-    server !== null && typeof server === "object"
-      ? (server as Record<string, unknown>).tools
-      : undefined;
-  const filter =
-    tools !== null && typeof tools === "object" ? (tools as Record<string, unknown>) : {};
-  const names = (value: unknown): string[] | null =>
-    Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : null;
-  const include = names(filter.include);
-  const exclude = names(filter.exclude) ?? [];
-  return MEMORY_TOOLS.every((tool) =>
-    include !== null
-      ? !include.some((entry) => filterMatches(entry, tool))
-      : exclude.some((entry) => filterMatches(entry, tool)),
-  );
-}
-
 /** The parts of a Hermes profile that `llmos` needs, by the name the doctor reports. */
 function hermesProfileGaps(home: string, env: Env): string[] {
   let config: Record<string, unknown> = {};
@@ -417,11 +336,6 @@ function hermesProfileGaps(home: string, env: Env): string[] {
   const gaps: string[] = [];
   const servers = section("mcp_servers");
   if (!("llmos" in servers)) gaps.push("the llmos MCP server (mcp_servers.llmos)");
-  else if (!hidesMemoryTools(servers.llmos)) {
-    gaps.push(
-      'the llmos MCP server without its memory tools (mcp_servers.llmos.tools.exclude: ["memory_*"])',
-    );
-  }
   if (section("memory").provider !== "llmos") {
     gaps.push("the llmos memory provider (memory.provider: llmos)");
   }

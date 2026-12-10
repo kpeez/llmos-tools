@@ -13,33 +13,10 @@ service, which keeps the search models loaded for every session on the host
 | --- | --- |
 | `read`, `list`, `neighbors`, `subgraph`, `check`, `health`, `search` | Read |
 | `daily_append_thought`, `file_inbox`, `set_property` | Write; each stamps `updated` on the notes it changes |
-| `memory_save`, `memory_search`, `memory_forget` | Shared project memory (`projects/<project>/memory/`) |
-
-The memory tools write the notes and `MEMORY.md` index lines that Claude Code
-writes through `autoMemoryDirectory`, so every agent shares one store. They
-take an optional `project`, a folder name under `projects/`, never a path.
-The session-start context names the session's project, so agents pass it.
-Without it, the session's folder picks the project: the client's first MCP
-root (Claude Code sends the project), then `CLAUDE_PROJECT_DIR`, then the
-folder the agent started the launcher in, which the launcher passes as
-`LLMOS_SESSION_CWD` unless that is its own plugin folder (Codex starts it
-there, and Codex sends no roots). A folder outside every vault project uses
-`personal`; a worktree uses its main checkout's project. With no signal at
-all, the call fails instead of guessing: the server's own folder is its
-install, not the session's. `memory_save` fails when the index would
-pass 200 lines or 25,000 bytes, because agents load only that much.
-`memory_search` reads the `memory` qmd collection (`projects/*/memory/*.md`:
-the top-level notes of every memory folder) and keeps the notes of the
-session's project, never its index. While that collection is missing, it
-reads the `llmos` collection and keeps only the topic notes directly in the
-memory folder; `llmos doctor` gives the command that adds the collection.
-`memory_save` and `memory_forget` update the keyword index of that collection,
-so a keyword search finds the change at once; a running service also embeds it
-in the background.
 
 Each tool runs the handler of the matching `llmos` command, and its
 description comes from that command's help. The server serves only the llmOS
-vault and its `llmos` and `memory` qmd collections. Arguments come from a model, so each
+vault and its `llmos` qmd collection. Arguments come from a model, so each
 handler checks them again, every note must resolve to a real path inside the
 real vault root (symbolic links resolved), and there is no shell, move, create,
 or arbitrary-file tool. The vault model is read again when a note file
@@ -52,7 +29,7 @@ and returns only the properties of the notes under it unless
 `properties_only` is false. The session-start hook tells agents to use these
 tools before `Grep` and `Read`.
 
-The `search` and `memory_search` tools ask the service first. When no service
+The `search` tool asks the service first. When no service
 runs, the call starts one in the background and answers from the server's own
 qmd store, as the server did before the service existed. When the service
 cannot start or fails, the server keeps using its own store, so `llmos mcp`

@@ -98,7 +98,6 @@ describe("the protocol", () => {
       search({ limit: 0 }),
       search({ mode: "deep" }),
       search({ index: `${index}.other` }),
-      search({ collection: "memory" }),
       `${JSON.stringify({ id: 2, method: "search", params: { query: "x".repeat(20_000) } })}\n`,
     ]);
     expect(ok).toMatchObject({ id: 7, ok: true });
@@ -115,7 +114,6 @@ describe("the protocol", () => {
       [false, "bad_request"],
       [false, "bad_request"],
       [false, "index_mismatch"],
-      [false, "collection_missing"],
       [false, "bad_request"],
     ]);
     await service.close();
@@ -345,7 +343,7 @@ describe("the fallback", () => {
   });
 });
 
-describe("memory writes", () => {
+describe("background embed", () => {
   /**
    * A service whose store records embeds; the real index is behind it. The
    * first `busyAttempts` embeds fail as qmd's `EmbedLockBusyError` does.
@@ -378,67 +376,16 @@ describe("memory writes", () => {
     });
   }
 
-  const SAVE = ["memory", "save", "pump", "The pump", "The sump pump hums.", "--project", "demo"];
-
-  test("a save updates the keyword index at once, with or without the memory collection", async () => {
-    const configs: Record<string, string>[] = [
-      { llmos: "**/*.md", memory: "projects/*/memory/*.md" },
-      { llmos: "**/*.md" },
-    ];
-    for (const collections of configs) {
-      const root = makeVault(NOTES);
-      const env = isolatedEnv();
-      await indexVault(root, env, collections);
-      const saved = await cli(root, SAVE, { env });
-      expect(saved.exitCode).toBe(0);
-      const found = await cli(
-        root,
-        ["memory", "search", "sump", "--keyword", "--project", "demo"],
-        { env },
-      );
-      expect(JSON.parse(found.stdout).map((entry: SearchHit) => entry.path)).toEqual([
-        "projects/demo/memory/pump.md",
-      ]);
-      const forgot = await cli(root, ["memory", "forget", "pump", "--project", "demo"], { env });
-      expect(forgot.exitCode).toBe(0);
-      const gone = await cli(root, ["memory", "search", "sump", "--keyword", "--project", "demo"], {
-        env,
-      });
-      expect(JSON.parse(gone.stdout)).toEqual([]);
-    }
-  });
-
-  test("a save asks a running service to embed the memory collection", async () => {
-    const root = makeVault(NOTES);
-    const env = liveEnv();
-    await indexVault(root, env, { llmos: "**/*.md", memory: "projects/*/memory/*.md" });
-    const embeds: string[] = [];
-    const service = await recordingService(env, embeds);
-    expect((await cli(root, SAVE, { env })).exitCode).toBe(0);
-    await waitFor("the embed", () => embeds.length > 0);
-    expect(embeds).toEqual(["memory"]);
-    await service.close();
-  });
-
   test("an embed tries again while qmd reports the index busy", async () => {
     const root = makeVault(NOTES);
     const env = liveEnv();
-    await indexVault(root, env, { llmos: "**/*.md", memory: "projects/*/memory/*.md" });
+    await indexVault(root, env, { llmos: "**/*.md" });
     const embeds: string[] = [];
     const service = await recordingService(env, embeds, 2);
-    await callService(env, "embed", { collection: "memory" });
+    await callService(env, "embed", { collection: "llmos" });
     await waitFor("the embed", () => embeds.length > 0);
-    expect(embeds).toEqual(["memory"]);
+    expect(embeds).toEqual(["llmos"]);
     await service.close();
-  });
-
-  test("a save with no service running starts none", async () => {
-    const root = makeVault(NOTES);
-    const env = liveEnv();
-    await indexVault(root, env, { llmos: "**/*.md", memory: "projects/*/memory/*.md" });
-    expect((await cli(root, SAVE, { env })).exitCode).toBe(0);
-    await Bun.sleep(500);
-    expect(await serviceStatus(env)).toBeNull();
   });
 });
 

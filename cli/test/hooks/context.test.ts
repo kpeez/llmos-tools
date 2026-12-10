@@ -204,7 +204,7 @@ describe("session-start", () => {
     expect(Date.now() - Date.parse(beats.codex.time)).toBeLessThan(60_000);
   });
 
-  test("delivers shared project memory based on provider and existing Claude settings", () => {
+  test("does not inject shared project MEMORY.md in session-start", () => {
     const tmp = temporaryFolder();
     const vault = contextVault(join(tmp, "vault"));
     writeFile(join(vault, "projects", "my-repo", "memory", "MEMORY.md"), "# Index\n\n- topic-a\n");
@@ -212,86 +212,20 @@ describe("session-start", () => {
     mkdirSync(repo);
     git(repo, "init", "--quiet");
 
-    // First Claude session (settings.local.json did not exist before the hook ran): injects MEMORY.md.
-    const firstClaude = runHook("session-start", { cwd: repo }, tmp, {
-      root: vault,
-      cwd: repo,
-      env: { ...GIT_ENV, CLAUDECODE: "1" },
-    });
-    expect(firstClaude.stdout).toContain("Shared project memory lives in");
-    expect(firstClaude.stdout).toContain('Pass project: "my-repo" to the memory tools.');
-    expect(firstClaude.stdout).toContain("# Index");
-    expect(firstClaude.stdout).toContain("- topic-a");
-    expect(firstClaude.stdout).not.toContain(MEMORY_SENTINEL);
-
-    // Second Claude session (settings.local.json already points to memoryDir): omits MEMORY.md body.
-    const secondClaude = runHook("session-start", { cwd: repo }, tmp, {
-      root: vault,
-      cwd: repo,
-      env: { ...GIT_ENV, CLAUDECODE: "1" },
-    });
-    expect(secondClaude.stdout).toContain("Shared project memory lives in");
-    expect(secondClaude.stdout).not.toContain("- topic-a");
-
-    // Codex session: always receives MEMORY.md body.
-    const codex = runHook("session-start", { cwd: repo }, tmp, {
-      root: vault,
-      cwd: repo,
-      env: { ...GIT_ENV, CODEX_SANDBOX_NETWORK_DISABLED: "1" },
-    });
-    expect(codex.stdout).toContain("- topic-a");
-
-    // Hermes with the llmos memory provider: the provider loads the index, so the hook omits it.
-    const hermes = runHook("session-start", { cwd: repo }, tmp, {
-      root: vault,
-      cwd: repo,
-      env: {
-        ...GIT_ENV,
-        PLUGIN_ROOT: join(tmp, ".hermes", "plugins", "llmos"),
-        LLMOS_MEMORY_INDEX_LOADED: "1",
-      },
-    });
-    expect(hermes.stdout).toContain("Shared project memory lives in");
-    expect(hermes.stdout).not.toContain("- topic-a");
-  });
-
-  test("never sends a MEMORY.md linked to a file outside the vault", () => {
-    const tmp = temporaryFolder();
-    const vault = contextVault(join(tmp, "vault"));
-    writeFile(join(vault, "projects", "llmos", "memory", "kept.md"), "# kept\n");
-    const outside = join(tmp, "outside", "MEMORY.md");
-    writeFile(outside, "# Memory index\n\n- outside-index-text\n");
-    symlinkSync(outside, join(vault, "projects", "llmos", "memory", "MEMORY.md"));
-
-    const result = runHook("session-start", { cwd: vault }, tmp, {
-      root: vault,
-      env: { CODEX_SANDBOX_NETWORK_DISABLED: "1" },
-    });
-    expect(result.exitCode).toBe(0);
-    expect(result.stdout).toContain("Shared project memory lives in");
-    expect(result.stdout).not.toContain("outside-index-text");
-  });
-
-  test("truncates MEMORY.md at 200 lines or 25,000 bytes", () => {
-    const tmp = temporaryFolder();
-    const vault = contextVault(join(tmp, "vault"));
-    const manyLines = Array.from({ length: 220 }, (_, i) => `line-${i + 1}`).join("\n");
-    writeFile(join(vault, "projects", "llmos", "memory", "MEMORY.md"), `${manyLines}\n`);
-
-    const lineResult = runHook("session-start", { cwd: vault }, tmp, {
-      root: vault,
-      env: { CODEX_SANDBOX_NETWORK_DISABLED: "1" },
-    });
-    expect(lineResult.stdout).toContain("line-200");
-    expect(lineResult.stdout).not.toContain("line-201");
-    expect(lineResult.stdout).toContain("[MEMORY.md truncated]");
-
-    writeFile(join(vault, "projects", "llmos", "memory", "MEMORY.md"), `${"é".repeat(15_000)}\n`);
-    const byteResult = runHook("session-start", { cwd: vault }, tmp, {
-      root: vault,
-      env: { CODEX_SANDBOX_NETWORK_DISABLED: "1" },
-    });
-    expect(byteResult.stdout).toContain("[MEMORY.md truncated]");
+    for (const env of [
+      { ...GIT_ENV, CLAUDECODE: "1" },
+      { ...GIT_ENV, CODEX_SANDBOX_NETWORK_DISABLED: "1" },
+    ]) {
+      const result = runHook("session-start", { cwd: repo }, tmp, {
+        root: vault,
+        cwd: repo,
+        env,
+      });
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout).not.toContain("Shared project memory lives in");
+      expect(result.stdout).not.toContain("- topic-a");
+      expect(result.stdout).not.toContain("memory_save");
+    }
   });
 
   test("records the agy heartbeat of a session in the vault", () => {
@@ -664,8 +598,8 @@ describe("pre-tool-use", () => {
       { root: vault },
     );
     const context = additionalContext(writeMem, "PreToolUse");
-    expect(context).toContain("Shared project memory");
-    expect(context).toContain("MEMORY.md");
+    expect(context).toContain("ecphory");
+    expect(context).toContain("read-only archive");
     expect(context).not.toContain(SCHEMA_SENTINEL);
     expect(context).not.toContain(AUTHORING_SENTINEL);
   });

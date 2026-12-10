@@ -122,54 +122,12 @@ see `execute_code` or other tools that run code.
 
 The same plugin registers a Hermes memory provider, `llmos`
 (`hermes/memory_provider.py`). Hermes uses it only in a profile whose
-`config.yaml` sets `memory.provider: llmos`. It puts the shared project
-memory index (`projects/<project>/memory/MEMORY.md`, with the session-start
-hook's bounds) and a note on which memory takes which fact in the system
-prompt, and it gives Hermes `memory_save`, `memory_search`, and
-`memory_forget`, which run `llmos memory` from the same install. The project
-comes from the session's folder: the `cwd` that Hermes passes, then the
-profile's `TERMINAL_CWD`; with neither, it is `personal`. Hermes's
-`agent_workspace` is a fixed label, not a folder, so the provider does not
-read it. Subagent, cron, and flush sessions read memory but never write it.
-The provider needs Hermes v2026.9.14 (0.21.3) or later, the first release whose
-`agent.memory_provider` has `spawn_context_thread`, `RecallStatus`, and
-`is_trivial_prompt`. With an older Hermes the provider fails to load.
-After each turn that is not a bare acknowledgement or slash command, the
-provider recalls memories for the next turn on a background thread. It pools
-the top five scope topic notes that share a word with the prompt and the first
-five hits of `llmos memory search` (by meaning, through the llmOS service when
-it runs, `docs/service.md`) that score at least 0.45. The keyword search of qmd
-needs every word of a query, so the word match is the provider's own.
-
-With `LLMOS_RECALL_JUDGE_URL` set to the base URL of a SystemOne server that
-runs a decision model, the provider posts the pool to `<URL>/v1/systemone` in
-one request and keeps the notes that the model rates helpful with a probability
-of at least its threshold, best first, at most five. `LLMOS_RECALL_JUDGE_MODEL`
-names the model in the request (default `d1-2B`). The threshold follows the
-model: 0.5 for `d1-2B`, 0.3 for `clef-flash`. An offline evaluation picked each
-value. `LLMOS_RECALL_JUDGE_THRESHOLD`, a number from 0 to 1, overrides it; the
-provider ignores an invalid value and logs one warning. A model with no
-threshold and no override never calls the judge: recall is semantic-only, and
-the provider logs one warning at start that names the model.
-`LLMOS_RECALL_JUDGE_TIMEOUT` is the deadline for the whole call in seconds
-(default 5; a bad value uses the default). The provider reads the four variables
-at start. When the judge is not set, or fails, recall is semantic-only: the
-first two semantic hits that score at least 0.75. The word match then adds
-nothing, so a memory saved a moment ago is not found until it is embedded,
-unless the judge is configured. Recall reads only regular files inside the
-vault: it skips a memory note that is a symbolic link, that it cannot read,
-or that is not UTF-8. A memory folder that resolves outside the vault, or that
-it cannot resolve, gets no recall and one debug line; a folder it cannot list
-gives no notes. A failed judge call logs one line: a warning for the first
-failure since start or since the last success, then debug lines until the
-judge answers again. The next turn gets the recalled notes once, also when
-Hermes rebuilds the provider between turns, and never in another profile.
-With the provider active, the adapter sets `LLMOS_MEMORY_INDEX_LOADED=1` for
-`session-start`, so the index is not sent twice. Each profile's `llmos` MCP
-server excludes its memory tools (`tools.exclude: ["memory_*"]`), so Hermes
-sees one set. Hermes's built-in `memory` tool stays on for facts only Hermes
-can act on. `llmos doctor` fails a profile without `memory.provider: llmos`
-or without that exclude.
+`config.yaml` sets `memory.provider: llmos`. It delegates to `ecphory`:
+it injects `ecphory session-start` into the system prompt and gives Hermes
+`memory_save`, `memory_search`, and `memory_forget` backed by `ecphory`. The
+scope comes from the session's folder (`cwd`, then `TERMINAL_CWD`, else
+`personal`). Subagent, cron, and flush sessions read memory but never write
+it. `llmos doctor` fails a profile without `memory.provider: llmos`.
 
 The stamp writes through the frontmatter serializer in `cli/src/frontmatter.ts`,
 so block scalars, comments, and nested maps keep their data. A note without a
@@ -265,7 +223,7 @@ the local calls, it fits in the session-start deadline (10 s less the 0.5 s
 reserve). A failed fetch or fast-forward is reported in the
 context. A fresh checkout has no qmd
 index, so the hook also starts a detached build when the index file is missing:
-it adds the `llmos` and `memory` collections with `qmd collection add`, then
+it adds the `llmos` collection with `qmd collection add`, then
 runs `llmos reindex --no-embed`. The
 hook does not wait for it, and `search` works a minute or two later. The build
 writes its output to `llmos-index-build.log` in the temp folder. When
@@ -288,57 +246,14 @@ case: the path does not exist, it is not a folder, or it is a folder that lacks
 `/setup-llmos`. The path is quoted as a JSON string, so a newline in it cannot
 add a line to the plain-text context. With `LLMOS_ROOT` unset, the hook stays silent.
 
-In a local session, `sync.ts` keeps `projects/<project>/memory/` the same on every host through the
-vault's Git remote. Like every git call in the hooks and the CLI, it runs git
-through `cli/src/git.ts`, which offers no `rebase`, `stash`, `reset`, or
-`pull`; a Biome plugin fails on any other git spawn. It never rewrites the
-work tree, and a dirty vault does not pause it. It builds every new commit
-without the work tree (`git merge-tree --write-tree` and `git commit-tree`) and
-moves `main` only with `git merge --ff-only`, which keeps unrelated edits and
-refuses, rather than overwrites, a file that an incoming change overlaps.
-
-The session-start hook fetches (4-second limit), then, when `HEAD` is behind
-`origin/main` and not ahead, runs `git merge --ff-only origin/main` (4-second
-limit) before it builds the context, so the injected `MEMORY.md` is fresh. Each
-failure adds one line to the context: a failed fetch, a fast-forward that
-refuses (with git's reason, without its `hint:` lines), or a rebase, merge, or
-cherry-pick in progress. A diverged branch adds no line; Stop merges it. The
-session-start hook, like `llmos memory scope`, reads `MEMORY.md` only when it
-is a regular file whose real path is inside the vault, so an index linked to a
-file outside the vault is left out. The Stop hook uses local git commands to
-find changed memory paths and commits ahead of `origin/main`. With neither, it
-never uses the network. Otherwise it commits only the memory paths (other
-staged and unstaged edits stay) and fetches (5 seconds). When behind only, it
-fast-forwards. When ahead and behind,
-it merges the trees with `git merge-tree`, makes a merge commit with
-`git commit-tree`, and fast-forwards to it (5 seconds); a conflict names the
-conflicted paths and changes nothing on disk. It reads `HEAD` and `origin/main` once and uses
-those commit IDs for every later step. Then it checks that each unpushed commit
-and the net change touch only memory, and pushes that exact commit to `main`
-(5 seconds). A skip or failure warns on stderr and leaves the commits local;
-the next Stop retries because the branch is ahead. The Stop timeout is 30
-seconds. The reindex runs before the sync, and each of its calls gets 10
-seconds: `llmos reindex --no-embed`, then `qmd update` when the first call
-fails without a timeout. So the reindex can use 20 seconds. A timed-out
-reindex keeps the dirty flag for the next Stop. Each hook also has a deadline
-for all its subprocesses together: its `hooks.json` timeout less half a
-second (`src/hook-limits.ts`). Near the deadline a call gets only the time left, and later calls
-are skipped. A cloud session start that runs out of time says how many
-repositories it did not link.
-
-A checkout syncs only when `LLMOS_NO_GIT_SYNC` is not `1`, the session is not a
-cloud session, the vault is in a Git work tree with an `origin`, the branch is
-`main`, and no rebase, merge, or cherry-pick is in progress. Sync work runs under
-`<git-common-dir>/llmos-sync.lock.db`, an exclusive SQLite transaction (the
-kernel lock of `cli/src/lock.ts`); a run that finds it held skips. The kernel
-drops the lock when its holder exits or crashes, so no run removes a lock
-file. Set `LLMOS_NO_GIT_SYNC=1` to opt out.
-
-Session start also provisions shared project memory for a vault project
-(`provisionMemory` in `links.ts`). It creates `projects/<slug>/memory/` in the
-vault and rewrites the project's `.claude/settings.local.json` to set
-`autoMemoryDirectory` to that folder. It keeps the file's other keys, skips a
-file that is not a JSON object, and keeps the file out of Git.
+Shared agent memory lives in `ecphory` rather than vault `projects/<project>/memory/`
+files, so the session-start and Stop hooks do not pull, inject, provision, or push
+Markdown memory notes. Each hook still runs under a deadline (`src/hook-limits.ts`):
+its `hooks.json` timeout less half a second. The Stop timeout is 30 seconds, and each
+reindex call gets 10 seconds (`llmos reindex --no-embed`, then `qmd update` when the
+first call fails without a timeout). A timed-out reindex keeps the dirty flag for the
+next Stop. A cloud session start that runs out of time says how many repositories it
+did not link.
 
 Because a hook that cannot start fails silently, the session-start hook
 records a heartbeat per agent in `${XDG_STATE_HOME:-~/.local/state}/llmos/hooks.json`
