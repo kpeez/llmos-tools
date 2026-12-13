@@ -16,7 +16,8 @@ Newest first. Versions are the `version` field shared by
   context, no longer sets up Claude Code auto memory, and no longer syncs
   memory with git at session start and stop. The `memory` qmd collection is
   removed from the service, `llmos doctor`, and search. A write under
-  `projects/<project>/memory/` is refused with a pointer to `ecphory`.
+  `projects/<project>/memory/` triggers a pre-tool-use notice that the folder
+  is a read-only archive and points the agent to `ecphory`.
 
 - The Hermes memory provider now uses `ecphory`. It puts the
   `ecphory session-start` block in the system prompt, and its `memory_save`,
@@ -35,7 +36,6 @@ Newest first. Versions are the `version` field shared by
   the stop hook starts the service when it is down. `llmos search` accepts
   structured `lex:`, `vec:`, `hyde:`, and `intent:` lines, and a search that
   needs a model starts the warm service.
-
 
 ## 2.15.0 — 2026-11-26
 
