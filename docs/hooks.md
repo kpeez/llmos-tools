@@ -122,9 +122,9 @@ see `execute_code` or other tools that run code.
 
 The same plugin registers a Hermes memory provider, `llmos`
 (`hermes/memory_provider.py`). Hermes uses it only in a profile whose
-`config.yaml` sets `memory.provider: llmos`. It delegates to `ecphory`:
-it injects `ecphory session-start` into the system prompt and gives Hermes
-`memory_save`, `memory_search`, and `memory_forget` backed by `ecphory`. The
+`config.yaml` sets `memory.provider: llmos`. It delegates to `repisodic`:
+it injects `repisodic session-start` into the system prompt and gives Hermes
+`memory_save`, `memory_search`, and `memory_forget` backed by `repisodic`. The
 scope comes from the session's folder (`cwd`, then `TERMINAL_CWD`, else
 `personal`). Subagent, cron, and flush sessions read memory but never write
 it. `llmos doctor` fails a profile without `memory.provider: llmos`.
@@ -246,7 +246,7 @@ case: the path does not exist, it is not a folder, or it is a folder that lacks
 `/setup-llmos`. The path is quoted as a JSON string, so a newline in it cannot
 add a line to the plain-text context. With `LLMOS_ROOT` unset, the hook stays silent.
 
-Shared agent memory lives in `ecphory` rather than vault `projects/<project>/memory/`
+Shared agent memory lives in `repisodic` rather than vault `projects/<project>/memory/`
 files, so the session-start and Stop hooks do not pull, inject, provision, or push
 Markdown memory notes. Each hook still runs under a deadline (`src/hook-limits.ts`):
 its `hooks.json` timeout less half a second. The Stop timeout is 30 seconds, and each

@@ -19,7 +19,7 @@ for Claude Code, runs `bun dist/<bundle>.js <event>`, and maps the output back
   the vault notes it changed this turn, at most twice.
 
 `register` also registers the `llmos` memory provider (`memory_provider.py`),
-which delegates to `ecphory` when the profile sets `memory.provider: llmos`.
+which delegates to `repisodic` when the profile sets `memory.provider: llmos`.
 
 Every failure returns None: a raised error or a timeout in `pre_tool_call`
 would make Hermes block the tool call.

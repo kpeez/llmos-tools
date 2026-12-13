@@ -1,7 +1,7 @@
 /**
  * The Hermes memory provider (`hermes/memory_provider.py`), run by `python3`
  * with a stub of Hermes's `agent.memory_provider` module and a self-contained
- * stub `ecphory` executable (passed via `ECPHORY_BIN`).
+ * stub `repisodic` executable (passed via `REPISODIC_BIN`).
  */
 
 import { describe, expect, test } from "bun:test";
@@ -9,10 +9,10 @@ import { chmodSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { scratch, TOOLS } from "./helpers.ts";
 
-const FAKE_ECPHORY = `#!/usr/bin/env python3
+const FAKE_REPISODIC = `#!/usr/bin/env python3
 import json, os, sys
 
-state_file = os.environ["FAKE_ECPHORY_STATE"]
+state_file = os.environ["FAKE_REPISODIC_STATE"]
 state = json.loads(open(state_file).read()) if os.path.exists(state_file) else {"next": 1, "items": {}, "calls": []}
 args = sys.argv[1:]
 as_json = False
@@ -35,7 +35,7 @@ elif cmd == "session-start":
     d = args[args.index("--dir") + 1] if "--dir" in args else ""
     scope = "github.com/example/my-repo" if "my-repo" in d else "personal"
     save_state()
-    print(f"ecphory memory (scope: {scope} + personal)\\n- [feedback | personal | m0] Use uv\\nPast sessions: \`ecphory recall search\`")
+    print(f"repisodic memory (scope: {scope} + personal)\\n- [feedback | personal | m0] Use uv\\nPast sessions: \`repisodic recall search\`")
 elif cmd in ("remember", "supersede"):
     def opt(flag, default=""):
         return args[args.index(flag) + 1] if flag in args else default
@@ -130,15 +130,15 @@ interface RunResult {
 }
 
 function setup() {
-  const folder = scratch("hermes-ecphory");
+  const folder = scratch("hermes-repisodic");
   const stub = join(folder, "stub");
   mkdirSync(join(stub, "agent"), { recursive: true });
   writeFileSync(join(stub, "agent", "__init__.py"), "");
   writeFileSync(join(stub, "agent", "memory_provider.py"), STUB);
   const driver = join(folder, "driver.py");
   writeFileSync(driver, DRIVER);
-  const bin = join(folder, "fake-ecphory");
-  writeFileSync(bin, FAKE_ECPHORY);
+  const bin = join(folder, "fake-repisodic");
+  writeFileSync(bin, FAKE_REPISODIC);
   chmodSync(bin, 0o755);
   const state = join(folder, "state.json");
   return { folder, stub, driver, bin, state };
@@ -158,8 +158,8 @@ function runProvider(
     env: {
       PATH: process.env.PATH ?? "/usr/bin:/bin",
       HOME: s.folder,
-      ECPHORY_BIN: s.bin,
-      FAKE_ECPHORY_STATE: s.state,
+      REPISODIC_BIN: s.bin,
+      FAKE_REPISODIC_STATE: s.state,
       ...extraEnv,
     },
   });
@@ -169,8 +169,8 @@ function runProvider(
   return JSON.parse(proc.stdout.toString()) as RunResult;
 }
 
-describe("Hermes ecphory memory provider", () => {
-  test("injects ecphory session-start and delegates save, search, supersede, and forget", () => {
+describe("Hermes repisodic memory provider", () => {
+  test("injects repisodic session-start and delegates save, search, supersede, and forget", () => {
     const s = setup();
     const repo = join(s.folder, "my-repo");
     mkdirSync(repo, { recursive: true });
@@ -201,7 +201,7 @@ describe("Hermes ecphory memory provider", () => {
     expect(res.available).toBe(true);
     expect(res.tools).toEqual(["memory_save", "memory_search", "memory_forget"]);
     expect(res.prompt).toContain("github.com/example/my-repo");
-    expect(res.prompt).toContain("ecphory memory");
+    expect(res.prompt).toContain("repisodic memory");
     expect(res.prompt).toContain("Use uv");
     expect(res.prefetch).toBe("");
     expect(res.recall_status).toBeNull();
@@ -218,7 +218,7 @@ describe("Hermes ecphory memory provider", () => {
     expect(res.calls[4]).toEqual([]);
   });
 
-  test("surfaces duplicate refusal from ecphory and blocks writes in subagents", () => {
+  test("surfaces duplicate refusal from repisodic and blocks writes in subagents", () => {
     const s = setup();
     const dup = runProvider(s, { agent_context: "primary" }, [
       ["memory_save", { description: "DUPLICATE rule", body: "Body", type: "feedback" }],
@@ -240,13 +240,13 @@ describe("Hermes ecphory memory provider", () => {
     expect(sub.calls[2]).toHaveLength(1);
   });
 
-  test("reports unavailable cleanly when ecphory is missing", () => {
+  test("reports unavailable cleanly when repisodic is missing", () => {
     const s = setup();
     const missing = runProvider(
       s,
       { agent_context: "primary" },
       [["memory_search", { query: "x" }]],
-      { ECPHORY_BIN: join(s.folder, "missing-ecphory") },
+      { REPISODIC_BIN: join(s.folder, "missing-repisodic") },
     );
     expect(missing.available).toBe(false);
     expect(missing.prompt).toBe("");

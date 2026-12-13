@@ -5,7 +5,7 @@ description: >
   the guard against raw moves and deletes of vault notes, read context and frontmatter stamps on
   file tools, the qmd reindex at the end of each turn, and a reminder to commit and push
   changed vault notes before the agent finishes. Also registers the `llmos` memory provider backed
-  by `ecphory` (`memory.provider: llmos`).
+  by `repisodic` (`memory.provider: llmos`).
 author: llmOS
 provides_hooks:
   - pre_llm_call
