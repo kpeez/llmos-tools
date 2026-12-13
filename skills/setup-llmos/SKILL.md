@@ -218,12 +218,12 @@ its uncommitted files.
   a `hermes gateway restart`.
 - Memory: set `memory.provider: llmos` (`hermes -p <profile> config set
   memory.provider llmos`). The adapter plugin registers the provider, so the
-  plugin link above is all it needs. It delegates to `ecphory`, puts the
-  `ecphory session-start` block in the system prompt, and gives Hermes
-  `memory_save`, `memory_search`, and `memory_forget` backed by `ecphory`.
+  plugin link above is all it needs. It delegates to `repisodic`, puts the
+  `repisodic session-start` block in the system prompt, and gives Hermes
+  `memory_save`, `memory_search`, and `memory_forget` backed by `repisodic`.
   Check with `hermes -p <profile> memory status`: `Provider: llmos`, `available`.
 - `SOUL.md`: say that the vault holds all project knowledge and that shared
-  working memory lives in `ecphory`. Copy the vault paragraphs of the default
+  working memory lives in `repisodic`. Copy the vault paragraphs of the default
   profile's `SOUL.md`, and keep the words "llmOS vault": the doctor looks for them.
 
 The adapter (`hermes/__init__.py`) runs `dist/pre-tool-use.js` or

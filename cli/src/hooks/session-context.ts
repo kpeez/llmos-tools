@@ -1,6 +1,6 @@
 /**
  * The session-start context: where the vault is and the MCP tool list.
- * Shared agent memory lives in `ecphory`, not in vault `MEMORY.md` files.
+ * Shared agent memory lives in `repisodic`, not in vault `MEMORY.md` files.
  */
 
 import { AUTHORING_NOTE, DAILY_DIR, SCHEMA_NOTE } from "../layout.ts";

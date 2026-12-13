@@ -205,8 +205,8 @@ function writeContext(root: string, targets: string[]): string {
 
 function memoryWriteContext(): string {
   return (
-    "Shared agent memory moved to ecphory; projects/<project>/memory/ is a read-only archive. " +
-    "Use ecphory (or its MCP tools) instead of writing Markdown memory notes."
+    "Shared agent memory moved to repisodic; projects/<project>/memory/ is a read-only archive. " +
+    "Use repisodic (or its MCP tools) instead of writing Markdown memory notes."
   );
 }
 

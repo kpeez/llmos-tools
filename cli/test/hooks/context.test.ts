@@ -598,7 +598,7 @@ describe("pre-tool-use", () => {
       { root: vault },
     );
     const context = additionalContext(writeMem, "PreToolUse");
-    expect(context).toContain("ecphory");
+    expect(context).toContain("repisodic");
     expect(context).toContain("read-only archive");
     expect(context).not.toContain(SCHEMA_SENTINEL);
     expect(context).not.toContain(AUTHORING_SENTINEL);

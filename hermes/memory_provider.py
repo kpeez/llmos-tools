@@ -1,9 +1,9 @@
-"""Hermes memory provider backed by `ecphory` (`memory.provider: llmos`).
+"""Hermes memory provider backed by `repisodic` (`memory.provider: llmos`).
 
-`ecphory` stores shared agent memory as an append-only event log synced over
+`repisodic` stores shared agent memory as an append-only event log synced over
 `atuin kv` and indexed locally in SQLite FTS5. This provider injects the
-`ecphory session-start` block into the system prompt and exposes `memory_save`,
-`memory_search`, and `memory_forget` over the `ecphory` CLI.
+`repisodic session-start` block into the system prompt and exposes `memory_save`,
+`memory_search`, and `memory_forget` over the `repisodic` CLI.
 
 The recall-judge server is out of scope; `queue_prefetch` and `prefetch` are
 no-ops. Standard library only. Every binding lives on the instance, because one
@@ -29,7 +29,7 @@ MEMORY_TYPES = ["user", "feedback", "project", "reference"]
 DEFAULT_PROFILE = ""
 
 GUIDE = (
-    "Shared agent memory is stored in ecphory (current scope: {scope}, plus personal); "
+    "Shared agent memory is stored in repisodic (current scope: {scope}, plus personal); "
     "Claude Code, Codex, OpenCode, Antigravity, and Hermes read and write the same store. "
     "Use memory_save for a durable user preference, correction, project constraint, or "
     "reference pointer. Use memory_search when the pinned memories below do not settle "
@@ -41,7 +41,7 @@ SCHEMAS: list[dict[str, Any]] = [
     {
         "name": "memory_save",
         "description": (
-            "Save one shared memory in ecphory, or supersede an existing memory by id."
+            "Save one shared memory in repisodic, or supersede an existing memory by id."
         ),
         "parameters": {
             "type": "object",
@@ -82,7 +82,7 @@ SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "memory_search",
-        "description": "Search shared memories in ecphory.",
+        "description": "Search shared memories in repisodic.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -108,7 +108,7 @@ SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": "memory_forget",
-        "description": "Hide one shared memory in ecphory by id (reversible).",
+        "description": "Hide one shared memory in repisodic by id (reversible).",
         "parameters": {
             "type": "object",
             "properties": {
@@ -125,14 +125,14 @@ SCHEMAS: list[dict[str, Any]] = [
 WRITE_TOOLS = {"memory_save", "memory_forget"}
 
 
-def _ecphory() -> str | None:
-    override = os.environ.get("ECPHORY_BIN", "").strip()
+def _repisodic() -> str | None:
+    override = os.environ.get("REPISODIC_BIN", "").strip()
     if override:
         return override if Path(override).is_file() else None
-    found = shutil.which("ecphory")
+    found = shutil.which("repisodic")
     if found:
         return found
-    candidate = Path.home() / ".local" / "bin" / "ecphory"
+    candidate = Path.home() / ".local" / "bin" / "repisodic"
     return str(candidate) if candidate.is_file() else None
 
 
@@ -166,15 +166,15 @@ class LlmosMemoryProvider(MemoryProvider):
         return "llmos"
 
     def is_available(self) -> bool:
-        return _ecphory() is not None
+        return _repisodic() is not None
 
     def unavailable_reason(self) -> str:
-        return "ecphory is not on PATH; install ecphory to ~/.local/bin/ecphory"
+        return "repisodic is not on PATH; install repisodic to ~/.local/bin/repisodic"
 
     def _run(self, *args: str) -> tuple[str | None, str | None, int]:
-        binary = _ecphory()
+        binary = _repisodic()
         if binary is None:
-            return None, "ecphory is not on PATH", -1
+            return None, "repisodic is not on PATH", -1
         try:
             result = subprocess.run(
                 [binary, *args],
@@ -187,7 +187,7 @@ class LlmosMemoryProvider(MemoryProvider):
         except (OSError, subprocess.SubprocessError) as error:
             return None, str(error), -1
         if result.returncode != 0:
-            err = result.stderr.strip() or f"ecphory exited {result.returncode}"
+            err = result.stderr.strip() or f"repisodic exited {result.returncode}"
             return None, err, result.returncode
         return result.stdout, None, 0
 
@@ -198,7 +198,7 @@ class LlmosMemoryProvider(MemoryProvider):
         try:
             return json.loads(stdout), None, 0
         except ValueError:
-            return None, "ecphory printed no JSON", 1
+            return None, "repisodic printed no JSON", 1
 
     def initialize(self, session_id: str, **kwargs: Any) -> None:
         # Subagents, cron runs, and flushes read memory but never write it.
@@ -213,7 +213,7 @@ class LlmosMemoryProvider(MemoryProvider):
             return
         data, error, _ = self._run_json("scope", "--dir", self._cwd)
         if error is not None or not isinstance(data, dict) or not isinstance(data.get("scope"), str):
-            LOG.warning("ecphory memory: scope failed for %s: %s", self._cwd, error)
+            LOG.warning("repisodic memory: scope failed for %s: %s", self._cwd, error)
             self._scope = "personal"
             return
         self._scope = data["scope"]
@@ -225,7 +225,7 @@ class LlmosMemoryProvider(MemoryProvider):
         args = ["session-start", "--dir", self._cwd] if self._cwd else ["session-start"]
         stdout, error, _ = self._run(*args)
         if error is not None:
-            LOG.warning("ecphory memory: session-start failed: %s", error)
+            LOG.warning("repisodic memory: session-start failed: %s", error)
         elif stdout and stdout.strip():
             parts.append(stdout.strip())
         return "\n\n".join(parts)
@@ -244,7 +244,7 @@ class LlmosMemoryProvider(MemoryProvider):
 
     def handle_tool_call(self, tool_name: str, args: dict[str, Any], **_: Any) -> str:
         if self._scope is None:
-            return json.dumps({"error": "ecphory memory is not available in this session"})
+            return json.dumps({"error": "repisodic memory is not available in this session"})
         if tool_name in WRITE_TOOLS and not self._writes:
             return json.dumps({"error": "this session reads shared memory but does not write it"})
 
