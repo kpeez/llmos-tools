@@ -6,9 +6,15 @@ Newest first. Versions are the `version` field shared by
 
 ## Unreleased
 
+## 2.16.1 — 2026-12-13
+
+- Update the shared agent memory integration across the Hermes provider,
+  pre-tool-use memory-folder notice, skills, and hook documentation to use the
+  `repisodic` CLI (`REPISODIC_BIN` overrides the binary path).
+
 ## 2.16.0 — 2026-12-12
 
-- Markdown memory is removed. Shared agent memory lives in `ecphory`. The
+- Markdown memory is removed. Shared agent memory lives in `repisodic`. The
   `llmos memory` commands (`save`, `search`, `forget`, `scope`) and the MCP
   tools `memory_save`, `memory_search`, and `memory_forget` are gone, and a
   call to one of them now fails as an unknown command or tool. The
@@ -17,11 +23,11 @@ Newest first. Versions are the `version` field shared by
   memory with git at session start and stop. The `memory` qmd collection is
   removed from the service, `llmos doctor`, and search. A write under
   `projects/<project>/memory/` triggers a pre-tool-use notice that the folder
-  is a read-only archive and points the agent to `ecphory`.
+  is a read-only archive and points the agent to `repisodic`.
 
-- The Hermes memory provider now uses `ecphory`. It puts the
-  `ecphory session-start` block in the system prompt, and its `memory_save`,
-  `memory_search`, and `memory_forget` tools call the `ecphory` CLI.
+- The Hermes memory provider now uses `repisodic`. It puts the
+  `repisodic session-start` block in the system prompt, and its `memory_save`,
+  `memory_search`, and `memory_forget` tools call the `repisodic` CLI.
 
 - `llmos delete` is new. It moves a note to the vault's `.trash/` folder and
   never overwrites a file there. Before, a delete was permanent.
