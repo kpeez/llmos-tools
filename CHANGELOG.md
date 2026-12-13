@@ -6,6 +6,37 @@ Newest first. Versions are the `version` field shared by
 
 ## Unreleased
 
+## 2.16.0 — 2026-12-12
+
+- Markdown memory is removed. Shared agent memory lives in `ecphory`. The
+  `llmos memory` commands (`save`, `search`, `forget`, `scope`) and the MCP
+  tools `memory_save`, `memory_search`, and `memory_forget` are gone, and a
+  call to one of them now fails as an unknown command or tool. The
+  session-start hook no longer puts a project's `MEMORY.md` index in the
+  context, no longer sets up Claude Code auto memory, and no longer syncs
+  memory with git at session start and stop. The `memory` qmd collection is
+  removed from the service, `llmos doctor`, and search. A write under
+  `projects/<project>/memory/` is refused with a pointer to `ecphory`.
+
+- The Hermes memory provider now uses `ecphory`. It puts the
+  `ecphory session-start` block in the system prompt, and its `memory_save`,
+  `memory_search`, and `memory_forget` tools call the `ecphory` CLI.
+
+- `llmos delete` is new. It moves a note to the vault's `.trash/` folder and
+  never overwrites a file there. Before, a delete was permanent.
+
+- `llmos move` and `llmos file-inbox` check the result on disk. They turn on
+  Obsidian's "always update links" setting first and refuse to move when it
+  stays off. They fail when `obsidian-cli` exits 0 but prints an error or
+  moves nothing, and they refuse a destination that exists.
+
+- Vault writes keep the qmd embeddings current. The stop hook and the MCP
+  write tools ask the running service to embed the `llmos` collection, and
+  the stop hook starts the service when it is down. `llmos search` accepts
+  structured `lex:`, `vec:`, `hyde:`, and `intent:` lines, and a search that
+  needs a model starts the warm service.
+
+
 ## 2.15.0 — 2026-11-26
 
 - The session-start hook no longer links `.agents/scratch` to
