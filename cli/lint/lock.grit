@@ -1,0 +1,94 @@
+// Only cli/src/lock.ts takes or manages a lock (biome.json scopes this plugin
+// to cli/src/, cli/bin/, and cli/scripts/ outside it). Every lock is a
+// kernel-dropped exclusive SQLite transaction created with O_NOFOLLOW so
+// symbolic links are refused and no stale-file cleanup is ever needed.
+//
+// This plugin catches:
+// - loading SQLite or file-locking modules (bun:sqlite, node:sqlite,
+//   better-sqlite3, proper-lockfile, lockfile, fs-ext, flock)
+// - raw SQLite lock transactions (BEGIN EXCLUSIVE, BEGIN IMMEDIATE)
+// - raw filesystem open/write/mkdir/unlink/rm calls on .lock / .lock.db paths
+//   or lock-named variables/properties (DIY locks and stale-file cleanup)
+// - forging a HeldLock with `as HeldLock` or `satisfies HeldLock`
+//
+// Not caught: indirect aliases for lock paths, wrapping read-modify-write note
+// updates in withNoteLock (behavioral), or holding HeldLock until release().
+language js
+
+or {
+  JsImport() as $import where {
+    $import <: r"[\s\S]*[\"'](?:bun:sqlite|node:sqlite|better-sqlite3|proper-lockfile|lockfile|fs-ext|flock)[\"'][\s\S]*",
+    register_diagnostic(
+      span=$import,
+      message="Take locks only through tryLock() or waitLock() in cli/src/lock.ts: direct SQLite or file-lock modules bypass O_NOFOLLOW symlink checks and the kernel-dropped lock contract.",
+      severity="error"
+    )
+  },
+  JsExport() as $export where {
+    $export <: r"[\s\S]*from\s*[\"'](?:bun:sqlite|node:sqlite|better-sqlite3|proper-lockfile|lockfile|fs-ext|flock)[\"'][\s\S]*",
+    register_diagnostic(
+      span=$export,
+      message="Take locks only through tryLock() or waitLock() in cli/src/lock.ts: direct SQLite or file-lock modules bypass O_NOFOLLOW symlink checks and the kernel-dropped lock contract.",
+      severity="error"
+    )
+  },
+  JsImportCallExpression() as $load where {
+    $load <: r"^import\s*\(\s*[\"'](?:bun:sqlite|node:sqlite|better-sqlite3|proper-lockfile|lockfile|fs-ext|flock)[\"'][\s\S]*\)$",
+    register_diagnostic(
+      span=$load,
+      message="Take locks only through tryLock() or waitLock() in cli/src/lock.ts: direct SQLite or file-lock modules bypass O_NOFOLLOW symlink checks and the kernel-dropped lock contract.",
+      severity="error"
+    )
+  },
+  JsCallExpression() as $require where {
+    $require <: r"^require\s*\(\s*[\"'](?:bun:sqlite|node:sqlite|better-sqlite3|proper-lockfile|lockfile|fs-ext|flock)[\"']\s*\)$",
+    register_diagnostic(
+      span=$require,
+      message="Take locks only through tryLock() or waitLock() in cli/src/lock.ts: direct SQLite or file-lock modules bypass O_NOFOLLOW symlink checks and the kernel-dropped lock contract.",
+      severity="error"
+    )
+  },
+  JsStringLiteralExpression() as $sql where {
+    $sql <: r"(?i)^[\"'][^\"']*\bBEGIN\s+(?:EXCLUSIVE|IMMEDIATE)\b[^\"']*[\"']$",
+    register_diagnostic(
+      span=$sql,
+      message="Take locks only through tryLock() or waitLock() in cli/src/lock.ts: do not start raw SQLite lock transactions outside src/lock.ts.",
+      severity="error"
+    )
+  },
+  JsTemplateExpression() as $sql where {
+    $sql <: r"(?i)[\s\S]*\bBEGIN\s+(?:EXCLUSIVE|IMMEDIATE)\b[\s\S]*",
+    register_diagnostic(
+      span=$sql,
+      message="Take locks only through tryLock() or waitLock() in cli/src/lock.ts: do not start raw SQLite lock transactions outside src/lock.ts.",
+      severity="error"
+    )
+  },
+  JsCallExpression() as $raw where {
+    $raw <: or {
+      r"^(?:(?:fs|fsp|promises|Bun)\s*\??\.\s*)?(?:openSync|open|writeFileSync|writeFile|appendFileSync|appendFile|mkdirSync|mkdir|unlinkSync|unlink|rmSync|rm|write|file)\s*\([\s\S]*\.lock(?:\.db)?[\"'\x60][\s\S]*\)$",
+      r"^(?:(?:fs|fsp|promises|Bun)\s*\??\.\s*)?(?:openSync|open|writeFileSync|writeFile|appendFileSync|appendFile|mkdirSync|mkdir|unlinkSync|unlink|rmSync|rm|write|file)\s*\(\s*(?:[A-Za-z0-9_$]+\s*\.\s*lock(?:Path|File|Db)?\b|\b(?:lock|lockPath|lockFile|lockDb|lock_path|lock_file|lockfile)\b|\b[a-z][a-zA-Z0-9]*Lock(?:Path|File|Db)?\b)[\s\S]*\)$"
+    },
+    register_diagnostic(
+      span=$raw,
+      message="Take locks only through cli/src/lock.ts and never remove lock files: raw lock-file opens bypass O_NOFOLLOW and kernel-dropped locks never need stale-file cleanup.",
+      severity="error"
+    )
+  },
+  TsAsExpression() as $cast where {
+    $cast <: r"[\s\S]*\bas\s+HeldLock\s*$",
+    register_diagnostic(
+      span=$cast,
+      message="Obtain a HeldLock only from tryLock() or waitLock() in cli/src/lock.ts: casting skips the kernel lock.",
+      severity="error"
+    )
+  },
+  TsSatisfiesExpression() as $sat where {
+    $sat <: r"[\s\S]*\bsatisfies\s+HeldLock\s*$",
+    register_diagnostic(
+      span=$sat,
+      message="Obtain a HeldLock only from tryLock() or waitLock() in cli/src/lock.ts: forging a HeldLock skips the kernel lock.",
+      severity="error"
+    )
+  }
+}

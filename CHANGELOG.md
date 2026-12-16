@@ -79,7 +79,6 @@ Newest first. Versions are the `version` field shared by
   no Linter settings. `--check` writes nothing and exits 1 when a note would
   change. It is a command only: no write path, MCP tool, or hook runs it.
 
-||||||| parent of e9d25f2 (fix(hooks): stop linking .agents/scratch to ~/agent-scratch)
 ## 2.14.3 — 2026-11-24
 
 - OpenCode 2 runs the llmOS hooks and MCP server. The adapter plugin
