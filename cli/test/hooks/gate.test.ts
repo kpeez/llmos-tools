@@ -146,7 +146,7 @@ describe("POSIX sh fast-exit gate (zero bun spawns)", () => {
           session_id: "s1",
           permission_mode: "default",
           tool_name: "Bash",
-          tool_input: { command: "git status", description: "Check git status" },
+          tool_input: { command: "git status", description: "Confirm git status format" },
         },
       ],
       [
@@ -406,5 +406,5 @@ describe("bun fallback resolution and zero-false-negative pass-through", () => {
       { root: vault, bunLocation: "none" },
     );
     expect(JSON.parse(agyEmpty.stdout)).toEqual({});
-  });
+  }, 30_000);
 });

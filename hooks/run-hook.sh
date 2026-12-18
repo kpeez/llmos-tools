@@ -206,19 +206,32 @@ extract_json_string() {
 }
 
 cmd_part=
+cmd_exact=
 has_cmd=0
 if has_json_key CommandLine; then
   has_cmd=1
   cmd_part=${payload#*[{,[:space:]]'"CommandLine"'}
+  if extract_json_string CommandLine && [ "$has_dup_key" -eq 0 ]; then
+    case $extracted_val in
+    *\\*) ;;
+    *) cmd_exact=$extracted_val ;;
+    esac
+  fi
 elif has_json_key command; then
   has_cmd=1
   cmd_part=${payload#*[{,[:space:]]'"command"'}
+  if extract_json_string command && [ "$has_dup_key" -eq 0 ]; then
+    case $extracted_val in
+    *\\*) ;;
+    *) cmd_exact=$extracted_val ;;
+    esac
+  fi
 fi
-cmd_part=${cmd_part%%'"permission_mode"'*}
+cmd_check=${cmd_exact:-${cmd_part%%'"permission_mode"'*}}
 
 if [ "$event" = "guard-bash" ]; then
   [ "$has_cmd" -eq 1 ] || fast_exit
-  case $cmd_part in
+  case $cmd_check in
   *o[b\\\']* | *r[m\\\']* | *m[v\\\']* | *f[i\\\']*) run_bun ;;
   *) fast_exit ;;
   esac
@@ -279,6 +292,9 @@ esac
 tool_name=
 for tkey in tool_name name; do
   if extract_json_string "$tkey" && [ -n "$extracted_val" ]; then
+    if [ "$has_dup_key" -eq 1 ]; then
+      run_bun
+    fi
     tool_name=$extracted_val
     break
   fi
@@ -294,17 +310,21 @@ if [ "$has_cmd" -eq 1 ]; then
     *) fast_exit ;;
     esac
   fi
-  case $cmd_part in
+  case $cmd_check in
   *o[b\\\']* | *r[m\\\']* | *m[v\\\']* | *f[i\\\']*) run_bun ;;
   esac
   if [ -n "${LLMOS_ROOT:-}" ] || [ -f "${HOME:-}/.config/llmos/config.json" ]; then
-    cmd_str=${cmd_part#*:}
-    cmd_str=${cmd_str#*\"}
+    if [ -n "$cmd_exact" ]; then
+      cmd_str=$cmd_exact
+    else
+      cmd_str=${cmd_part#*:}
+      cmd_str=${cmd_str#*\"}
+    fi
     first_word=${cmd_str%%[[:space:]\"]*}
     case $first_word in
     *[\'\\]*) run_bun ;;
     esac
-    case $cmd_part in
+    case $cmd_check in
     *[*][*][*]*File:* | *llmos* | *cat[[:space:]\\\'\"]* | *head[[:space:]\\\'\"]* | \
     *tail[[:space:]\\\'\"]* | *sed[[:space:]\\\'\"]* | *rg[[:space:]\\\'\"]* | *grep[[:space:]\\\'\"]*)
       run_bun
