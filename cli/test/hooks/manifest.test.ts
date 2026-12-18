@@ -1,34 +1,37 @@
 /**
- * Every `hooks.json` command runs the committed bundle with an event the
- * entry point knows. A misspelled event would exit 0 and do nothing, and
- * no harness would report it. The MCP declaration starts the committed
- * launcher in both harnesses and sets Codex approvals per tool. The plugin
- * root holds no `package.json`, so Claude Code installs no dependencies into
- * the plugin cache.
+ * Every `hooks.json` command runs the POSIX `sh` wrapper (`hooks/run-hook.sh`)
+ * with an event that routes to a committed bundle the entry point knows. A
+ * misspelled event would exit 0 and do nothing, and no harness would report
+ * it. The MCP declaration starts the committed launcher in both harnesses and
+ * sets Codex approvals per tool. The plugin root holds no `package.json`, so
+ * Claude Code installs no dependencies into the plugin cache.
  */
 
 import { expect, test } from "bun:test";
-import { readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { HOOK_RESERVE_MS, HOOK_TIMEOUT_MS } from "../../src/hook-limits.ts";
 import { MCP_WRITE_TOOL, READ_TOOLS, SERVER_NAME, WRITE_TOOLS } from "../../src/mcp-names.ts";
 import { TOOLS } from "./helpers.ts";
 
-const COMMAND =
-  /^bun --no-env-file --config=\/dev\/null "\$CLAUDE_PLUGIN_ROOT"\/dist\/([a-z-]+\.js) ([a-z-]+)$/;
+const COMMAND = /^sh "\$CLAUDE_PLUGIN_ROOT"\/hooks\/run-hook\.sh ([a-z-]+)$/;
+const AGY_COMMAND = /^sh \.\/hooks\/run-hook\.sh ([a-z-]+)$/;
 
 /** The bundle that serves each event: the hot events have their own. */
 const BUNDLE_OF: Record<string, string> = {
   "session-start": "hooks.js",
   "pre-tool-use": "pre-tool-use.js",
   "post-tool-use": "hooks.js",
+  "pre-invocation": "pre-tool-use.js",
   stop: "hooks.js",
 };
 
-/** `bundle event` of a command, or the command itself when it is not a bundle command. */
+/** `bundle event` of a wrapper command, or the command itself when unrecognized. */
 function bundleEvent(command: string, pattern: RegExp): string {
   const match = pattern.exec(command);
-  return match ? `${match[1]} ${match[2]}` : command;
+  const event = match?.[1];
+  const bundle = event ? BUNDLE_OF[event] : undefined;
+  return event && bundle ? `${bundle} ${event}` : command;
 }
 
 function json(path: string): Record<string, unknown> {
@@ -36,6 +39,20 @@ function json(path: string): Record<string, unknown> {
 }
 
 type Groups = { matcher?: string; hooks: { command: string; timeout: number }[] }[];
+
+test("hooks/run-hook.sh is valid POSIX sh and routes events to their bundles", () => {
+  const gatePath = join(TOOLS, "hooks/run-hook.sh");
+  expect(existsSync(gatePath)).toBe(true);
+  const syntax = Bun.spawnSync({ cmd: ["sh", "-n", gatePath], stdout: "pipe", stderr: "pipe" });
+  expect(syntax.exitCode).toBe(0);
+  expect(syntax.stderr.toString()).toBe("");
+  const script = readFileSync(gatePath, "utf8");
+  expect(script).toContain(
+    'pre-tool-use|guard-bash|pre-invocation) bundle="$root/dist/pre-tool-use.js"',
+  );
+  expect(script).toContain('bundle="$root/dist/hooks.js"');
+  expect(script).toContain("--no-env-file --config=/dev/null");
+});
 
 test("each hook command runs the bundle with a known event", () => {
   const hooks = json("hooks/hooks.json").hooks as Record<string, Groups>;
@@ -135,16 +152,17 @@ test("the plugin root holds no package.json for Claude Code to install", () => {
 });
 
 test("Antigravity root hooks.json runs the bundle with valid events and matchers", () => {
-  const agyCommand = /^bun --no-env-file --config=\/dev\/null \.\/dist\/([a-z-]+\.js) ([a-z-]+)$/;
   const of = (event: string) => `${BUNDLE_OF[event]} ${event}`;
-  const run = (command: string) => bundleEvent(command, agyCommand);
+  const run = (command: string) => bundleEvent(command, AGY_COMMAND);
   const hooks = json("hooks.json").llmos as Record<string, unknown>;
   const sessionStart = hooks.SessionStart as { command: string }[];
   const preToolUse = hooks.PreToolUse as Groups;
   const postToolUse = hooks.PostToolUse as Groups;
+  const preInvocation = hooks.PreInvocation as { command: string }[];
   const stop = hooks.Stop as { command: string }[];
 
   expect(sessionStart.map((h) => run(h.command))).toEqual([of("session-start")]);
+  expect(preInvocation.map((h) => run(h.command))).toEqual([of("pre-invocation")]);
   expect(stop.map((h) => run(h.command))).toEqual([of("stop")]);
   expect(preToolUse.flatMap((group) => group.hooks.map((h) => run(h.command)))).toEqual([
     of("pre-tool-use"),
@@ -184,7 +202,18 @@ test("the hook timeouts in hook-limits.ts match hooks.json, and guard-bash match
   const found: Record<string, number> = {};
   for (const groups of Object.values(hooks)) {
     for (const hook of groups.flatMap((group) => group.hooks)) {
-      found[COMMAND.exec(hook.command)?.[2] ?? hook.command] = hook.timeout * 1000;
+      found[COMMAND.exec(hook.command)?.[1] ?? hook.command] = hook.timeout * 1000;
+    }
+  }
+  const agyHooks = json("hooks.json").llmos as Record<
+    string,
+    { command?: string; timeout?: number; hooks?: { command: string; timeout: number }[] }[]
+  >;
+  for (const entries of Object.values(agyHooks)) {
+    for (const entry of entries) {
+      for (const hook of entry.hooks ?? [entry as { command: string; timeout: number }]) {
+        found[AGY_COMMAND.exec(hook.command)?.[1] ?? hook.command] = hook.timeout * 1000;
+      }
     }
   }
   // No hooks.json entry runs guard-bash any more; Hermes still does.

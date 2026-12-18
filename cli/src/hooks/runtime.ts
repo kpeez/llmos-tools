@@ -11,6 +11,7 @@
  */
 
 import { armHookDeadline } from "../hook-limits.ts";
+import { queueAntigravityContext } from "./agy-context.ts";
 import {
   isAntigravityPayload,
   type Payload,
@@ -23,6 +24,7 @@ export type HookResult =
   | { event: "session-start"; context: string | null }
   | { event: "pre-tool-use"; context: string | null; denial: string | null }
   | { event: "post-tool-use"; context: string | null }
+  | { event: "pre-invocation"; context: string | null }
   | { event: "guard-bash"; denial: string | null }
   | { event: "stop" };
 
@@ -66,9 +68,10 @@ function deny(denial: string): void {
  * on stdout, and a denial as exit code 2 with the reason on stderr (for
  * Antigravity, a `deny` decision). A denial wins.
  */
-export function emit(result: HookResult, antigravity: boolean): void {
+export function emit(result: HookResult, antigravity: boolean, raw: Payload = {}): void {
   switch (result.event) {
     case "session-start":
+    case "pre-invocation":
       if (antigravity) {
         writeJson(
           result.context
@@ -83,6 +86,7 @@ export function emit(result: HookResult, antigravity: boolean): void {
       if (antigravity) {
         if (result.denial) writeJson({ decision: "deny", reason: result.denial });
         else {
+          queueAntigravityContext(raw, result.context);
           writeJson(
             result.context ? { decision: "allow", reason: result.context } : { decision: "allow" },
           );
@@ -93,8 +97,10 @@ export function emit(result: HookResult, antigravity: boolean): void {
       }
       return;
     case "post-tool-use":
-      if (antigravity) writeJson({});
-      else additionalContext("PostToolUse", result.context);
+      if (antigravity) {
+        queueAntigravityContext(raw, result.context);
+        writeJson({});
+      } else additionalContext("PostToolUse", result.context);
       return;
     case "guard-bash":
       if (antigravity) {
@@ -125,7 +131,7 @@ export function emit(result: HookResult, antigravity: boolean): void {
 function sessionPayload(event: HookEvent, data: Payload): Payload {
   const here = process.cwd();
   const named = pathFrom(data.cwd, here) ?? pathFrom(workspacePath(data), here);
-  if (event === "guard-bash") return data;
+  if (event === "guard-bash" || event === "pre-invocation") return data;
   if (named !== null) return { ...data, cwd: named };
   return event === "session-start" ? data : { ...data, cwd: here };
 }
@@ -140,7 +146,7 @@ export async function runHook<E extends HookEvent>(
     const name = event as E;
     const raw = await readPayload();
     const result = await handlers[name]({ raw, data: sessionPayload(name, raw) });
-    emit(result, isAntigravityPayload(raw));
+    emit(result, isAntigravityPayload(raw), raw);
   } catch {
     // A hook failure must never block the tool call.
   }

@@ -169,4 +169,80 @@ describe("Antigravity hook output", () => {
     expect(result.stderr).toBe("");
     expect(JSON.parse(result.stdout)).toEqual(expected(paths));
   });
+
+  test("pre-invocation drains queued pre-tool-use and post-tool-use context once per conversation", () => {
+    const tmp = temporaryFolder();
+    const vault = makeVault(join(tmp, "vault"));
+    writeFile(join(vault, "schema.md"), `${SCHEMA_SENTINEL}\n`);
+    const brokenNote = writeFile(
+      join(vault, "projects", "testproj", "notes", "broken.md"),
+      "# Plain\n\nSee [the paper]().\n",
+    );
+
+    const pre = runHook(
+      "pre-tool-use",
+      {
+        hookEventName: "PreToolUse",
+        conversationId: "conv-drain",
+        toolCall: { name: "write_file", args: { TargetFile: brokenNote } },
+      },
+      tmp,
+      { root: vault },
+    );
+    expect(JSON.parse(pre.stdout)).toEqual(needsSchema);
+
+    // A failed PostToolUse carries `error` and must not queue findings.
+    const failedPost = runHook(
+      "post-tool-use",
+      {
+        hookEventName: "PostToolUse",
+        conversationId: "conv-drain",
+        error: "write refused",
+        toolCall: { name: "write_file", args: { TargetFile: brokenNote } },
+      },
+      tmp,
+      { root: vault },
+    );
+    expect(JSON.parse(failedPost.stdout)).toEqual({});
+
+    // Another conversation does not steal `conv-drain`'s queued guidance.
+    const otherConv = runHook(
+      "pre-invocation",
+      { hookEventName: "PreInvocation", conversationId: "conv-other", invocationNum: 1 },
+      tmp,
+      { root: vault },
+    );
+    expect(JSON.parse(otherConv.stdout)).toEqual({});
+
+    // Successful PostToolUse queues authoring findings alongside the write schema.
+    const okPost = runHook(
+      "post-tool-use",
+      {
+        hookEventName: "PostToolUse",
+        conversationId: "conv-drain",
+        toolCall: { name: "write_file", args: { TargetFile: brokenNote } },
+      },
+      tmp,
+      { root: vault },
+    );
+    expect(JSON.parse(okPost.stdout)).toEqual({});
+
+    const drained = runHook(
+      "pre-invocation",
+      { hookEventName: "PreInvocation", conversationId: "conv-drain", invocationNum: 1 },
+      tmp,
+      { root: vault },
+    );
+    const injected = JSON.parse(drained.stdout)?.injectSteps?.[0]?.systemMessage?.systemMessage;
+    expect(injected).toContain(SCHEMA_SENTINEL);
+    expect(injected).toContain("[empty-link]");
+
+    const again = runHook(
+      "pre-invocation",
+      { hookEventName: "PreInvocation", conversationId: "conv-drain", invocationNum: 2 },
+      tmp,
+      { root: vault },
+    );
+    expect(JSON.parse(again.stdout)).toEqual({});
+  });
 });

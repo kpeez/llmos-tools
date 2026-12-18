@@ -13,17 +13,22 @@ sessions may retain their previous plugin definitions.
 
 ## How they run
 
-`hooks/hooks.json` wires four lifecycle events to two files that `bun build`
-bundles from `cli/src/hooks/`. It runs from the plugin cache with no install
-step and needs only `bun` on the hook `PATH`. The same command form serves
-Claude and Codex: each entry names its event on the command line, and the JSON
-payload arrives on stdin. The `hooks.json` at the repository root is the
-Antigravity copy: it holds the same commands under Antigravity's tool names,
-and Antigravity finds it at the plugin root.
+`hooks/hooks.json` wires four lifecycle events through `hooks/run-hook.sh` to
+two files that `bun build` bundles from `cli/src/hooks/`. The wrapper runs from
+the plugin cache with no install step, resolves `bun` across `$PATH`,
+`~/.bun/bin`, and `mise` installs (fixing GUI hosts whose `$PATH` omits user
+tool directories), and fast-exits in POSIX `sh` on non-vault `PreToolUse` and
+`PostToolUse` calls. The same command form serves Claude and Codex: each entry
+names its event on the command line, and the JSON payload arrives on stdin. The
+`hooks.json` at the repository root is the Antigravity copy: it runs the same
+wrapper under Antigravity's tool names and adds `PreInvocation` to drain any
+vault guidance or authoring findings queued by `PreToolUse` or `PostToolUse`
+into an `injectSteps` `systemMessage`.
 
-- `dist/pre-tool-use.js` (from `pre-tool-use.ts`) serves `pre-tool-use` and
-  `guard-bash`. Both run on almost every tool call, so the bundle holds only
-  the path resolution and the guard: no YAML, memory, or vault-model code.
+- `dist/pre-tool-use.js` (from `pre-tool-use.ts`) serves `pre-tool-use`,
+  `guard-bash`, and Antigravity `pre-invocation`. Because it sits on the
+  per-call path, the bundle holds only the path resolution, the guard, and the
+  pending-context drain: no YAML, memory, or vault-model code.
   Bun loads a bundle before it runs, so a small bundle starts faster.
   `dist/shell-grammar.js` holds the shell parser (`unbash`) and its check. The
   guard loads it only when a command names `mv`, `rm`, `find`, or
@@ -39,8 +44,8 @@ and Antigravity finds it at the plugin root.
   and `stop`.
 
 ```sh
-bun --no-env-file --config=/dev/null "$CLAUDE_PLUGIN_ROOT"/dist/pre-tool-use.js pre-tool-use
-bun --no-env-file --config=/dev/null "$CLAUDE_PLUGIN_ROOT"/dist/hooks.js <event>
+sh "$CLAUDE_PLUGIN_ROOT"/hooks/run-hook.sh pre-tool-use
+sh "$CLAUDE_PLUGIN_ROOT"/hooks/run-hook.sh <event>
 ```
 
 A Bash call runs one process, not two. For a shell tool (`Bash`,

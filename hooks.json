@@ -3,7 +3,7 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "bun --no-env-file --config=/dev/null ./dist/hooks.js session-start",
+        "command": "sh ./hooks/run-hook.sh session-start",
         "timeout": 10
       }
     ],
@@ -13,7 +13,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bun --no-env-file --config=/dev/null ./dist/pre-tool-use.js pre-tool-use",
+            "command": "sh ./hooks/run-hook.sh pre-tool-use",
             "timeout": 10
           }
         ]
@@ -25,16 +25,23 @@
         "hooks": [
           {
             "type": "command",
-            "command": "bun --no-env-file --config=/dev/null ./dist/hooks.js post-tool-use",
+            "command": "sh ./hooks/run-hook.sh post-tool-use",
             "timeout": 10
           }
         ]
       }
     ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "sh ./hooks/run-hook.sh pre-invocation",
+        "timeout": 10
+      }
+    ],
     "Stop": [
       {
         "type": "command",
-        "command": "bun --no-env-file --config=/dev/null ./dist/hooks.js stop",
+        "command": "sh ./hooks/run-hook.sh stop",
         "timeout": 30
       }
     ]
