@@ -13,6 +13,7 @@
  *   commands (the Hermes adapter).
  */
 
+import { drainAntigravityContext } from "./agy-context.ts";
 import {
   firstTruthy,
   type Payload,
@@ -73,13 +74,17 @@ function orNull(compute: () => string | null): string | null {
   }
 }
 
-const handlers: Handlers<"pre-tool-use" | "guard-bash"> = {
+const handlers: Handlers<"pre-tool-use" | "guard-bash" | "pre-invocation"> = {
   "pre-tool-use": ({ raw, data }) => ({
     event: "pre-tool-use",
     context: orNull(() => preToolUse(data)),
     denial: SHELL_TOOLS.has(toolNameOf(raw)) ? orNull(() => guardDenial(raw)) : null,
   }),
   "guard-bash": ({ raw }) => ({ event: "guard-bash", denial: guardDenial(raw) }),
+  "pre-invocation": ({ raw }) => ({
+    event: "pre-invocation",
+    context: drainAntigravityContext(raw),
+  }),
 };
 
 await runHook(process.argv[2], handlers);

@@ -35,7 +35,7 @@ for fast RRF-only fusion).
 
 1. **Work in a worktree of the vault's repository.** From up-to-date `main`,
    in the main checkout, run
-   `git worktree add .claude/worktrees/consolidate-<slug> -b claude/consolidate-<slug> main`.
+   `wt switch --create claude/consolidate-<slug> --base main`.
    Never switch the main checkout's branch: it is the live Obsidian vault.
    Below, `<vault>` is the worktree's vault root: the worktree plus the
    vault's folder in the repository (`git -C "$LLMOS_ROOT" rev-parse

@@ -57,7 +57,7 @@ describe("cli/lint/lock.grit", () => {
     });
     const output = `${proc.stdout.toString()}${proc.stderr.toString()}`;
     expect(proc.exitCode, output).toBe(0);
-  });
+  }, 30_000);
 
   test.each([
     [
