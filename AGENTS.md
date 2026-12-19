@@ -26,7 +26,7 @@ Before calling a change complete, run each matching recipe from `cli/`:
 | `withNoteLock` in `src/write.ts` | `just verify-models` (all three model recipes above) |
 | Intended contract change | `just contract-record`, and review the snapshot diff in the pull request |
 
-- `just check` runs `drift`, `types`, `lint`, `test`, `hooks-drift`, and `release-check`. It is not read-only because `drift` regenerates catalogs and `hooks-drift` rebuilds bundles before diffing. It skips TLA+ model checks (`just verify-models`), which CI runs in `models`.
+- `just check` runs `drift`, `types`, `lint`, `test`, `hooks-drift`, and `release-check`. It is not read-only because `drift` regenerates catalogs and `hooks-drift` rebuilds bundles before diffing. It skips the Tear model checks (`just verify-models`), which CI runs in `models`.
 - `just verify-llmos` drives the CLI, MCP server, and hooks on a scratch fixture copy and writes evidence to `artifacts/verify-llmos/<timestamp>/`.
 - The four repo-local verification skills live in `.agents/skills/`, each with a committed link at `.claude/skills/<skill>` (to `../../.agents/skills/<skill>`). The five plugin skills in `skills/` are not linked in `.claude/skills/`.
 - To check frontmatter invariants on the real vault, copy it outside the vault, run `just invariants <copy>`, and write any `--report FILE` output to `artifacts/`. Never pass the live vault.

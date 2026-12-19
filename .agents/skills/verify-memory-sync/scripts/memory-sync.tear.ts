@@ -278,7 +278,7 @@ class MemorySyncModel {
   }
 
   private addCommit(parents: number[], tree: Iterable<string>): number {
-    // Parents are a set in TLA+ (`{HEAD, tracking}` deduplicates when equal).
+    // Parents are a set (`{HEAD, tracking}` deduplicates when equal).
     const par = [...new Set(parents)];
     this.cs.push({ par, tree: new Set(tree) });
     return this.cs.length;

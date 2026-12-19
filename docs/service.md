@@ -44,7 +44,7 @@ same, with the socket path and which models are loaded.
   which unlinks it before the listen ends. A new service binds only after the
   old one stops listening, so a stopping service never removes a newer
   service's socket.
-- `just verify-llmos-service` model-checks these rules with TLA+ (the
+- `just verify-llmos-service` model-checks these rules with Tear (the
   `verify-llmos-service` skill).
 - `LLMOS_SERVICE=off` stops every client from using or starting the service.
 - Stop a service with SIGTERM to the pid that `llmos service status` prints.

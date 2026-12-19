@@ -64,9 +64,9 @@ plugin hooks, and the MCP server.
 
 From `cli/`, set up with `bun install --frozen-lockfile`; check with `just types`,
 `just lint`, and `just test`, or all of them with `just check`. `just
-verify-models` runs the TLA+ model checks (each `.agents/skills/verify-*`
-skill with a `.tla` file). They need Java and TLC, so `just check` leaves them
-out. CI runs both: the `check` job and the `models` job of
+verify-models` runs the Tear model checks (each `.agents/skills/verify-*`
+skill with a `scripts/*.tear.ts` file). `just check` leaves them out to stay
+fast. CI runs both: the `check` job and the `models` job of
 `.github/workflows/tools.yml`.
 
 ## Tests
