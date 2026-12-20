@@ -1,26 +1,32 @@
 #!/usr/bin/env bun
 /**
  * Run the model check of every model skill: each `.agents/skills/verify-*`
- * folder that holds a `.tla` file runs its `scripts/check.ts`. Exits 1 when a
- * check fails, when a model has no check, or when no model is found.
+ * folder whose `scripts/` holds a `.tear.ts` file runs its `scripts/check.ts`.
+ * Exits 1 when a check fails, when a model has no check, or when no model is
+ * found.
  */
 import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { run } from "../src/run.ts";
 
-/** TLC model checks take minutes; twenty ends a hung one. */
-const CHECK_TIMEOUT_MS = 20 * 60_000;
+/** Tear model checks finish in seconds; ten minutes ends a hung one. */
+const CHECK_TIMEOUT_MS = 10 * 60_000;
 
 const SKILLS = join(import.meta.dir, "..", "..", ".agents", "skills");
+
+function hasTearModel(skill: string): boolean {
+  const scriptsDir = join(SKILLS, skill, "scripts");
+  return existsSync(scriptsDir) && readdirSync(scriptsDir).some((f) => f.endsWith(".tear.ts"));
+}
 
 const models = readdirSync(SKILLS, { withFileTypes: true })
   .filter((d) => d.isDirectory() && d.name.startsWith("verify-"))
   .map((d) => d.name)
-  .filter((name) => readdirSync(join(SKILLS, name)).some((f) => f.endsWith(".tla")))
+  .filter(hasTearModel)
   .sort();
 
 if (models.length === 0) {
-  console.error(`no model skill (verify-* with a .tla file) in ${SKILLS}`);
+  console.error(`no model skill (verify-* with a scripts/*.tear.ts file) in ${SKILLS}`);
   process.exit(1);
 }
 

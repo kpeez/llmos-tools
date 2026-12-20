@@ -53,23 +53,23 @@ hooks-drift: hooks
 verify-llmos *features:
     @bun ../.agents/skills/verify-llmos/scripts/verify.ts run {{features}}
 
-# Model-check with TLA+ that the digest keeps text written to a daily note
+# Model-check with Tear that the digest keeps text written to a daily note
 # during its model call (the verify-daily-digest skill).
 verify-daily-digest:
     @bun ../.agents/skills/verify-daily-digest/scripts/check.ts
 
-# Run every model check: each ../.agents/skills/verify-* skill with a .tla
-# file runs its scripts/check.ts. CI runs this in its own job.
+# Run every model check: each ../.agents/skills/verify-* skill with a
+# scripts/*.tear.ts file runs its scripts/check.ts. CI runs this in its own job.
 verify-models:
     @bun scripts/verify-models.ts
 
-# Model-check with TLA+ that the shared-memory Git sync never reverts remote
+# Model-check with Tear that the shared-memory Git sync never reverts remote
 # or local work or pushes a private note, and its lock (the verify-memory-sync
 # skill).
 verify-memory-sync:
     @bun ../.agents/skills/verify-memory-sync/scripts/check.ts
 
-# Model-check with TLA+ that concurrent service starts, stops, and crashes
+# Model-check with Tear that concurrent service starts, stops, and crashes
 # leave one reachable service (the verify-llmos-service skill).
 verify-llmos-service:
     @bun ../.agents/skills/verify-llmos-service/scripts/check.ts

@@ -1,27 +1,30 @@
 #!/usr/bin/env bun
 /**
- * Model-check how llmOS service processes start and stop, with TLC.
+ * Model-check how llmOS service processes start, stop, and crash, with Tear.
  *
- * Exits 0 only when every invariant holds for the code (`Lock = "kernel"`,
- * `CloseRemoves = FALSE`), each mutant breaks one (the code before the fix,
- * and each half of the fix alone), and cli/src/service.ts still has the
- * lines the model assumes and none of the lines it rules out. Exits 1
- * otherwise, and 2 when TLC cannot run.
- *
- * TLC: `TLA2TOOLS` (path of tla2tools.jar) and `JAVA`, else the pinned jar
- * and Java from mise, installed on first use.
+ * Exits 0 only when every invariant and reach probe holds for the code
+ * (`lock: "kernel"`, `closeRemoves: false`, backed by real `tryLock()` in
+ * `cli/src/lock.ts`), each mutant breaks an invariant (the code before the
+ * fix, and each half of the fix alone), and `cli/src/service.ts` and
+ * `cli/src/lock.ts` still match every code guard. Exits 1 otherwise, and 2
+ * when the Tear runner cannot start.
  */
-import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
 
-const SKILL = dirname(import.meta.dir);
+import { spawn } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
+import { delimiter, dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
+
+const SKILL = dirname(import.meta.dirname);
 const REPO = join(SKILL, "..", "..", "..");
-const SERVICE = join(REPO, "cli", "src", "service.ts");
-const TLC_TOOL =
-  "http:tla2tools[url=https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar,checksum=sha256:936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88]@1.7.4";
-const JAVA_TOOL = "java@temurin-25";
+const CLI_DIR = join(REPO, "cli");
+const CLI_NODE_MODULES = join(CLI_DIR, "node_modules");
+const SERVICE = join(CLI_DIR, "src", "service.ts");
+const LOCK = join(CLI_DIR, "src", "lock.ts");
+const MODEL = join(SKILL, "scripts", "llmos-service.tear.ts");
+
+const SEED = "42";
+const RUNS = "300";
 
 /** Each line the model assumes, as it appears in service.ts. */
 const GUARDS = [
@@ -32,87 +35,239 @@ const GUARDS = [
   "server.close();",
 ];
 /** The lock the start lock takes: an exclusive SQLite transaction (cli/src/lock.ts). */
-const LOCK_GUARDS = ['db.exec("BEGIN EXCLUSIVE");', 'if ((error as { code?: unknown }).code === "SQLITE_BUSY") return null;'];
+const LOCK_GUARDS = [
+  'db.exec("BEGIN EXCLUSIVE");',
+  'if ((error as { code?: unknown }).code === "SQLITE_BUSY") return null;',
+];
 /** Code the model rules out: removing the lock file, or a second socket removal (in close()). */
 const ABSENT = ["rmSync(paths.lock"];
 const ONCE = "rmSync(paths.socket";
 
-/** The code, then the mutants; each mutant must break an invariant. */
-const VARIANTS = [
-  { name: "the code", lock: "kernel", closeRemoves: "FALSE" },
-  { name: "the code before the fix (pid lock file, rmSync in close)", lock: "file", closeRemoves: "TRUE" },
-  { name: "the pid lock file alone", lock: "file", closeRemoves: "FALSE" },
-  { name: "rmSync in close alone", lock: "kernel", closeRemoves: "TRUE" },
+interface Variant {
+  readonly name: string;
+  readonly bugName: string | null;
+  readonly expectedInvariants?: readonly string[];
+}
+
+/** The code, then the mutants; each mutant must break an expected invariant. */
+const VARIANTS: readonly Variant[] = [
+  { name: "the code", bugName: null },
+  {
+    name: "the code before the fix (pid lock file, rmSync in close)",
+    bugName: "file-close-removes",
+    expectedInvariants: [
+      "assert:NoLiveLockBroken",
+      "assert:MutualExclusion",
+      "assert:NoOrphan",
+      "assert:NoLiveSocketDeleted",
+    ],
+  },
+  {
+    name: "the pid lock file alone",
+    bugName: "file-lock",
+    expectedInvariants: ["assert:NoLiveLockBroken", "assert:MutualExclusion"],
+  },
+  {
+    name: "rmSync in close alone",
+    bugName: "close-removes",
+    expectedInvariants: ["assert:NoOrphan", "assert:NoLiveSocketDeleted"],
+  },
 ];
+
+interface TearLabel {
+  readonly tag: string;
+  readonly trials: number;
+  readonly steps: number;
+  readonly percent: number;
+}
+
+interface TearCoverage {
+  readonly label: string;
+  readonly minPercent: number;
+  readonly trials: number;
+  readonly percent: number;
+  readonly status: "met" | "insufficient";
+}
+
+interface TearFailure {
+  readonly kind?: {
+    readonly kind?: string;
+    readonly name?: string;
+    readonly message?: string;
+  };
+  readonly origin?: {
+    readonly operator?: string;
+    readonly verdict?: string;
+  };
+  readonly steps?: readonly unknown[];
+  readonly replayToken?: string;
+}
+
+interface TearReport {
+  readonly status?: "pass" | "fail";
+  readonly runs?: number;
+  readonly passed?: number;
+  readonly totalSteps?: number;
+  readonly failure?: TearFailure | null;
+  readonly lastReplayToken?: string | null;
+  readonly labels?: readonly TearLabel[];
+  readonly coverage?: readonly TearCoverage[];
+}
 
 function fail(code: number, message: string): never {
   console.error(message);
   process.exit(code);
 }
 
-function mise(args: string[]): string {
-  const r = spawnSync("mise", args, { encoding: "utf8", env: { ...process.env, MISE_CEILING_PATHS: SKILL } });
-  return r.status === 0 ? r.stdout.trim() : "";
-}
-
-function findTlc(): { jar: string; java: string } {
-  const { TLA2TOOLS, JAVA } = process.env;
-  if (TLA2TOOLS) {
-    if (!existsSync(TLA2TOOLS)) fail(2, `TLA2TOOLS is set to ${TLA2TOOLS}, which does not exist`);
-    return { jar: TLA2TOOLS, java: JAVA || "java" };
+async function resolveTearBin(): Promise<string> {
+  const pkgEntry = join(CLI_NODE_MODULES, "@anomaly", "tear", "index.mjs");
+  if (!existsSync(pkgEntry)) {
+    fail(2, `@anomaly/tear is not installed in ${CLI_DIR}; run \`bun install\` in cli/`);
   }
-  const where = () => [mise(["where", TLC_TOOL]), mise(["which", "java", "--tool", JAVA_TOOL])];
-  let [dir, java] = where();
-  if (!dir || !java) {
-    const r = spawnSync("mise", ["install", JAVA_TOOL, TLC_TOOL], { stdio: "inherit" });
-    if (r.status !== 0) fail(2, "mise could not install TLC and Java; or set TLA2TOOLS and JAVA");
-    [dir, java] = where();
-  }
-  return { jar: join(dir, "tla2tools.jar"), java: JAVA || java };
-}
-
-/** Run TLC on one variant; `ok` when every invariant holds. */
-function check(
-  tlc: { jar: string; java: string },
-  variant: (typeof VARIANTS)[number],
-): { ok: boolean; out: string } {
-  const work = mkdtempSync(join(tmpdir(), "verify-llmos-service-"));
+  const mod = (await import(pathToFileURL(pkgEntry).href)) as {
+    resolveTearBinaryPath: () => string;
+  };
   try {
-    cpSync(join(SKILL, "LlmosService.tla"), join(work, "LlmosService.tla"));
-    const cfg = readFileSync(join(SKILL, "LlmosService.cfg"), "utf8")
-      .replace(/Lock = "\w+"/, `Lock = "${variant.lock}"`)
-      .replace(/CloseRemoves = \w+/, `CloseRemoves = ${variant.closeRemoves}`);
-    writeFileSync(join(work, "LlmosService.cfg"), cfg);
-    const r = spawnSync(
-      tlc.java,
-      ["-XX:+UseParallelGC", "-cp", tlc.jar, "tlc2.TLC", "-workers", "1", "-metadir", join(work, "states"),
-        "-config", "LlmosService.cfg", "LlmosService.tla"],
-      { cwd: work, encoding: "utf8" },
-    );
-    if (r.status === 0 || r.status === 12) return { ok: r.status === 0, out: r.stdout.trim() };
-    fail(2, `TLC failed to run (exit ${r.status}):\n${r.stdout}${r.stderr}`);
-  } finally {
-    rmSync(work, { recursive: true, force: true });
+    return mod.resolveTearBinaryPath();
+  } catch (error) {
+    fail(2, error instanceof Error ? error.message : String(error));
   }
 }
 
-const source = readFileSync(SERVICE, "utf8");
-const lockSource = readFileSync(join(dirname(SERVICE), "lock.ts"), "utf8");
-const problems = [
-  ...LOCK_GUARDS.filter((line) => !lockSource.includes(line)).map((line) => `guard missing from cli/src/lock.ts: ${line}`),
-  ...GUARDS.filter((line) => !source.includes(line)).map((line) => `guard missing from cli/src/service.ts: ${line}`),
-  ...ABSENT.filter((line) => source.includes(line)).map((line) => `cli/src/service.ts has code the model rules out: ${line}`),
-];
-const removals = source.split(ONCE).length - 1;
-if (removals !== 1) problems.push(`cli/src/service.ts has ${removals} \`${ONCE}\` calls; the model has one, before the bind`);
-
-const tlc = findTlc();
-const [code, ...mutants] = VARIANTS.map((variant) => ({ variant, ...check(tlc, variant) }));
-if (!code.ok) console.log(`TLC output for the code:\n${code.out}\n`);
-console.log(`Invariants on ${code.variant.name}: ${code.ok ? "hold" : "BREAK"}`);
-for (const mutant of mutants) {
-  const broken = mutant.out.match(/Invariant (\w+) is violated/)?.[1];
-  console.log(`Invariants on ${mutant.variant.name}: ${mutant.ok ? "HOLD (the check cannot fail)" : `${broken} breaks, as expected`}`);
+function tearEnv(): NodeJS.ProcessEnv {
+  const existing = process.env.NODE_PATH;
+  return {
+    ...process.env,
+    NODE_PATH: existing ? `${CLI_NODE_MODULES}${delimiter}${existing}` : CLI_NODE_MODULES,
+    PBT_FAILURE_DIR: "none",
+  };
 }
+
+interface RunResult {
+  readonly variant: Variant;
+  readonly exitCode: number;
+  readonly report: TearReport;
+  readonly rawOut: string;
+}
+
+function runVariant(tearBin: string, env: NodeJS.ProcessEnv, variant: Variant): Promise<RunResult> {
+  const args = [
+    "test",
+    MODEL,
+    ...(variant.bugName === null ? ["--fixed"] : ["--bug-name", variant.bugName]),
+    "--runs",
+    RUNS,
+    "--seed",
+    SEED,
+    "--json",
+  ];
+  return new Promise((resolve) => {
+    const child = spawn(tearBin, args, { env, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    child.once("error", (error) => {
+      fail(2, `tear failed to start: ${error.message}`);
+    });
+    child.once("close", (code) => {
+      const status = code ?? 3;
+      if (status !== 0 && status !== 1) {
+        fail(2, `tear failed to run (exit ${status}) for ${variant.name}:\n${stdout}${stderr}`);
+      }
+      let report: TearReport;
+      try {
+        report = JSON.parse(stdout) as TearReport;
+      } catch {
+        fail(
+          2,
+          `tear emitted non-JSON output (exit ${status}) for ${variant.name}:\n${stdout}${stderr}`,
+        );
+      }
+      resolve({ variant, exitCode: status, report, rawOut: `${stdout}${stderr}`.trim() });
+    });
+  });
+}
+
+function checkGuards(): string[] {
+  const source = readFileSync(SERVICE, "utf8");
+  const lockSource = readFileSync(LOCK, "utf8");
+  const problems = [
+    ...LOCK_GUARDS.filter((line) => !lockSource.includes(line)).map(
+      (line) => `guard missing from cli/src/lock.ts: ${line}`,
+    ),
+    ...GUARDS.filter((line) => !source.includes(line)).map(
+      (line) => `guard missing from cli/src/service.ts: ${line}`,
+    ),
+    ...ABSENT.filter((line) => source.includes(line)).map(
+      (line) => `cli/src/service.ts has code the model rules out: ${line}`,
+    ),
+  ];
+  const removals = source.split(ONCE).length - 1;
+  if (removals !== 1) {
+    problems.push(
+      `cli/src/service.ts has ${removals} \`${ONCE}\` calls; the model has one, before the bind`,
+    );
+  }
+  return problems;
+}
+
+const problems = checkGuards();
+const tearBin = await resolveTearBin();
+const env = tearEnv();
+const results = await Promise.all(VARIANTS.map((variant) => runVariant(tearBin, env, variant)));
+const [code, ...mutants] = results;
+if (!code) fail(2, "missing code variant result");
+
+const codeOk =
+  code.exitCode === 0 &&
+  code.report.status === "pass" &&
+  (code.report.coverage ?? []).every((entry) => entry.status === "met");
+
+if (!codeOk) {
+  console.log(`Tear output for ${code.variant.name}:\n${code.rawOut}\n`);
+}
+console.log(
+  `Invariants on ${code.variant.name}: ${codeOk ? `hold (${code.report.passed ?? 0}/${code.report.runs ?? 0} runs, ${code.report.totalSteps ?? 0} steps)` : "BREAK"}`,
+);
+
+if (code.report.labels && code.report.labels.length > 0) {
+  const summary = code.report.labels
+    .map((label) => `${label.tag}=${label.trials}/${code.report.runs ?? 0} (${label.steps} steps)`)
+    .join(", ");
+  console.log(`Reach probes: ${summary}`);
+}
+
+let allMutantsBroke = true;
+for (const mutant of mutants) {
+  const operator = mutant.report.failure?.origin?.operator;
+  const expected = mutant.variant.expectedInvariants ?? [];
+  const brokeInvariant =
+    mutant.exitCode === 1 &&
+    mutant.report.status === "fail" &&
+    typeof operator === "string" &&
+    expected.includes(operator);
+  if (!brokeInvariant) allMutantsBroke = false;
+  if (brokeInvariant) {
+    const invariant = operator.replace(/^assert:/, "");
+    const steps = mutant.report.failure?.steps?.length;
+    const stepText = typeof steps === "number" ? `, shrunk to ${steps} steps` : "";
+    const token = mutant.report.failure?.replayToken ?? mutant.report.lastReplayToken;
+    const tokenText = token ? ` [${token}]` : "";
+    console.log(
+      `Invariants on ${mutant.variant.name}: ${invariant} breaks, as expected${stepText}${tokenText}`,
+    );
+  } else {
+    const detail = operator ? `unexpected failure ${operator}` : "HOLD (the check cannot fail)";
+    console.log(`Invariants on ${mutant.variant.name}: ${detail}`);
+  }
+}
+
 for (const problem of problems) console.log(problem);
-process.exit(code.ok && mutants.every((m) => !m.ok) && problems.length === 0 ? 0 : 1);
+process.exit(codeOk && allMutantsBroke && problems.length === 0 ? 0 : 1);
