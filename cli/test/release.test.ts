@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { join } from "node:path";
 import {
   bumpVersion,
   failures,
@@ -41,4 +42,11 @@ test("the check fails on differing fields, a version with no heading, and a wron
   expect(failures(released)).toEqual([]);
   expect(failures({ ...released, prTitle: "fix: x" })).toHaveLength(1);
   expect(failures({ ...released, prTitle: "chore(release): 1.0.1" })).toEqual([]);
+});
+
+test("the check fails when the base ref is missing", () => {
+  const script = join(import.meta.dir, "../scripts/release.ts");
+  const result = Bun.spawnSync([process.execPath, script, "check", "--base", "no-such-ref"]);
+  expect(result.exitCode).toBe(1);
+  expect(result.stderr.toString()).toContain('no plugin version at the base ref "no-such-ref"');
 });

@@ -1,0 +1,19 @@
+#!/bin/sh
+# Check a clean checkout: `.githooks/check push` or `.githooks/check merge`.
+set -eu
+
+case "${1:-}" in
+  push | merge) ;;
+  *) echo "usage: .githooks/check push|merge" >&2; exit 2 ;;
+esac
+
+# At most 4 threads, and no GPU.
+export CUDA_VISIBLE_DEVICES="" GOMAXPROCS=4 RAYON_NUM_THREADS=4 OMP_NUM_THREADS=4
+
+# mise reads the Bun version from cli/.tool-versions, and puts it first on PATH.
+cd "$(dirname "$0")/../cli"
+mise exec -- bun install --frozen-lockfile --silent
+mise exec -- just check
+if [ "$1" = merge ]; then
+  mise exec -- just verify-models
+fi

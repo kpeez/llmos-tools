@@ -66,8 +66,22 @@ From `cli/`, set up with `bun install --frozen-lockfile`; check with `just types
 `just lint`, and `just test`, or all of them with `just check`. `just
 verify-models` runs the Tear model checks (each `.agents/skills/verify-*`
 skill with a `scripts/*.tear.ts` file). `just check` leaves them out to stay
-fast. CI runs both: the `check` job and the `models` job of
-`.github/workflows/tools.yml`.
+fast.
+
+There is no CI. `.githooks/check` runs the checks on a clean checkout with the
+Bun version of `cli/.tool-versions`, through [mise](https://mise.jdx.dev):
+
+- `.githooks/check push` runs `just check`. The maintainer's shared
+  `repo-checks` hook runs it on every push.
+- `.githooks/check merge` also runs the model checks. Before you merge, run
+  `repo-checks run merge`, or `.githooks/check merge` in a clean clone if you
+  do not have `repo-checks`.
+
+Before you merge, also run `just pr-check` on the pull request's branch. It
+reads the pull request with `gh`. It fails when the description has Claude
+attribution, or when the version changed and the title is not
+`chore(release): ...`. Run it again after you edit the title or the
+description.
 
 ## Tests
 

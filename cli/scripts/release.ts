@@ -6,11 +6,12 @@
  *   bun scripts/release.ts check [--base <ref>]        (just release-check)
  *
  * `bump` sets the four version fields and moves the CHANGELOG `## Unreleased`
- * body under a dated release heading. `check` fails when the fields differ,
- * when the version differs from the base branch and the CHANGELOG has no
- * heading for it, or (with PR_TITLE set, as in CI) when the version changed
- * in a pull request whose title is not `chore(release): ...`. It only warns
- * when shipped paths changed since the last release and the version did not.
+ * body under a dated release heading. `check` fails when it finds no version at
+ * the base ref (default `origin/main`), when the fields differ, when the
+ * version differs from the base and the CHANGELOG has no heading for it, or
+ * (with PR_TITLE set, as in `just pr-check`) when the version changed in a pull
+ * request whose title is not `chore(release): ...`. It only warns when shipped
+ * paths changed since the last release and the version did not.
  * Neither command reads `--root` from anything but the argument list; tests
  * and demos pass a copy of the repository.
  */
@@ -58,7 +59,7 @@ export function hasHeading(changelog: string, version: string): boolean {
 
 export interface Facts {
   fields: Record<string, string>;
-  baseVersion: string | null;
+  baseVersion: string;
   changelog: string;
   prTitle: string | null;
 }
@@ -75,7 +76,7 @@ export function failures(facts: Facts): string[] {
     );
   }
   const version = facts.fields[VERSION_FILES[0] as string] as string;
-  if (facts.baseVersion !== null && version !== facts.baseVersion) {
+  if (version !== facts.baseVersion) {
     if (!hasHeading(facts.changelog, version)) {
       found.push(
         `the version moved from ${facts.baseVersion} to ${version}, but CHANGELOG.md has no \`## ${version} — YYYY-MM-DD\` heading; use \`just release <level>\``,
@@ -143,20 +144,21 @@ function today(): string {
 function check(top: string, args: string[]): number {
   const repo = git.locate(top, process.env, 20_000);
   const at = args.indexOf("--base");
-  const requested = at >= 0 ? args[at + 1] : undefined;
-  const base = repo
-    ? [requested, "origin/main", "main"].find((ref) => ref && git.revParse(repo, ref))
-    : undefined;
+  const base = at >= 0 ? args[at + 1] : "origin/main";
   const baseText = repo && base ? git.show(repo, base, VERSION_FILES[0] as string) : null;
+  const baseVersion = baseText?.match(VERSION_LINE)?.[2];
+  if (baseVersion === undefined) {
+    console.error(
+      `release-check: no plugin version at the base ref "${base ?? ""}"; run \`git fetch origin main\``,
+    );
+    return 1;
+  }
   const facts: Facts = {
     fields: readFields(top),
-    baseVersion: baseText?.match(VERSION_LINE)?.[2] ?? null,
+    baseVersion,
     changelog: readFileSync(join(top, "CHANGELOG.md"), "utf8"),
     prTitle: process.env.PR_TITLE ?? null,
   };
-  if (facts.baseVersion === null) {
-    console.log("release-check: no base ref found; checked the four fields only");
-  }
   const problems = failures(facts);
   for (const problem of problems) console.error(`release-check: ${problem}`);
 

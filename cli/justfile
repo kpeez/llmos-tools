@@ -19,7 +19,7 @@ lint:
 
 # Unit tests, hook tests, and the contract snapshot tests (test/contract/).
 test:
-    bun test
+    bun test --only-failures
 
 # Record the contract snapshots again from the TypeScript output, after an
 # intended contract change; review the diff before committing it.
@@ -31,8 +31,8 @@ contract-record:
 invariants +vaults:
     bun test/contract/invariants.ts {{vaults}}
 
-# Fail unless `bun` is the version in .tool-versions, which CI also reads: a
-# bundle built by another Bun version differs from CI's build.
+# Fail unless `bun` is the version in .tool-versions, which ../.githooks/check
+# also uses: a bundle built by another Bun version differs from that build.
 bun-version:
     @test "$(bun --version)" = "$(sed -n 's/^bun //p' .tool-versions)" || { echo "bun $(bun --version) is not the pinned $(sed -n 's/^bun //p' .tool-versions) in cli/.tool-versions; run mise install from cli/" >&2; exit 1; }
 
@@ -59,7 +59,8 @@ verify-daily-digest:
     @bun ../.agents/skills/verify-daily-digest/scripts/check.ts
 
 # Run every model check: each ../.agents/skills/verify-* skill with a
-# scripts/*.tear.ts file runs its scripts/check.ts. CI runs this in its own job.
+# scripts/*.tear.ts file runs its scripts/check.ts. `../.githooks/check merge`
+# runs this.
 verify-models:
     @bun scripts/verify-models.ts
 
@@ -81,6 +82,49 @@ release level:
 
 # Fail when the version fields or the CHANGELOG disagree (scripts/release.ts).
 release-check:
-    bun scripts/release.ts check
+    bun scripts/release.ts check --base "$(git merge-base origin/main HEAD)"
 
-check: drift types lint test hooks-drift release-check
+# Smoke the CLI and its subcommands.
+smoke:
+    bun bin/llmos.ts --help >/dev/null
+    bun bin/llmos.ts doctor --help >/dev/null
+    bun bin/llmos.ts audit --help >/dev/null
+    bun bin/llmos.ts daily activity --help >/dev/null
+
+attribution_pattern := 'noreply@anthropic\.com|Co-Authored-By: Claude|Claude-Session:|Generated (with|by) \[?Claude Code|claude\.ai/code/session_|claude-projects-attribution'
+
+# Fail when a commit that is not on origin/main has Claude attribution.
+attribution:
+    #!/bin/sh
+    set -eu
+    status=0
+    commits=$(git rev-list origin/main..HEAD)
+    for sha in $commits; do
+        if git log -1 --format='%an <%ae>%n%cn <%ce>%n%B' "$sha" | grep -iE '{{attribution_pattern}}' >&2; then
+            echo "commit $sha has Claude attribution (above)" >&2
+            status=1
+        fi
+    done
+    exit "$status"
+
+# Run before a merge, on the final head of the pull request's branch. Fail when
+# the pull request changes the version without a `chore(release): ...` title, or
+# when its description has Claude attribution.
+pr-check:
+    #!/bin/sh
+    set -eu
+    head=$(gh pr view --json headRefOid --jq .headRefOid)
+    if [ "$head" != "$(git rev-parse HEAD)" ]; then
+        echo "the pull request is at $head, not at your HEAD" >&2
+        exit 1
+    fi
+    PR_TITLE=$(gh pr view --json title --jq .title)
+    export PR_TITLE
+    just release-check
+    body=$(gh pr view --json body --jq .body)
+    if printf '%s\n' "$body" | grep -iE '{{attribution_pattern}}' >&2; then
+        echo "the pull request description has Claude attribution (above)" >&2
+        exit 1
+    fi
+
+check: drift types lint test smoke hooks-drift release-check attribution

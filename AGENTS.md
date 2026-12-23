@@ -8,7 +8,7 @@ Keep `package.json` and `bun.lock` in `cli/`, never in the plugin root. `test/ho
 
 ## Work and verify
 
-Every change goes through a pull request so CI runs. Preserve unrelated working-tree changes.
+Every change goes through a pull request. Before a merge, run `repo-checks run merge` and `just pr-check` on the final head. Preserve unrelated working-tree changes.
 
 Tests and probes use `test/fixtures/`, never the real vault (`$LLMOS_ROOT`). For live probes, point `LLMOS_ROOT` at a temporary vault and isolate qmd with `INDEX_PATH`, `QMD_CONFIG_DIR`, and `XDG_CACHE_HOME` (as `isolatedEnv` in `test/helpers.ts` does).
 
@@ -26,7 +26,7 @@ Before calling a change complete, run each matching recipe from `cli/`:
 | `withNoteLock` in `src/write.ts` | `just verify-models` (all three model recipes above) |
 | Intended contract change | `just contract-record`, and review the snapshot diff in the pull request |
 
-- `just check` runs `drift`, `types`, `lint`, `test`, `hooks-drift`, and `release-check`. It is not read-only because `drift` regenerates catalogs and `hooks-drift` rebuilds bundles before diffing. It skips the Tear model checks (`just verify-models`), which CI runs in `models`.
+- `just check` runs `drift`, `types`, `lint`, `test`, `smoke`, `hooks-drift`, `release-check`, and `attribution`. It is not read-only because `drift` regenerates catalogs and `hooks-drift` rebuilds bundles before diffing. It skips the Tear model checks (`just verify-models`), which the merge check runs.
 - `just verify-llmos` drives the CLI, MCP server, and hooks on a scratch fixture copy and writes evidence to `artifacts/verify-llmos/<timestamp>/`.
 - The four repo-local verification skills live in `.agents/skills/`, each with a committed link at `.claude/skills/<skill>` (to `../../.agents/skills/<skill>`). The five plugin skills in `skills/` are not linked in `.claude/skills/`.
 - To check frontmatter invariants on the real vault, copy it outside the vault, run `just invariants <copy>`, and write any `--report FILE` output to `artifacts/`. Never pass the live vault.
@@ -53,6 +53,6 @@ Each risky operation has one module. Biome lints (`biome.json`, `lint/*.grit`) a
 ## Bundles, Bun, and releases
 
 - `src/hooks/pre-tool-use.ts` builds the shared hot bundle (`dist/pre-tool-use.js`) for `pre-tool-use` (matched tool calls) and `guard-bash` (Hermes terminal calls). Keep YAML, vault-model, and frontmatter code out of its imports, and keep `@tobilu/qmd` out of all hook bundles (`test/hooks/hot-bundle.test.ts` enforces both).
-- `.tool-versions` pins Bun for local builds and CI, and `just hooks` refuses any other version. Update `.tool-versions` and `@types/bun` in `package.json` together. Changing `hooks/hooks.json` requires every host to re-approve Codex hooks.
+- `.tool-versions` pins Bun for local builds and `.githooks/check`, and `just hooks` refuses any other version. Update `.tool-versions` and `@types/bun` in `package.json` together. Changing `hooks/hooks.json` requires every host to re-approve Codex hooks.
 - Ask the owner for the release level (`major`, `minor`, or `patch`), then run `just release <level>`. That recipe is the sole writer of `version` across `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`, `.antigravity-plugin/plugin.json`, and `package.json`, and it dates `CHANGELOG.md`.
-- `just release-check` fails on version mismatches, missing `CHANGELOG.md` headings, or version changes in PRs not titled `chore(release): ...`, and warns when shipped files changed without a release. `just gen` regenerates `.claude-plugin/marketplace.json` and `.agents/plugins/marketplace.json`, and `just check` fails on drift.
+- `just release-check` fails on version mismatches, missing `CHANGELOG.md` headings, or a missing `origin/main`, and warns when shipped files changed without a release. `just pr-check` also fails on version changes in PRs not titled `chore(release): ...`. `just gen` regenerates `.claude-plugin/marketplace.json` and `.agents/plugins/marketplace.json`, and `just check` fails on drift.

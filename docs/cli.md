@@ -67,4 +67,4 @@ hooks, and the MCP server share, so they agree on where the vault is.
   tool denied.
 - **`cli/scripts/`** — `install.ts`, the CLI install, `bootstrap.sh`, and `gen-marketplaces.ts`,
   which writes the marketplace catalogs at the repository root (`just gen`;
-  `just check` and CI fail when a catalog is stale).
+  `just check` fails when a catalog is stale).
