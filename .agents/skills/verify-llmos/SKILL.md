@@ -1,6 +1,6 @@
 ---
 name: verify-llmos
-description: Verify the llmOS tools by driving the real `llmos` CLI, its MCP server (`llmos mcp`, stdio), and the hook bundles (`dist/hooks.js` and `dist/pre-tool-use.js`) on a scratch copy of a fixture vault. Use after a change to the CLI, the MCP server, or the hooks to see it work, or to audit the feature map.
+description: Verify the llmOS tools by driving the real native `llmos` CLI, its MCP server (`llmos mcp`, stdio), and its hook events (`llmos hook <event>`) on a scratch copy of a fixture vault. Use after a change to the CLI, the MCP server, or the hooks to see it work, or to audit the feature map.
 ---
 
 # Verify the llmOS tools
@@ -20,9 +20,9 @@ It exits 0 when every check passes.
 
 ## Surface
 
-- CLI: `cli/bin/llmos.ts`. This is the main surface.
+- CLI: native `llmos` binary (`LLMOS_BIN`, or `artifacts/bin/llmos` / `dist/bin/llmos`). This is the main surface.
 - MCP server: `llmos mcp`, JSON-RPC on stdio.
-- Hooks: `bun dist/pre-tool-use.js <event>` for `pre-tool-use` and `guard-bash`, and `bun dist/hooks.js <event>` for the other events, with the hook JSON on stdin.
+- Hooks: `llmos hook <event>` for `session-start`, `pre-tool-use`, `guard-bash`, `post-tool-use`, and `stop`, with the hook JSON on stdin.
 
 ## Launch
 
@@ -55,8 +55,7 @@ Ready means: launch printed `launched:`, and `doctor` prints `DOCTOR OK`.
 bun scripts/verify.ts doctor
 ```
 
-Doctor is read-only. It checks the Bun version (1.4.x), the fixtures, `dist/hooks.js`, `dist/pre-tool-use.js`,
-`cli/node_modules`, that the scratch vault is not the real vault, that qmd is isolated,
+Doctor is read-only. It checks the native `llmos` binary, the fixtures, that the scratch vault is not the real vault, that qmd is isolated,
 that `git status -- llmOS` has not changed since launch, and that `llmos read` works.
 Run it first, and again after any failed drive. `drive` runs it before each feature.
 
@@ -83,8 +82,8 @@ Standards:
 
 - Drive the real command, server, or hook. Do not call internal functions.
 - Check the side effect on disk next to the output (the note file, the stamp, the raw folder).
-- Mock only the network. `source add` uses `scripts/source-offline.ts`, which replaces
-  `Context.fetch` (the network seam) with the recordings in `cli/test/fixtures/web/`.
+- Mock only the network. `source-capture` runs `blood test llmos_sources` against the offline
+  recordings in `cli/test/fixtures/web/` and verifies native SSRF refusal for `127.0.0.1`.
 - Do not fake an Obsidian command. Record its exit 3 and report it as `verified-unreachable`.
 
 ## Unreachable features
@@ -102,7 +101,8 @@ the warm models or the background embed; a scratch probe with real models does. 
 ## Network commands
 
 `source add` fetches from the network. A proof run must not.
-`scripts/source-offline.ts <vault-root> <source>` runs the same command with the recorded pages.
+The `source-capture` drive runs `blood test llmos_sources` for offline recorded-page coverage
+and drives `llmos source add http://127.0.0.1:9/x` to verify local-IP refusal.
 
 A real run is `llmos source add <arXiv id or URL>`. It requests `arxiv.org` (or the URL's host)
 and the figure images, and it writes `raw/<slug>/` in the vault.
@@ -122,7 +122,5 @@ Evidence stays in `artifacts/verify-llmos/<timestamp>/`. Check that it is still 
 ## Helpers
 
 - `scripts/verify.ts`: `launch`, `doctor`, `drive [feature..]`, `cleanup`, `run [feature..]`.
-- `scripts/source-offline.ts <vault-root> <source>`: `source add` on recorded pages.
 
-Both are executable. Call them with `bun`. `verify.ts` reuses `cli/test/mcp-client.ts`.
-After you change either script, run `cd cli && bun run typecheck`.
+Call it with `bun`. After you change it, run `cd cli && bun run typecheck`.

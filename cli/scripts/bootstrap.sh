@@ -3,7 +3,7 @@
 #
 #   <checkout>/cli/scripts/bootstrap.sh [VAULT]
 #
-# 1. Installs the llmOS CLI (cli/scripts/install.ts).
+# 1. Installs the native llmOS CLI (scripts/install-native.sh).
 # 2. Points the CLI at VAULT, the vault folder at any path, unless a root is
 #    already configured. The vault can be the root of its own Git repository.
 # 3. Installs the llmos plugin for each agent on PATH (claude, codex). It adds
@@ -39,7 +39,7 @@ json_has() {
 }
 
 step "Install the llmOS CLI"
-bun "$tools/cli/scripts/install.ts"
+sh "$tools/scripts/install-native.sh"
 
 step "Set the vault root"
 if [ -n "${LLMOS_ROOT:-}" ]; then

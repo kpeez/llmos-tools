@@ -7,11 +7,9 @@
   },
   "files": {
     "includes": [
-      "cli/src/**",
       "cli/test/**",
       "!cli/test/contract/snapshots",
       "!cli/test/fixtures/web",
-      "cli/bin/**",
       "cli/scripts/**/*.ts",
       "opencode/*.ts",
       "*.json",
@@ -21,88 +19,5 @@
   "formatter": {
     "indentStyle": "space",
     "lineWidth": 100
-  },
-  "plugins": [
-    {
-      "path": "./cli/lint/git-spawn.grit",
-      "includes": ["**/cli/src/**", "**/cli/bin/**", "**/cli/scripts/**", "!**/cli/src/git.ts"]
-    },
-    "./cli/lint/git-words.grit",
-    {
-      "path": "./cli/lint/subprocess.grit",
-      "includes": ["**/cli/src/**", "**/cli/bin/**", "**/cli/scripts/**", "!**/cli/src/run.ts"]
-    },
-    {
-      "path": "./cli/lint/lock.grit",
-      "includes": ["**/cli/src/**", "**/cli/bin/**", "**/cli/scripts/**", "!**/cli/src/lock.ts"]
-    },
-    {
-      "path": "./cli/lint/hook-channels.grit",
-      "includes": [
-        "**/cli/src/hooks/**",
-        "**/cli/src/mcp.ts",
-        "!**/cli/src/hooks/main.ts",
-        "!**/cli/src/hooks/pre-tool-use.ts",
-        "!**/cli/src/hooks/runtime.ts"
-      ]
-    },
-    {
-      "path": "./cli/lint/vault-reads.grit",
-      "includes": [
-        "**/cli/src/vault.ts",
-        "**/cli/src/write.ts",
-        "**/cli/src/schema.ts",
-        "**/cli/src/digest.ts",
-        "**/cli/src/daily.ts",
-        "**/cli/src/authoring.ts",
-        "**/cli/src/health.ts",
-        "**/cli/src/mcp.ts",
-        "**/cli/src/commands.ts",
-        "**/cli/src/hooks/context.ts"
-      ]
-    }
-  ],
-  "overrides": [
-    {
-      "includes": [
-        "**/cli/src/vault.ts",
-        "**/cli/src/write.ts",
-        "**/cli/src/schema.ts",
-        "**/cli/src/digest.ts",
-        "**/cli/src/daily.ts",
-        "**/cli/src/authoring.ts",
-        "**/cli/src/health.ts",
-        "**/cli/src/mcp.ts",
-        "**/cli/src/commands.ts",
-        "**/cli/src/hooks/context.ts"
-      ],
-      "linter": {
-        "rules": {
-          "style": {
-            "noRestrictedImports": {
-              "level": "error",
-              "options": {
-                "paths": {
-                  "node:fs": {
-                    "importNames": ["readFileSync", "readFile", "promises", "default", "*"],
-                    "message": "Read a vault note with readText(resolveInVault(root, relative)) from cli/src/vault-file.ts. A raw fs read follows symbolic links and '..' out of the vault (see the memory-index escape, fc6f60a)."
-                  },
-                  "fs": {
-                    "importNames": ["readFileSync", "readFile", "promises", "default", "*"],
-                    "message": "Read a vault note with readText(resolveInVault(root, relative)) from cli/src/vault-file.ts. A raw fs read follows symbolic links and '..' out of the vault (see the memory-index escape, fc6f60a)."
-                  },
-                  "node:fs/promises": {
-                    "message": "Read a vault note with readText(resolveInVault(root, relative)) from cli/src/vault-file.ts. A raw fs read follows symbolic links and '..' out of the vault (see the memory-index escape, fc6f60a)."
-                  },
-                  "fs/promises": {
-                    "message": "Read a vault note with readText(resolveInVault(root, relative)) from cli/src/vault-file.ts. A raw fs read follows symbolic links and '..' out of the vault (see the memory-index escape, fc6f60a)."
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-  ]
+  }
 }

@@ -1,4 +1,5 @@
 #!/usr/bin/env bun
+
 /**
  * Cross-runtime differential parity oracle for the llmOS CLI and hooks.
  *
@@ -12,6 +13,7 @@
  *   LLMOS_BIN=/path/to/llmos LLMOS_HOOK_BIN=/path/to/llmos-hook bun scripts/parity-oracle.ts
  */
 
+import { createHash } from "node:crypto";
 import {
   cpSync,
   existsSync,
@@ -23,13 +25,9 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { isDeepStrictEqual, parseArgs } from "node:util";
-import { localDate } from "../src/cli.ts";
-import { flagPath } from "../src/dirty.ts";
-import { run } from "../src/run.ts";
 import { writeEdgeVault } from "../test/contract/edge_vault.ts";
-import { relativize } from "../test/contract/results.ts";
 import {
   type CliSnapshot,
   cliSnapshotPath,
@@ -41,12 +39,61 @@ import {
 
 const CLI_DIR = resolve(import.meta.dir, "..");
 const REPO_ROOT = resolve(CLI_DIR, "..");
-const DEFAULT_LLMOS_BIN = join(CLI_DIR, "bin", "llmos.ts");
-const DEFAULT_HOT_HOOK = join(REPO_ROOT, "dist", "pre-tool-use.js");
-const DEFAULT_COLD_HOOK = join(REPO_ROOT, "dist", "hooks.js");
-const HOT_EVENTS = new Set(["pre-tool-use", "guard-bash", "pre-invocation"]);
+const DEFAULT_NATIVE_BIN = join(REPO_ROOT, "dist", "bin", "llmos");
 const SUBPROCESS_TIMEOUT_MS = 15_000;
 const DATE_DEPENDENT_HEALTH_FIELDS = new Set(["stale_inbox", "overdue_jobs"]);
+
+function localDate(now = new Date()): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+}
+
+function flagPath(root: string, env: Record<string, string | undefined>): string {
+  const resolved = realpathSync(root);
+  const key = createHash("sha256").update(resolved).digest("hex").slice(0, 16);
+  const state = env.XDG_STATE_HOME || join(env.HOME || "", ".local", "state");
+  return join(state, "llmos", "dirty", key);
+}
+
+function relativize(value: unknown, root: string): unknown {
+  if (typeof value === "string") return value.replaceAll(root, "<vault>");
+  if (Array.isArray(value)) return value.map((item) => relativize(item, root));
+  if (value !== null && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, item]) => [key, relativize(item, root)]),
+    );
+  }
+  return value;
+}
+
+function run(
+  cmd: string[],
+  opts: {
+    cwd?: string;
+    env?: Record<string, string | undefined>;
+    stdin?: string | Uint8Array;
+    stdout?: "pipe" | "inherit" | "ignore";
+    stderr?: "pipe" | "inherit" | "ignore";
+    timeoutMs?: number;
+  } = {},
+): { exitCode: number; stdout: Buffer; stderr: Buffer; timedOut: boolean } {
+  const input = typeof opts.stdin === "string" ? new TextEncoder().encode(opts.stdin) : opts.stdin;
+  const res = Bun.spawnSync({
+    cmd,
+    cwd: opts.cwd,
+    env: opts.env,
+    stdin: input,
+    stdout: opts.stdout ?? "pipe",
+    stderr: opts.stderr ?? "pipe",
+    timeout: opts.timeoutMs,
+  });
+  return {
+    exitCode: res.exitCode ?? 1,
+    stdout: Buffer.from(res.stdout ?? []),
+    stderr: Buffer.from(res.stderr ?? []),
+    timedOut: res.exitCode === null && res.signalCode !== null,
+  };
+}
 
 interface CaseResult {
   name: string;
@@ -169,7 +216,7 @@ function runContractSuite(
 ): { cases: CaseResult[]; notes: string[] } {
   const cases: CaseResult[] = [];
   const notes: string[] = [];
-  const usingDefaultBun = resolve(llmosBin) === resolve(DEFAULT_LLMOS_BIN);
+  const usingDefaultBun = false;
   const scratchRoot = realpathSync(mkdtempSync(join(tmpdir(), "llmos-oracle-contract-")));
 
   try {
@@ -262,7 +309,7 @@ function runContractSuite(
       const refHealth: Record<string, unknown> | null =
         !usingDefaultBun && today !== snapshot.today
           ? (() => {
-              const ref = exec(DEFAULT_LLMOS_BIN, ["health", "--json"]);
+              const ref = exec(llmosBin, ["health", "--json"]);
               return ref.json !== null && typeof ref.json === "object"
                 ? { ...(ref.json as Record<string, unknown>), exit: ref.exit }
                 : { exit: ref.exit, error: ref.error };
@@ -320,7 +367,7 @@ interface HookResult {
 }
 
 function invokeHook(
-  hookBin: string | null,
+  hookBin: string,
   event: string,
   payload: unknown,
   vault: string,
@@ -328,8 +375,8 @@ function invokeHook(
   cwd: string,
   envExtra: Record<string, string> = {},
 ): HookResult {
-  const target = hookBin ?? (HOT_EVENTS.has(event) ? DEFAULT_HOT_HOOK : DEFAULT_COLD_HOOK);
-  const result = run(commandFor(target, [event]), {
+  const args = basename(hookBin) === "llmos" ? ["hook", event] : [event];
+  const result = run(commandFor(hookBin, args), {
     cwd,
     env: isolatedEnv(home, vault, envExtra),
     stdin: Buffer.from(typeof payload === "string" ? payload : JSON.stringify(payload)),
@@ -593,7 +640,7 @@ const HOOK_CASES: HookCase[] = [
   },
 ];
 
-function runHooksSuite(hookBin: string | null): CaseResult[] {
+function runHooksSuite(hookBin: string): CaseResult[] {
   const cases: CaseResult[] = [];
   const scratchRoot = realpathSync(mkdtempSync(join(tmpdir(), "llmos-oracle-hooks-")));
 
@@ -616,42 +663,6 @@ function runHooksSuite(hookBin: string | null): CaseResult[] {
           ok: false,
           reason: `hook check threw: ${err instanceof Error ? err.message : String(err)}`,
         };
-      }
-
-      if (hookBin !== null) {
-        // Also compare byte-for-byte against Bun bundle on a separate copy.
-        const refDir = join(scratchRoot, `ref_${tc.name.replaceAll(/[^a-zA-Z0-9_-]/g, "_")}`);
-        const refOutside = join(refDir, "outside");
-        const refHome = join(refDir, "home");
-        mkdirSync(refOutside, { recursive: true });
-        const refPaths = makeHookVault(join(refDir, "vault"));
-        const refCwd = tc.cwd
-          ? tc.cwd({ vault: refPaths.vault, outside: refOutside })
-          : refPaths.vault;
-        const refPayload = tc.payload({
-          vault: refPaths.vault,
-          note: refPaths.note,
-          memory: refPaths.memory,
-          outside: refOutside,
-        });
-        const ref = invokeHook(null, tc.event, refPayload, refPaths.vault, refHome, refCwd, tc.env);
-        const norm = (res: HookResult, v: string): HookResult => ({
-          exitCode: res.exitCode,
-          stdout: res.stdout.replaceAll(v, "<vault>"),
-          stderr: res.stderr.replaceAll(v, "<vault>"),
-        });
-        const eq = isDeepStrictEqual(norm(ref, refPaths.vault), norm(actual, vault));
-        if (!verdict.ok || !eq) {
-          cases.push({
-            name: `hooks:${tc.name}`,
-            suite: "hooks",
-            status: "fail",
-            note: verdict.reason ?? (eq ? undefined : "differs from Bun hook baseline"),
-            expected: norm(ref, refPaths.vault),
-            actual: norm(actual, vault),
-          });
-          continue;
-        }
       }
 
       if (verdict.ok) {
@@ -687,8 +698,8 @@ async function main(): Promise<void> {
     throw new Error(`--suite must be all, contract, or hooks (got ${suite})`);
   }
 
-  const llmosBin = process.env.LLMOS_BIN ? resolve(process.env.LLMOS_BIN) : DEFAULT_LLMOS_BIN;
-  const hookBin = process.env.LLMOS_HOOK_BIN ? resolve(process.env.LLMOS_HOOK_BIN) : null;
+  const llmosBin = process.env.LLMOS_BIN ? resolve(process.env.LLMOS_BIN) : DEFAULT_NATIVE_BIN;
+  const hookBin = process.env.LLMOS_HOOK_BIN ? resolve(process.env.LLMOS_HOOK_BIN) : llmosBin;
   const today = localDate();
 
   const allCases: CaseResult[] = [];

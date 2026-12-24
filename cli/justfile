@@ -1,4 +1,4 @@
-# Task runner for the llmOS tools (run from cli/; `bun install --frozen-lockfile` first).
+# Task runner for the llmOS tools (native Blood 0.0.22 runtime + dev harness in cli/).
 
 _default:
     @just --list
@@ -17,63 +17,61 @@ types:
 lint:
     bun run lint
 
-# Unit tests, hook tests, and the contract snapshot tests (test/contract/).
+# Dev-harness tests (manifests, native adapters, release checks).
 test:
     bun test --only-failures
 
-# Record the contract snapshots again from the TypeScript output, after an
-# intended contract change; review the diff before committing it.
-contract-record:
-    bun test/contract/record.ts
+# Fail unless `blood` matches the version in ../blood/.blood-version.
+blood-version:
+    @test "$(blood --version | awk '{print $2}')" = "$(tr -d '[:space:]' < ../blood/.blood-version)" || { echo "blood $(blood --version | awk '{print $2}') is not the pinned $(tr -d '[:space:]' < ../blood/.blood-version) in blood/.blood-version" >&2; exit 1; }
 
-# Check the frontmatter invariants on a vault. For the real vault, pass a copy
-# made outside it; write any report to ../artifacts/.
-invariants +vaults:
-    bun test/contract/invariants.ts {{vaults}}
+# Check and lint the Blood workspace (../blood/).
+blood-check: blood-version
+    cd ../blood && blood check --all-errors && blood lint
 
-# Fail unless `bun` is the version in .tool-versions, which ../.githooks/check
-# also uses: a bundle built by another Bun version differs from that build.
-bun-version:
-    @test "$(bun --version)" = "$(sed -n 's/^bun //p' .tool-versions)" || { echo "bun $(bun --version) is not the pinned $(sed -n 's/^bun //p' .tool-versions) in cli/.tool-versions; run mise install from cli/" >&2; exit 1; }
+# Run tests across the Blood workspace (../blood/), including pkg/verify models and fuzz targets.
+blood-test: blood-version
+    cd ../blood && env -u GGML_METAL_NO_RESIDENCY -u GGML_METAL_BF16_DISABLE blood test
 
-# Rebuild the committed plugin bundles: the hooks that run on every tool call
-# (../dist/pre-tool-use.js, from src/hooks/pre-tool-use.ts, with the grammar check beside it in ../dist/shell-grammar.js), the other hooks
-# (../dist/hooks.js, from src/hooks/main.ts), and the MCP launcher
-# (../dist/mcp.js, from src/mcp-launcher.ts).
-hooks: bun-version
-    bun run build:hooks
-    bun run build:mcp
+# Build the release native `llmos` binary into OUT (default: ../artifacts/bin/llmos).
+blood-build out="../artifacts/bin/llmos": blood-version
+    mkdir -p "$(dirname "{{out}}")"
+    cd ../blood && blood build llmos_cli.main --release -o "$(cd .. && pwd)/{{out}}"
 
-# Fail when a committed bundle differs from a fresh build.
-hooks-drift: hooks
-    git diff --exit-code ../dist/hooks.js ../dist/pre-tool-use.js ../dist/shell-grammar.js ../dist/mcp.js
+# End-to-end release tarball build (--verify) and SHA-256 installer tests.
+packaging-test: blood-version
+    bun test ../scripts/install-native.test.ts
 
-# Drive the real CLI, MCP server, and hooks on a scratch fixture vault.
+# Drive the real native `llmos` binary, MCP server, hooks, and service on a scratch fixture vault.
 # Evidence goes to ../artifacts/verify-llmos/; feature names limit the run.
 verify-llmos *features:
-    @bun ../.agents/skills/verify-llmos/scripts/verify.ts run {{features}}
+    #!/bin/sh
+    set -eu
+    if [ -n "${LLMOS_BIN:-}" ]; then
+        bin="$LLMOS_BIN"
+    else
+        mkdir -p ../artifacts/bin
+        bin="$(cd .. && pwd)/artifacts/bin/llmos"
+        (cd ../blood && blood build llmos_cli.main --release -o "$bin")
+    fi
+    LLMOS_BIN="$bin" LLMOS_HOOK_BIN="${LLMOS_HOOK_BIN:-$bin}" bun ../.agents/skills/verify-llmos/scripts/verify.ts run {{features}}
 
-# Model-check with Tear that the digest keeps text written to a daily note
-# during its model call (the verify-daily-digest skill).
-verify-daily-digest:
-    @bun ../.agents/skills/verify-daily-digest/scripts/check.ts
+# Run the contract snapshot and hook parity oracle against the native `llmos` binary.
+parity-oracle *args:
+    #!/bin/sh
+    set -eu
+    if [ -n "${LLMOS_BIN:-}" ]; then
+        bin="$LLMOS_BIN"
+    else
+        mkdir -p ../artifacts/bin
+        bin="$(cd .. && pwd)/artifacts/bin/llmos"
+        (cd ../blood && blood build llmos_cli.main --release -o "$bin")
+    fi
+    LLMOS_BIN="$bin" LLMOS_HOOK_BIN="${LLMOS_HOOK_BIN:-$bin}" bun scripts/parity-oracle.ts {{args}}
 
-# Run every model check: each ../.agents/skills/verify-* skill with a
-# scripts/*.tear.ts file runs its scripts/check.ts. `../.githooks/check merge`
-# runs this.
-verify-models:
-    @bun scripts/verify-models.ts
-
-# Model-check with Tear that the shared-memory Git sync never reverts remote
-# or local work or pushes a private note, and its lock (the verify-memory-sync
-# skill).
-verify-memory-sync:
-    @bun ../.agents/skills/verify-memory-sync/scripts/check.ts
-
-# Model-check with Tear that concurrent service starts, stops, and crashes
-# leave one reachable service (the verify-llmos-service skill).
-verify-llmos-service:
-    @bun ../.agents/skills/verify-llmos-service/scripts/check.ts
+# Measure cold-start p50/p95/p99 latency and peak RSS for CLI, hooks, and MCP.
+blood-bench *args:
+    bun scripts/bench-blood.ts {{args}}
 
 # The only writer of the plugin version. The owner picks the level. It sets
 # the four version fields and dates the CHANGELOG `## Unreleased` notes.
@@ -83,13 +81,6 @@ release level:
 # Fail when the version fields or the CHANGELOG disagree (scripts/release.ts).
 release-check:
     bun scripts/release.ts check --base "$(git merge-base origin/main HEAD)"
-
-# Smoke the CLI and its subcommands.
-smoke:
-    bun bin/llmos.ts --help >/dev/null
-    bun bin/llmos.ts doctor --help >/dev/null
-    bun bin/llmos.ts audit --help >/dev/null
-    bun bin/llmos.ts daily activity --help >/dev/null
 
 attribution_pattern := 'noreply@anthropic\.com|Co-Authored-By: Claude|Claude-Session:|Generated (with|by) \[?Claude Code|claude\.ai/code/session_|claude-projects-attribution'
 
@@ -127,24 +118,4 @@ pr-check:
         exit 1
     fi
 
-# Fail unless `blood` matches the version in ../blood/.blood-version.
-blood-version:
-    @test "$(blood --version | awk '{print $2}')" = "$(tr -d '[:space:]' < ../blood/.blood-version)" || { echo "blood $(blood --version | awk '{print $2}') is not the pinned $(tr -d '[:space:]' < ../blood/.blood-version) in blood/.blood-version" >&2; exit 1; }
-
-# Check and lint the Blood workspace (../blood/).
-blood-check: blood-version
-    cd ../blood && blood check && blood lint
-
-# Run tests across the Blood workspace (../blood/).
-blood-test: blood-version
-    cd ../blood && blood test
-
-# Measure cold-start p50/p95/p99 latency and peak RSS for CLI, hooks, and MCP.
-blood-bench *args:
-    bun scripts/bench-blood.ts {{args}}
-
-# Run the cross-runtime differential parity oracle (set LLMOS_BIN / LLMOS_HOOK_BIN).
-parity-oracle *args:
-    bun scripts/parity-oracle.ts {{args}}
-
-check: drift types lint test smoke hooks-drift release-check attribution
+check: blood-version blood-check blood-test drift types lint test packaging-test parity-oracle release-check attribution

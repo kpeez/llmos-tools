@@ -136,9 +136,11 @@ describe("Hermes native-first hook dispatch", () => {
     const localBinDir = join(folder, ".local", "bin");
     const localBin = join(localBinDir, "llmos");
     mkdirSync(localBinDir, { recursive: true });
-    symlinkSync(join(TOOLS, "cli", "bin", "llmos.ts"), localBin);
+    const fakeTs = join(folder, "llmos.ts");
+    writeFileSync(fakeTs, "console.log('nope');\n");
+    symlinkSync(fakeTs, localBin);
 
-    // 1. Symlink to cli/bin/llmos.ts must NOT be selected as native binary.
+    // 1. Symlink to a .ts script must NOT be selected as native binary.
     const tsLinkRes = runHermes({ mode: "probe" }, { HOME: folder, PATH: "/usr/bin:/bin" });
     expect(tsLinkRes.native_bin).toBeNull();
     expect(tsLinkRes.cmd_pre).toBeNull();

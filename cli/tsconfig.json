@@ -14,12 +14,5 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": [
-    "src",
-    "test",
-    "bin",
-    "scripts",
-    "../opencode",
-    "../.agents/skills/verify-llmos/scripts"
-  ]
+  "include": ["test", "scripts", "../opencode", "../.agents/skills/verify-llmos/scripts"]
 }

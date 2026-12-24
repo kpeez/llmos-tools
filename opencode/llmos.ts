@@ -1,8 +1,8 @@
 /**
- * The llmOS hooks for OpenCode 2, as a server plugin. It runs the same bundles
- * as Claude Code (`dist/pre-tool-use.js`, `dist/hooks.js` of the installed
- * plugin) and sends them the payload they read for Claude Code. Install it as
- * a real file: OpenCode skips a plugin whose file is a symbolic link.
+ * The llmOS hooks for OpenCode 2, as a server plugin. It runs the native Blood
+ * `llmos` binary (`llmos hook <event>`) and sends it the payload it reads for
+ * Claude Code. Install it as a real file: OpenCode skips a plugin whose file
+ * is a symbolic link.
  *
  *   cp ~/.local/share/llmos/current/opencode/llmos.ts ~/.config/opencode/plugins/llmos.ts
  *
@@ -14,7 +14,6 @@ import {
   accessSync,
   closeSync,
   constants,
-  existsSync,
   openSync,
   readSync,
   realpathSync,
@@ -35,7 +34,7 @@ function pluginRoot(): string {
   return process.env.LLMOS_PLUGIN_ROOT || join(homeDir(), ".local", "share", "llmos", "current");
 }
 
-// The heartbeat names the agent from this path (`hookAgent` in `cli/src/hooks/heartbeat.ts`).
+// The heartbeat names the agent from this path (`hook_agent` in `llmos-core`).
 function markerPath(): string {
   return join(
     process.env.XDG_CONFIG_HOME || join(homeDir(), ".config"),
@@ -162,26 +161,10 @@ function nativeBin(): string | null {
   return null;
 }
 
-function bun(): string {
-  const home = homeDir();
-  const found = (process.env.PATH ?? "")
-    .split(":")
-    .filter(Boolean)
-    .map((dir) => join(dir, "bun"));
-  const fallbacks = [
-    join(home, ".local", "share", "mise", "shims", "bun"),
-    join(home, ".bun", "bin", "bun"),
-  ];
-  return [...found, ...fallbacks].find((path) => existsSync(path)) ?? "bun";
-}
-
-function start(bundle: string, event: string, timeout: number, detached = false) {
+function start(event: string, timeout: number, detached = false) {
   const native = nativeBin();
-  const cmd = native ?? bun();
-  const args = native
-    ? ["hook", event]
-    : ["--no-env-file", "--config=/dev/null", join(pluginRoot(), "dist", bundle), event];
-  return spawn(cmd, args, {
+  if (!native) return null;
+  return spawn(native, ["hook", event], {
     env: { ...process.env, PLUGIN_ROOT: markerPath() },
     stdio: ["pipe", detached ? "ignore" : "pipe", detached ? "ignore" : "pipe"],
     detached,
@@ -189,11 +172,12 @@ function start(bundle: string, event: string, timeout: number, detached = false)
   });
 }
 
-/** Run one hook event; null when the hook cannot run (no bundle, no `bun`, a timeout). */
-function run(bundle: string, event: string, payload: object, timeout: number): Promise<Ran | null> {
+/** Run one hook event; null when the hook cannot run (no native binary or a timeout). */
+function run(event: string, payload: object, timeout: number): Promise<Ran | null> {
   return new Promise((resolve) => {
     try {
-      const child = start(bundle, event, timeout);
+      const child = start(event, timeout);
+      if (!child) return resolve(null);
       let stdout = "";
       let stderr = "";
       child.stdout?.on("data", (chunk) => {
@@ -261,7 +245,7 @@ function setup(ctx: Context) {
     let started = sessionContexts.get(e.sessionID);
     if (!started) {
       started = payload(e)
-        .then((body) => run("hooks.js", "session-start", body, 10_000))
+        .then((body) => run("session-start", body, 10_000))
         .then(contextOf);
       sessionContexts.set(e.sessionID, started);
     }
@@ -271,7 +255,7 @@ function setup(ctx: Context) {
 
   ctx.tool.hook("execute.before", async (e) => {
     if (!CLAUDE_TOOLS[e.tool]) return;
-    const ran = await run("pre-tool-use.js", "pre-tool-use", await payload(e), PRE_TOOL_USE_MS);
+    const ran = await run("pre-tool-use", await payload(e), PRE_TOOL_USE_MS);
     if (ran?.code === 2) throw new Error(ran.stderr.trim() || "Blocked by the llmOS vault guard.");
     const context = contextOf(ran);
     if (context) toolContexts.set(e.id, context);
@@ -282,7 +266,7 @@ function setup(ctx: Context) {
     toolContexts.delete(e.id);
     if (e.status !== "completed" || !CLAUDE_TOOLS[e.tool]) return;
     if (e.tool === "write" || e.tool === "edit") {
-      const ran = await run("hooks.js", "post-tool-use", await payload(e), PRE_TOOL_USE_MS);
+      const ran = await run("post-tool-use", await payload(e), PRE_TOOL_USE_MS);
       notes.push(contextOf(ran) ?? undefined);
     }
     const text = notes.filter(Boolean).join("\n\n");
@@ -303,7 +287,8 @@ function setup(ctx: Context) {
     for await (const event of turns) {
       const body = await payload({ sessionID: event.data.sessionID });
       try {
-        const child = start("hooks.js", "stop", STOP_MS, true);
+        const child = start("stop", STOP_MS, true);
+        if (!child) continue;
         child.on("error", () => {});
         child.stdin?.on("error", () => {});
         child.stdin?.end(JSON.stringify(body));

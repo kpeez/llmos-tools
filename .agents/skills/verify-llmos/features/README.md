@@ -13,7 +13,7 @@ Read this index, then use the feature file as the recipe.
 
 ## Driving conventions
 
-- Run commands from `cli/` with `bun bin/llmos.ts <command>`. `scripts/verify.ts` does this for you.
+- Run commands with the native `llmos` binary (`LLMOS_BIN`). `scripts/verify.ts` does this for you.
 - Treat each command, flag, and exit code as literal.
 - Exit codes: 0 ok, 1 error or refusal, 2 usage, 3 Obsidian not running.
 - Run features in the order of this index. `writes` adds `notes/new.md` and `notes/link.md`, so the `mcp` feature depends on that.

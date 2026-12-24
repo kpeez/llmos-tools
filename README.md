@@ -2,13 +2,15 @@
 
 The `llmos` agent plugin and the `llmos` CLI for an llmOS vault, an
 Obsidian vault at any path. Agents use them to read, write, search, and check
-notes. The code is TypeScript, run by Bun.
+notes. The runtime is a native binary compiled with Blood (`blood/`).
 
 ## Install
 
-On a new host, run `cli/scripts/bootstrap.sh <vault root>` from a checkout.
-It installs the CLI and the plugin, points the CLI at the vault, and runs
-`llmos doctor`. The vault can be at any path.
+Install a release archive with `scripts/install-native.sh`, or build from a
+checkout with `just -f cli/justfile blood-build` (see
+[Development](docs/development.md)). On a new host, run
+`cli/scripts/bootstrap.sh <vault root>` after building to point the CLI at the
+vault, install the plugin, and run `llmos doctor`. The vault can be at any path.
 
 To install the plugin by hand, in Claude Code:
 
@@ -71,4 +73,4 @@ Every command takes `--help`.
   `source add` writes and `claims lint` checks.
 - [Ingest contract](docs/ingest-contract.md): how an agent writes facts from
   captured sources.
-- [Development](docs/development.md): layout, the TypeScript core, and tests.
+- [Development](docs/development.md): layout, the Blood workspace, and tests.

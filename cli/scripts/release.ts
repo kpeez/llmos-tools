@@ -17,15 +17,13 @@
  */
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import * as git from "../src/git.ts";
-
 export const VERSION_FILES = [
   ".claude-plugin/plugin.json",
   ".codex-plugin/plugin.json",
   ".antigravity-plugin/plugin.json",
   "cli/package.json",
 ];
-const SHIPPED = ["dist", "hooks", "skills", "cli/src"];
+const SHIPPED = ["blood", "hooks", "skills", "hermes", "opencode", "scripts"];
 const LEVELS = ["major", "minor", "patch"] as const;
 type Level = (typeof LEVELS)[number];
 const VERSION_LINE = /^(\s*"version":\s*")([^"]+)(")/m;
@@ -141,11 +139,21 @@ function today(): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
+function gitOut(top: string, args: string[]): string | null {
+  const res = Bun.spawnSync({
+    cmd: ["git", "--literal-pathspecs", "-c", "core.quotePath=false", "-C", top, ...args],
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  return res.exitCode === 0 ? res.stdout.toString() : null;
+}
+
 function check(top: string, args: string[]): number {
-  const repo = git.locate(top, process.env, 20_000);
+  const repoRoot = gitOut(top, ["rev-parse", "--show-toplevel"])?.trim() ?? null;
   const at = args.indexOf("--base");
   const base = at >= 0 ? args[at + 1] : "origin/main";
-  const baseText = repo && base ? git.show(repo, base, VERSION_FILES[0] as string) : null;
+  const baseText =
+    repoRoot && base ? gitOut(repoRoot, ["show", `${base}:${VERSION_FILES[0]}`]) : null;
   const baseVersion = baseText?.match(VERSION_LINE)?.[2];
   if (baseVersion === undefined) {
     console.error(
@@ -163,12 +171,29 @@ function check(top: string, args: string[]): number {
   for (const problem of problems) console.error(`release-check: ${problem}`);
 
   if (
-    repo &&
+    repoRoot &&
     problems.length === 0 &&
     facts.baseVersion === facts.fields[VERSION_FILES[0] as string]
   ) {
-    const last = git.lastChangeMatching(repo, VERSION_FILES[0] as string, '"version"');
-    const changed = last ? git.changedSince(repo, last, SHIPPED) : null;
+    const last = gitOut(repoRoot, [
+      "log",
+      "-n",
+      "1",
+      "--format=%H",
+      "-S",
+      '"version"',
+      "--",
+      VERSION_FILES[0] as string,
+    ])?.trim();
+    const changedRaw = last
+      ? gitOut(repoRoot, ["diff", "--name-only", `${last}..HEAD`, "--", ...SHIPPED])
+      : null;
+    const changed = changedRaw
+      ? changedRaw
+          .split("\n")
+          .map((l) => l.trim())
+          .filter(Boolean)
+      : null;
     if (changed && changed.length > 0) {
       console.warn(
         `release-check: warning: ${changed.length} shipped file(s) changed since the last release (${facts.baseVersion}) and the version stayed the same; hosts cache plugins by version, so the change reaches them only after \`just release <level>\``,
