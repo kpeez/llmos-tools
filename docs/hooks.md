@@ -267,7 +267,7 @@ for an agent whose installed hooks have not run. See the `setup-llmos`
 skill.
 
 After changing `cli/src/hooks/` or `cli/src/mcp-launcher.ts`, rebuild both bundles
-with `just hooks` (from `cli/`) and commit them; `just check` and CI fail when one is stale. `bun test/hooks/bench.ts
+with `just hooks` (from `cli/`) and commit them; `just check` fails when one is stale. `bun test/hooks/bench.ts
 <vault-copy>` times every event.
 
 Hooks observe supported tool calls, not all filesystem access. Direct file
