@@ -535,10 +535,6 @@ priv fn hook_exit_code(result: llmos_hooks.HookResult, antigravity: bool) -> u8 
             .Some(d) if !d.is_empty() => 2
             _ => 0
         }
-        .GuardBash { denial } => match denial {
-            .Some(d) if !d.is_empty() => 2
-            _ => 0
-        }
         _ => 0
     }
 }
@@ -547,10 +543,41 @@ priv fn hook_exit_code(result: llmos_hooks.HookResult, antigravity: bool) -> u8 
 pub fn is_hook_event(arg: str) -> bool {
     arg == "session-start"
         || arg == "pre-tool-use"
-        || arg == "guard-bash"
         || arg == "pre-invocation"
         || arg == "post-tool-use"
         || arg == "stop"
+}
+
+priv fn record_session_heartbeat(data_obj: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let agent = llmos_hooks.hook_agent(data_obj)
+    let plugin_root = std.sys.Env.var("PLUGIN_ROOT") ?? (std.sys.Env.var("CLAUDE_PLUGIN_ROOT") ?? "")
+    let home = std.sys.Env.var("HOME") ?? ""
+    let hook_entry = if agent == "opencode" {
+        let cfg = match std.sys.Env.var("XDG_CONFIG_HOME") {
+            .Some(c) if !c.is_empty() => c
+            _ => std.path.join(home, ".config")
+        }
+        std.path.join(cfg, "opencode/plugins/llmos.ts")
+    } else if !plugin_root.is_empty() {
+        std.path.join(plugin_root, "hooks/run-hook.sh")
+    } else {
+        ""
+    }
+    let sha = if !hook_entry.is_empty() {
+        match (try std.sys.Fs.read(hook_entry)).ok() {
+            .Some(bytes) => llmos_core.heartbeat.hex_sha256(std.crypto.sha256(bytes.view_of()))
+            .None => ""
+        }
+    } else {
+        ""
+    }
+    let entry = llmos_core.heartbeat.Heartbeat {
+        time: std.time.format_rfc3339(std.sys.Clock.wall())
+        bun: "blood ${llmos_core.version()}"
+        bundle_sha256: sha
+        plugin_root: plugin_root
+    }
+    let _ = (try llmos_core.heartbeat.record_heartbeat(agent, move entry, host_env_map(), home)).is_ok()
 }
 
 /// Execute one hook event using real `llmos_shell`, `llmos_frontmatter`, `llmos_vault`,
@@ -591,11 +618,10 @@ pub fn run_hook_event(event: str) -> u8 needs {
         LiveServiceEmbed
     } {
         let res_opt: Option<llmos_hooks.HookResult> = if event == "session-start" {
+            record_session_heartbeat(data_obj)
             .Some(llmos_hooks.handle_session_start(data_obj, process_cwd, date_str))
         } else if event == "pre-tool-use" {
             .Some(llmos_hooks.handle_pre_tool_use(raw_obj, data_obj, process_cwd))
-        } else if event == "guard-bash" {
-            .Some(llmos_hooks.handle_guard_bash(raw_obj, process_cwd))
         } else if event == "pre-invocation" {
             .Some(llmos_hooks.handle_pre_invocation(raw_obj))
         } else if event == "post-tool-use" {

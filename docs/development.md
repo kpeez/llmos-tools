@@ -24,7 +24,6 @@ llmos-tools/
 │       ├── llmos-sources/     # Source capture (SSRF-guarded curl, defuddle, MinerU PDF)
 │       └── llmos-cli/         # Unified native `llmos` binary (30 commands + hook + mcp + service)
 ├── hooks/                 # hooks.json + pure POSIX sh wrappers (run-hook.sh, run-mcp.sh)
-├── hermes/                # Hermes Agent Python plugin calling `llmos hook <event>`
 ├── opencode/              # OpenCode server plugin calling `llmos hook <event>`
 ├── scripts/               # build-release.sh, install-native.sh, install-native.test.ts
 ├── skills/                # Plugin skills (incl. vault-cli reference & verb table)

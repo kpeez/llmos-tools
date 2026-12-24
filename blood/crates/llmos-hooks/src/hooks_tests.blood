@@ -5,7 +5,6 @@ test "hook_limits match cli/src/hook-limits.ts and hooks.json" {
     assert HOOK_RESERVE_MS < 1000
     assert hook_timeout_ms("session-start") == .Some(10000)
     assert hook_timeout_ms("pre-tool-use") == .Some(10000)
-    assert hook_timeout_ms("guard-bash") == .Some(10000)
     assert hook_timeout_ms("post-tool-use") == .Some(10000)
     assert hook_timeout_ms("pre-invocation") == .Some(10000)
     assert hook_timeout_ms("stop") == .Some(30000)

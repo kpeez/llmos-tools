@@ -495,9 +495,9 @@ const HOOK_CASES: HookCase[] = [
     }),
   },
   {
-    name: "claude:guard-bash-untargeted-obsidian-cli-deny",
-    event: "guard-bash",
-    payload: () => ({ tool_input: { command: "obsidian-cli read" } }),
+    name: "claude:pre-tool-use-untargeted-obsidian-cli-deny",
+    event: "pre-tool-use",
+    payload: () => ({ tool_name: "Bash", tool_input: { command: "obsidian-cli read" } }),
     check: (r) => ({
       ok:
         r.exitCode === 2 &&
@@ -507,9 +507,12 @@ const HOOK_CASES: HookCase[] = [
     }),
   },
   {
-    name: "claude:guard-bash-targeted-obsidian-cli-allow",
-    event: "guard-bash",
-    payload: () => ({ tool_input: { command: 'obsidian-cli read path="notes/sample.md"' } }),
+    name: "claude:pre-tool-use-targeted-obsidian-cli-allow",
+    event: "pre-tool-use",
+    payload: () => ({
+      tool_name: "Bash",
+      tool_input: { command: 'obsidian-cli read path="notes/sample.md"' },
+    }),
     check: (r) => ({ ok: r.exitCode === 0 && r.stdout === "" && r.stderr === "" }),
   },
   {
@@ -532,8 +535,8 @@ const HOOK_CASES: HookCase[] = [
     check: (r) => ({ ok: r.exitCode === 0 && r.stdout === "" && r.stderr === "" }),
   },
   {
-    name: "agy:guard-bash-rm-deny",
-    event: "guard-bash",
+    name: "agy:pre-tool-use-rm-deny",
+    event: "pre-tool-use",
     payload: (p) => ({
       hookEventName: "PreToolUse",
       conversationId: "conv-1",
@@ -549,8 +552,8 @@ const HOOK_CASES: HookCase[] = [
     },
   },
   {
-    name: "agy:guard-bash-allow",
-    event: "guard-bash",
+    name: "agy:pre-tool-use-bash-allow",
+    event: "pre-tool-use",
     payload: () => ({
       hookEventName: "PreToolUse",
       conversationId: "conv-1",

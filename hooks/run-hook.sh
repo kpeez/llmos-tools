@@ -55,7 +55,7 @@ fi
 # Fail open when no native binary is installed; emit valid JSON for Antigravity.
 if [ -n "${ANTIGRAVITY_CLI:-}" ]; then
   case $event in
-  pre-tool-use|guard-bash) printf '{"decision":"allow"}\n' ;;
+  pre-tool-use) printf '{"decision":"allow"}\n' ;;
   *) printf '{}\n' ;;
   esac
 fi

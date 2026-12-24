@@ -1,13 +1,3 @@
-# Python caches of the Hermes adapter (hermes/), and build output of the
-# retired Python package, which older checkouts may still hold.
-.venv/
-__pycache__/
-*.py[cod]
-.pytest_cache/
-.ruff_cache/
-.ty_cache/
-*.egg-info/
-build/
 # Local build output (shipped plugins carry no JS bundles).
 dist/
 .DS_Store

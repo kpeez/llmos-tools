@@ -177,17 +177,16 @@ layer HealthyDoctorHost: DoctorHost {
         if agent_key == "claude" { return .Installed { path: "/claude/llmos" } }
         .NotInstalled
     }
-    fn is_file(path: str) -> bool { path.ends_with("dist/hooks.js") }
+    fn is_file(path: str) -> bool { path.ends_with("hooks/run-hook.sh") }
     fn file_sha256(_path: str) -> Option<str> { .Some("abc123") }
     fn heartbeat_path() -> str { "/state/hooks.json" }
     fn heartbeat(agent_key: str) -> Option<HeartbeatInfo> {
         if agent_key == "claude" {
-            return .Some(HeartbeatInfo { time: "2026-12-23T00:00:00Z", runtime: "blood 0.0.22", bundle_sha256: "abc123", age_days: .Some(0) })
+            return .Some(HeartbeatInfo { time: "2026-12-23T00:00:00Z", runtime: "blood 2.17.0", bundle_sha256: "abc123", age_days: .Some(0) })
         }
         .None
     }
     fn unknown_heartbeat_time() -> Option<str> { .None }
-    fn hermes_profiles() -> Vec<HermesProfileStatus> { [] }
 }
 
 layer BrokenDoctorHost: DoctorHost {
@@ -216,9 +215,6 @@ layer BrokenDoctorHost: DoctorHost {
     fn heartbeat_path() -> str { "/state/hooks.json" }
     fn heartbeat(_agent_key: str) -> Option<HeartbeatInfo> { .None }
     fn unknown_heartbeat_time() -> Option<str> { .None }
-    fn hermes_profiles() -> Vec<HermesProfileStatus> {
-        [HermesProfileStatus { name: "default", home: "/home/.hermes", gaps: ["the vault rules in SOUL.md"] }]
-    }
 }
 
 test "doctor passes on healthy host" {
@@ -250,7 +246,6 @@ test "doctor reports failures and repairs on broken Linux host" {
     assert joined.contains("FAIL qmd-collection: blocked by vault-root failure")
     assert joined.contains("FAIL mcp-server: exited before listing its tools")
     assert joined.contains("FAIL hooks:")
-    assert joined.contains("FAIL hermes-profile-default:")
 }
 
 test "hook stamp writes in place preserving inode and refuses symlinks" {
@@ -616,7 +611,7 @@ test "RealVaultLock shares canonical note lock with CoreNoteLock" {
     }
 }
 
-test "LiveDoctorHost detects all 5 agent installs and unknown heartbeat time" {
+test "LiveDoctorHost detects all 4 agent installs and unknown heartbeat time" {
     provide { std.sys.Host } {
         provide { llmos_qmd.SqliteRaw, llmos_service.SvcSys, std.os.Libc } {
             let dir = std.r#test.TempDir.with_prefix("llmos-doc-agents-") catch {
@@ -627,9 +622,8 @@ test "LiveDoctorHost detects all 5 agent installs and unknown heartbeat time" {
             }
             let home = dir.path()
             let state = std.path.join(home, "state")
-            let installs = std.path.join(home, ".local/share/llmos/current")
-            let hermes_src = std.path.join(installs, "hermes")
             let claude_path = std.path.join(home, "claude-plugin")
+            let opencode_file = std.path.join(home, ".config/opencode/plugins/llmos.ts")
 
             let prep = try {
                 std.sys.Fs.make_dir_all(std.path.join(home, ".claude/plugins"))?
@@ -648,15 +642,12 @@ test "LiveDoctorHost detects all 5 agent installs and unknown heartbeat time" {
                     std.path.join(home, ".gemini/config/config.json"),
                     "{\"plugins\":{\"llmos\":{\"enabled\":true}}}\n",
                 )?
-                std.sys.Fs.make_dir_all(hermes_src)?
-                std.sys.Fs.make_dir_all(std.path.join(home, ".hermes/plugins"))?
-                std.sys.Fs.symlink(hermes_src, std.path.join(home, ".hermes/plugins/llmos"))?
                 std.sys.Fs.make_dir_all(std.path.join(home, ".config/opencode/plugins"))?
-                std.sys.write_text(std.path.join(home, ".config/opencode/plugins/llmos.ts"), "// stub\n")?
+                std.sys.write_text(opencode_file, "// stub\n")?
                 std.sys.Fs.make_dir_all(std.path.join(state, "llmos"))?
                 std.sys.write_text(
                     std.path.join(state, "llmos/hooks.json"),
-                    "{\"claude\":{\"time\":\"2020-01-01T00:00:00Z\",\"bundleSha256\":\"deadbeef\",\"bun\":\"1.4.5\",\"pluginRoot\":\"\"},\"codex\":{\"time\":\"2026-12-23T00:00:00Z\",\"bundleSha256\":\"incomplete\"},\"unknown\":{\"time\":\"2026-12-23T01:02:03Z\",\"bundleSha256\":\"abc\",\"bun\":\"1.4.5\",\"pluginRoot\":\"\"}}\n",
+                    "{\"claude\":{\"time\":\"2020-01-01T00:00:00Z\",\"bundleSha256\":\"deadbeef\",\"bun\":\"blood 2.17.0\",\"pluginRoot\":\"\"},\"codex\":{\"time\":\"2026-12-23T00:00:00Z\",\"bundleSha256\":\"incomplete\"},\"unknown\":{\"time\":\"2026-12-23T01:02:03Z\",\"bundleSha256\":\"abc\",\"bun\":\"blood 2.17.0\",\"pluginRoot\":\"\"}}\n",
                 )?
             }
             assert prep.is_ok()
@@ -675,15 +666,14 @@ test "LiveDoctorHost detects all 5 agent installs and unknown heartbeat time" {
                     assert DoctorHost.agent_install("agy") == .Installed {
                         path: std.path.join(home, ".gemini/config/plugins/llmos")
                     }
-                    let real_installs = host_real_or_self(installs)
-                    assert DoctorHost.agent_install("hermes") == .Installed { path: real_installs.clone() }
-                    assert DoctorHost.agent_install("opencode") == .Installed { path: real_installs }
+                    let real_oc = host_real_or_self(opencode_file)
+                    assert DoctorHost.agent_install("opencode") == .Installed { path: real_oc }
                     assert DoctorHost.unknown_heartbeat_time() == .Some("2026-12-23T01:02:03Z")
                     assert DoctorHost.heartbeat("codex").is_none()
                     let beat_opt = DoctorHost.heartbeat("claude")
                     assert beat_opt.is_some()
                     if beat_opt is .Some(b) {
-                        assert b.runtime == "bun 1.4.5"
+                        assert b.runtime == "blood 2.17.0"
                         assert b.age_days is .Some(d) && d >= 7
                     }
                 }
@@ -692,57 +682,45 @@ test "LiveDoctorHost detects all 5 agent installs and unknown heartbeat time" {
     }
 }
 
-test "LiveDoctorHost inspects Hermes profiles for wiring and gaps" {
+test "session-start heartbeat hashes hooks/run-hook.sh and matches LiveDoctorHost" {
     provide { std.sys.Host } {
         provide { llmos_qmd.SqliteRaw, llmos_service.SvcSys, std.os.Libc } {
-            let dir = std.r#test.TempDir.with_prefix("llmos-doc-hermes-") catch {
+            let dir = std.r#test.TempDir.with_prefix("llmos-doc-hb-") catch {
                 std.sys.IoError { .. } => { assert false; return }
             }
             defer {
                 let _ = dir.close() catch { std.sys.IoError { .. } => { assert false } }
             }
             let home = dir.path()
-            let installs = std.path.join(home, ".local/share/llmos/current")
-            let skills_dir = std.path.join(installs, "skills")
-            let hermes_src = std.path.join(installs, "hermes")
-            let default_prof = std.path.join(home, ".hermes")
-            let work_prof = std.path.join(home, ".hermes/profiles/work")
-
+            let state = std.path.join(home, "state")
+            let plugin_root = std.path.join(home, ".claude/plugins/cache/llmos")
+            let run_hook = std.path.join(plugin_root, "hooks/run-hook.sh")
             let prep = try {
-                std.sys.Fs.make_dir_all(std.path.join(skills_dir, "maintain-llmos"))?
-                std.sys.write_text(std.path.join(skills_dir, "maintain-llmos/SKILL.md"), "# Skill\n")?
-                std.sys.Fs.make_dir_all(hermes_src)?
-                std.sys.write_text(std.path.join(hermes_src, "__init__.py"), "# plugin\n")?
-
-                // Fully wired default profile
-                std.sys.Fs.make_dir_all(std.path.join(default_prof, "plugins"))?
-                std.sys.Fs.symlink(hermes_src, std.path.join(default_prof, "plugins/llmos"))?
-                std.sys.write_text(
-                    std.path.join(default_prof, "config.yaml"),
-                    "mcp_servers:\n  llmos:\n    command: llmos\nmemory:\n  provider: llmos\nskills:\n  external_dirs:\n    - ~/.local/share/llmos/current/skills\nplugins:\n  enabled:\n    - llmos\n",
-                )?
-                std.sys.write_text(std.path.join(default_prof, "SOUL.md"), "Follow the llmOS vault rules.\n")?
-
-                // Second profile with missing wiring
-                std.sys.Fs.make_dir_all(work_prof)?
-                std.sys.write_text(std.path.join(work_prof, "config.yaml"), "memory:\n  provider: other\n")?
+                std.sys.Fs.make_dir_all(std.path.join(plugin_root, "hooks"))?
+                std.sys.write_text(run_hook, "#!/bin/sh\nexec llmos hook \"$1\"\n")?
             }
             assert prep.is_ok()
-
-            let vars: Vec<(str, str)> = [("HOME", home.clone())]
+            let vars: Vec<(str, str)> = [
+                ("HOME", home.clone())
+                ("XDG_STATE_HOME", state.clone())
+                ("CLAUDE_PLUGIN_ROOT", plugin_root.clone())
+            ]
             provide { TestEnv(vars) } {
+                record_session_heartbeat("{}")
                 provide { LiveDoctorHost } {
-                    let profiles = DoctorHost.hermes_profiles()
-                    assert profiles.len() == 2
-                    assert profiles[0].name == "default"
-                    assert profiles[0].gaps.len() == 0
-                    assert profiles[1].name == "work"
-                    assert profiles[1].gaps.contains("the llmos MCP server (mcp_servers.llmos)")
-                    assert profiles[1].gaps.contains("the llmos memory provider (memory.provider: llmos)")
-                    assert profiles[1].gaps.contains("the llmOS skills (skills.external_dirs)")
-                    assert profiles[1].gaps.contains("the enabled llmos plugin (plugins.enabled)")
-                    assert profiles[1].gaps.contains("the plugin link (plugins/llmos)")
-                    assert profiles[1].gaps.contains("the vault rules in SOUL.md")
+                    let lines: Vec<str> = []
+                    let fails = check_agent_hooks(
+                        "claude",
+                        "Claude Code",
+                        .Installed { path: plugin_root.clone() },
+                        "repair",
+                        "update",
+                        mut lines,
+                    )
+                    assert fails == 0
+                    let joined = std.text.join(lines, "\n")
+                    assert joined.contains("PASS hooks-claude:")
+                    assert joined.contains("blood ${llmos_core.version()}")
                 }
             }
         }

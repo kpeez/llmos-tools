@@ -35,10 +35,6 @@ priv fn exit_code_for_result(result: HookResult, antigravity: bool) -> u8 {
             .Some(d) if !d.is_empty() => 2,
             _ => 0,
         },
-        .GuardBash { denial } => match denial {
-            .Some(d) if !d.is_empty() => 2,
-            _ => 0,
-        },
         _ => 0,
     }
 }
@@ -70,8 +66,6 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.St
             .Some(handle_session_start(data_obj, process_cwd, date_str))
         } else if event == "pre-tool-use" {
             .Some(handle_pre_tool_use(raw_obj, data_obj, process_cwd))
-        } else if event == "guard-bash" {
-            .Some(handle_guard_bash(raw_obj, process_cwd))
         } else if event == "pre-invocation" {
             .Some(handle_pre_invocation(raw_obj))
         } else if event == "post-tool-use" {

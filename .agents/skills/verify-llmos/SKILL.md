@@ -22,7 +22,7 @@ It exits 0 when every check passes.
 
 - CLI: native `llmos` binary (`LLMOS_BIN`, or `artifacts/bin/llmos` / `dist/bin/llmos`). This is the main surface.
 - MCP server: `llmos mcp`, JSON-RPC on stdio.
-- Hooks: `llmos hook <event>` for `session-start`, `pre-tool-use`, `guard-bash`, `post-tool-use`, and `stop`, with the hook JSON on stdin.
+- Hooks: `llmos hook <event>` for `session-start`, `pre-tool-use`, `post-tool-use`, and `stop`, with the hook JSON on stdin.
 
 ## Launch
 

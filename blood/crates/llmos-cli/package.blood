@@ -16,7 +16,6 @@ Package {
         Dep { name: "llmos_workflows_core", source: .Path { path: "../llmos-workflows/core" }, caps: [] }
         Dep { name: "llmos_workflows", source: .Path { path: "../llmos-workflows/lib" }, caps: [.Env, .Fs, .Process, .Clock] }
         Dep { name: "time", source: .Blood, caps: [.Fs, .Env] }
-        Dep { name: "yaml", source: .Blood, caps: [] }
     ]
     ffi: Ffi {
         symbols: []

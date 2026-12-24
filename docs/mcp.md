@@ -28,8 +28,5 @@ scripts) and runs `exec "$native_bin" mcp`. When no native binary is installed,
 it serves a minimal POSIX `sh` JSON-RPC 2.0 `setup` tool explaining how to run
 `scripts/install-native.sh`.
 
-Hermes Agent lists `llmos mcp` under `mcp_servers` in each profile's
-`config.yaml`.
-
-Claude Code names the tools `mcp__plugin_llmos_llmos__<tool>`, Codex and Hermes
+Claude Code names the tools `mcp__plugin_llmos_llmos__<tool>`, Codex
 `mcp__llmos__<tool>`, and Antigravity `mcp_llmos_llmos_<tool>`.

@@ -17,8 +17,7 @@ sh <checkout>/scripts/install-native.sh
 This verifies the release archive's SHA-256 against `SHA256SUMS.txt`, stages
 `~/.local/share/llmos/<version>/bin/llmos` and its bundled native libraries,
 links `~/.local/bin/llmos`, and points `~/.local/share/llmos/current` at the
-new version. Hermes Agent runs its plugin through `current`. To build from a
-checkout instead, run `just -f cli/justfile blood-build`.
+new version. To build from a checkout instead, run `just -f cli/justfile blood-build`.
 
 ## `llmos`
 
@@ -37,11 +36,8 @@ digest, the hooks, and the MCP server share, so they agree on where the vault is
 - **`llmos doctor`** — end-to-end health check: is the vault root valid, are
   the CLI and `qmd` reachable, is the collection indexed, does the MCP server
   start and list its tools, and have the installed plugin hooks run for each
-  agent (Claude Code, Codex, Antigravity, Hermes Agent). It also reports the
-  `memory` collection (`qmd-memory-collection`) and how many memory notes lack
-  an embedding (`memory-embeddings`), the llmOS service (`service`: off,
-  not running, or running with its loaded models), and each Hermes profile
-  (`hermes-profile-<name>`: wired to llmOS or not).
+  agent (Claude Code, Codex, Antigravity, OpenCode). It also reports the
+  llmOS service (`service`: off, not running, or running with its loaded models).
 - **`llmos audit`** — audits frontmatter contracts across the vault; read-only.
 - **`llmos fmt [paths...] [--check]`** — formats notes with native rules
   implemented in `blood/crates/llmos-fmt/` matching the vault's

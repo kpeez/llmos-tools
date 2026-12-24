@@ -9,8 +9,6 @@ pub fn hook_timeout_ms(event: str) -> Option<u64> {
         .Some(10000)
     } else if event == "pre-tool-use" {
         .Some(10000)
-    } else if event == "guard-bash" {
-        .Some(10000)
     } else if event == "post-tool-use" {
         .Some(10000)
     } else if event == "pre-invocation" {

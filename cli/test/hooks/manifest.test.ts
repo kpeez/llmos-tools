@@ -5,7 +5,7 @@
  *   `bun` or `dist/*.js`.
  * - `.mcp.json`, `.codex-mcp.json`, and `mcp_config.json` all route through
  *   `hooks/run-mcp.sh` (Codex approvals match Blood `llmos-mcp/mcp_names.blood`).
- * - `hooks/hooks.json`, `hooks.json`, and Hermes timeouts match Blood
+ * - `hooks/hooks.json` and `hooks.json` timeouts match Blood
  *   `llmos-hooks/src/hook_limits.blood`, with `HOOK_RESERVE_MS < 1000`.
  * - The plugin root holds no `package.json`.
  */
@@ -21,7 +21,6 @@ const AGY_COMMAND = /^sh \.\/hooks\/run-hook\.sh ([a-z-]+)$/;
 const EVENTS = new Set([
   "session-start",
   "pre-tool-use",
-  "guard-bash",
   "post-tool-use",
   "pre-invocation",
   "stop",
@@ -233,15 +232,7 @@ test("Antigravity root hooks.json runs run-hook.sh with valid events and matcher
   expect(postMatcher.test("edit_file")).toBe(true);
 });
 
-test("the Hermes hook timeout stays under Hermes's 30 s plugin-callback limit", () => {
-  const HERMES_CALLBACK_LIMIT_SECONDS = 30;
-  const hermes = readFileSync(join(TOOLS, "hermes/__init__.py"), "utf8");
-  const seconds = Number(/^TIMEOUT_SECONDS = (\d+)$/m.exec(hermes)?.[1]);
-  expect(seconds).toBeGreaterThan(0);
-  expect(seconds).toBeLessThan(HERMES_CALLBACK_LIMIT_SECONDS);
-});
-
-test("Blood hook_limits.blood timeouts match hooks.json, hooks.json (agy), and Hermes", () => {
+test("Blood hook_limits.blood timeouts match hooks.json and hooks.json (agy)", () => {
   const { timeouts, reserveMs } = readBloodHookLimits();
   const hooks = json("hooks/hooks.json").hooks as Record<string, Groups>;
   const found: Record<string, number> = {};
@@ -261,8 +252,6 @@ test("Blood hook_limits.blood timeouts match hooks.json, hooks.json (agy), and H
       }
     }
   }
-  const hermes = readFileSync(join(TOOLS, "hermes/__init__.py"), "utf8");
-  const hermesSeconds = Number(/^TIMEOUT_SECONDS = (\d+)$/m.exec(hermes)?.[1]);
-  expect(timeouts).toEqual({ ...found, "guard-bash": hermesSeconds * 1000 });
+  expect(timeouts).toEqual(found);
   expect(reserveMs).toBeLessThan(1_000);
 });

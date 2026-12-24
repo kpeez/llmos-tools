@@ -50,14 +50,6 @@ pub enum AgentInstall {
     Installed { path: str }
 }
 
-/// Snapshot of a Hermes profile's configuration gaps.
-@derive(std.Eq, std.Show)
-pub struct HermesProfileStatus {
-    name: str
-    home: str
-    gaps: Vec<str>
-}
-
 /// Output of `run_doctor`: printable status lines and exit code (`0` iff 0 failures).
 @derive(std.Eq, std.Show)
 pub struct DoctorReport {
@@ -86,7 +78,6 @@ pub service DoctorHost {
     fn heartbeat_path() -> str
     fn heartbeat(agent_key: str) -> Option<HeartbeatInfo>
     fn unknown_heartbeat_time() -> Option<str>
-    fn hermes_profiles() -> Vec<HermesProfileStatus>
 }
 
 const PLUGIN_ID: str = "llmos@llmos-tools"
@@ -139,9 +130,13 @@ fn check_agent_hooks(
             1
         }
         .Installed { path } => {
-            let bundle = std.path.join(path, "dist/hooks.js")
-            if !DoctorHost.is_file(bundle) {
-                lines.push("FAIL $check_name: the installed plugin ($path) has no dist/hooks.js; it predates the current hooks")
+            let entry = if agent_key == "opencode" {
+                path.clone()
+            } else {
+                std.path.join(path, "hooks/run-hook.sh")
+            }
+            if !DoctorHost.is_file(entry) {
+                lines.push("FAIL $check_name: the installed plugin ($path) has no $entry; it predates the current hooks")
                 lines.push("REPAIR $update")
                 return 1
             }
@@ -154,17 +149,17 @@ fn check_agent_hooks(
                     return 1
                 }
             }
-            let want_sha = DoctorHost.file_sha256(bundle)
+            let want_sha = DoctorHost.file_sha256(entry)
             match want_sha {
                 .Some(sha) => {
                     if beat.bundle_sha256 != sha {
-                        lines.push("FAIL $check_name: the last heartbeat (${beat.time}) ran other hooks than the installed $bundle")
+                        lines.push("FAIL $check_name: the last heartbeat (${beat.time}) ran other hooks than the installed $entry")
                         lines.push("REPAIR $repair")
                         return 1
                     }
                 }
                 .None => {
-                    lines.push("FAIL $check_name: cannot hash installed bundle $bundle")
+                    lines.push("FAIL $check_name: cannot hash installed hook entry $entry")
                     lines.push("REPAIR $repair")
                     return 1
                 }
@@ -421,16 +416,10 @@ pub fn run_doctor() -> DoctorReport needs { DoctorHost } {
             "agy plugin install $PLUGIN_ID",
         )
         (
-            "hermes",
-            "Hermes Agent",
-            "Link and enable the plugin in every Hermes profile (hermes -p <profile> plugins enable llmos), start a new Hermes session, then rerun llmos doctor.",
-            "Link ~/.hermes/plugins/llmos (and plugins/llmos in each profile) to ~/.local/share/llmos/current/hermes.",
-        )
-        (
             "opencode",
             "OpenCode",
             "Start a fresh OpenCode session, then rerun llmos doctor. If it still fails, verify the plugin file is loaded.",
-            "Install llmOS, then copy ~/.local/share/llmos/current/opencode/llmos.ts to ~/.config/opencode/plugins/llmos.ts",
+            "Install llmOS, then copy <checkout>/opencode/llmos.ts to ~/.config/opencode/plugins/llmos.ts",
         )
     ]
 
@@ -453,17 +442,6 @@ pub fn run_doctor() -> DoctorReport needs { DoctorHost } {
     match DoctorHost.unknown_heartbeat_time() {
         .Some(t) => lines.push("NOTE hooks: a heartbeat at $t came from an unidentified agent")
         .None => ()
-    }
-
-    for prof in DoctorHost.hermes_profiles() {
-        if prof.gaps.len() == 0 {
-            lines.push("PASS hermes-profile-${prof.name}: wired to llmOS")
-        } else {
-            let joined = std.text.join(prof.gaps, ", ")
-            lines.push("FAIL hermes-profile-${prof.name}: ${prof.home} lacks $joined")
-            lines.push("REPAIR Wire the profile as setup-llmos says (Hermes Agent), then start a new Hermes session")
-            failures += 1
-        }
     }
 
     DoctorReport {
@@ -865,34 +843,14 @@ fn host_agy_install() -> AgentInstall needs { std.sys.Env, std.sys.Fs } {
     .Installed { path: plugin_dir }
 }
 
-fn host_hermes_install() -> AgentInstall needs { std.sys.Env, std.sys.Fs } {
-    let home = std.sys.Env.var("HOME") ?? ""
-    let plugin_dir = std.path.join(home, ".hermes/plugins/llmos")
-    if !host_path_entry_exists(plugin_dir) {
-        return .NotInstalled
-    }
-    if !host_is_dir(plugin_dir) {
-        return .MissingCopy
-    }
-    let real = host_real_or_self(plugin_dir)
-    let parent = std.path.parent(real) catch {
-        NotFound => real.clone()
-    }
-    .Installed { path: parent }
-}
-
 fn host_opencode_install() -> AgentInstall needs { std.sys.Env, std.sys.Fs } {
     let home = std.sys.Env.var("HOME") ?? ""
     let cfg = env_non_empty("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
-    if !host_is_file(std.path.join(cfg, "opencode/plugins/llmos.ts")) {
+    let plugin_file = std.path.join(cfg, "opencode/plugins/llmos.ts")
+    if !host_is_file(plugin_file) {
         return .NotInstalled
     }
-    let root = env_non_empty("LLMOS_PLUGIN_ROOT") ?? std.path.join(home, ".local/share/llmos/current")
-    if host_is_dir(root) {
-        .Installed { path: host_real_or_self(root) }
-    } else {
-        .MissingCopy
-    }
+    .Installed { path: host_real_or_self(plugin_file) }
 }
 
 fn host_agent_install(agent_key: str) -> AgentInstall needs { std.sys.Env, std.sys.Fs } {
@@ -902,262 +860,11 @@ fn host_agent_install(agent_key: str) -> AgentInstall needs { std.sys.Env, std.s
         host_codex_install()
     } else if agent_key == "agy" {
         host_agy_install()
-    } else if agent_key == "hermes" {
-        host_hermes_install()
     } else if agent_key == "opencode" {
         host_opencode_install()
     } else {
         .NotInstalled
     }
-}
-
-const HERMES_INSTALLS: str = "~/.local/share/llmos"
-
-fn is_env_word_byte(b: u8) -> bool {
-    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
-}
-
-/// Expand `${VAR}` and leading `~` / `~/` the way Hermes expands `skills.external_dirs`.
-fn expand_hermes_path(path: str, home: str, env: Map<str, str>) -> str {
-    let out = std.text.Builder.new()
-    let n = path.len()
-    let i: u64 = 0
-    while i < n {
-        if i + 2 < n && path.byte(i) == '$' && path.byte(i + 1) == '{' {
-            let j = i + 2
-            while j < n && is_env_word_byte(path.byte(j)) {
-                j += 1
-            }
-            if j > i + 2 && j < n && path.byte(j) == '}' {
-                let var_name = path[(i + 2)..j].clone()
-                if env.get_view(var_name) is .Some(v) {
-                    out.push_str(v)
-                }
-                i = j + 1
-                continue
-            }
-        }
-        i = llmos_vault.push_char_at(mut out, path, i)
-    }
-    let expanded = out.finish()
-    if expanded == "~" {
-        home.clone()
-    } else if expanded.starts_with("~/") {
-        "$home${expanded[1..expanded.len()]}"
-    } else {
-        expanded
-    }
-}
-
-fn inside_llmos_installs(path: str, home: str) -> bool needs { std.sys.Fs } {
-    let root = std.path.join(home, ".local/share/llmos")
-    let real_root = std.sys.Fs.resolve(root) catch {
-        std.sys.IoError { .. } => return false
-    }
-    let real_path = std.sys.Fs.resolve(path) catch {
-        std.sys.IoError { .. } => return false
-    }
-    real_path.starts_with("$real_root/")
-}
-
-fn yaml_resolve_node(doc: yaml.Doc, id: yaml.NodeId) -> Option<yaml.NodeId> {
-    if doc.kind(id) == .Alias {
-        doc.resolve(id)
-    } else {
-        .Some(id)
-    }
-}
-
-fn yaml_map_get(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<yaml.NodeId> {
-    let .Some(resolved_map) = yaml_resolve_node(doc, map_id) else { return .None }
-    if doc.kind(resolved_map) != .Map {
-        return .None
-    }
-    let .Some(child) = doc.get(resolved_map, key) else { return .None }
-    yaml_resolve_node(doc, child)
-}
-
-fn yaml_str_list(doc: yaml.Doc, id: yaml.NodeId) -> Vec<str> {
-    let out: Vec<str> = []
-    if doc.kind(id) != .Seq {
-        return out
-    }
-    let n = doc.child_count(id)
-    for i in 0u64..n {
-        let .Some(cid) = doc.at(id, i) else { continue }
-        let .Some(res) = yaml_resolve_node(doc, cid) else { continue }
-        if doc.kind(res) == .Scalar {
-            if doc.as_str(res) is .Some(s) {
-                out.push(s)
-            }
-        }
-    }
-    out
-}
-
-fn resolve_under_home(profile_home: str, p: str) -> str {
-    if std.path.is_abs(p) {
-        std.path.normalize(p)
-    } else {
-        std.path.normalize(std.path.join(profile_home, p))
-    }
-}
-
-fn hermes_profile_gaps(profile_home: str, home: str, env: Map<str, str>) -> Vec<str> needs { std.sys.Fs } {
-    let raw = std.sys.Fs.read_text(std.path.join(profile_home, "config.yaml")) catch {
-        std.sys.IoError { .. } => return ["a readable config.yaml"]
-        std.Malformed { .. } => return ["a readable config.yaml"]
-    }
-    let doc = yaml.Doc.parse(raw) catch {
-        yaml.Error { .. } => return ["a readable config.yaml"]
-    }
-    let root_opt: Option<yaml.NodeId> = match doc.root_id() {
-        .Some(rid) => yaml_resolve_node(doc, rid)
-        .None => .None
-    }
-    let gaps: Vec<str> = []
-
-    let has_mcp = match root_opt {
-        .Some(rid) => match yaml_map_get(doc, rid, "mcp_servers") {
-            .Some(servers) => yaml_map_get(doc, servers, "llmos").is_some()
-            .None => false
-        }
-        .None => false
-    }
-    if !has_mcp {
-        gaps.push("the llmos MCP server (mcp_servers.llmos)")
-    }
-
-    let mem_provider = match root_opt {
-        .Some(rid) => match yaml_map_get(doc, rid, "memory") {
-            .Some(mem) => match yaml_map_get(doc, mem, "provider") {
-                .Some(pv) if doc.kind(pv) == .Scalar => doc.as_str(pv) ?? ""
-                _ => ""
-            }
-            .None => ""
-        }
-        .None => ""
-    }
-    if mem_provider != "llmos" {
-        gaps.push("the llmos memory provider (memory.provider: llmos)")
-    }
-
-    let raw_dirs: Vec<str> = match root_opt {
-        .Some(rid) => match yaml_map_get(doc, rid, "skills") {
-            .Some(sk) => match yaml_map_get(doc, sk, "external_dirs") {
-                .Some(ed) => {
-                    if doc.kind(ed) == .Scalar {
-                        match doc.as_str(ed) {
-                            .Some(s) => [s]
-                            .None => []
-                        }
-                    } else {
-                        yaml_str_list(doc, ed)
-                    }
-                }
-                .None => []
-            }
-            .None => []
-        }
-        .None => []
-    }
-    let llmos_skills: Vec<str> = []
-    for d in raw_dirs {
-        let full = resolve_under_home(profile_home, expand_hermes_path(d, home, env))
-        if host_is_file(std.path.join(full, "maintain-llmos/SKILL.md")) {
-            llmos_skills.push(full)
-        }
-    }
-    if llmos_skills.is_empty() {
-        gaps.push("the llmOS skills (skills.external_dirs)")
-    } else {
-        let any_inside = for d in llmos_skills {
-            if inside_llmos_installs(d, home) {
-                break true
-            }
-        } else { false }
-        if !any_inside {
-            gaps.push("skills.external_dirs inside $HERMES_INSTALLS (set it to $HERMES_INSTALLS/current/skills, not a checkout)")
-        }
-    }
-
-    let enabled_plugins: Vec<str> = match root_opt {
-        .Some(rid) => match yaml_map_get(doc, rid, "plugins") {
-            .Some(pl) => match yaml_map_get(doc, pl, "enabled") {
-                .Some(en) => yaml_str_list(doc, en)
-                .None => []
-            }
-            .None => []
-        }
-        .None => []
-    }
-    if !enabled_plugins.contains("llmos") {
-        gaps.push("the enabled llmos plugin (plugins.enabled)")
-    }
-
-    let plugin_path = std.path.join(profile_home, "plugins/llmos")
-    if !host_is_file(std.path.join(plugin_path, "__init__.py")) {
-        gaps.push("the plugin link (plugins/llmos)")
-    } else if !inside_llmos_installs(plugin_path, home) {
-        gaps.push("a plugins/llmos link inside $HERMES_INSTALLS (link it to $HERMES_INSTALLS/current/hermes, not a checkout)")
-    }
-
-    let soul_opt: Option<str> = try {
-        .Some(std.sys.Fs.read_text(std.path.join(profile_home, "SOUL.md"))?)
-    } catch {
-        std.sys.IoError { .. } => .None
-        std.Malformed { .. } => .None
-    }
-    let has_soul_rules = match soul_opt {
-        .Some(soul) => soul.contains("llmOS vault")
-        .None => false
-    }
-    if !has_soul_rules {
-        gaps.push("the vault rules in SOUL.md")
-    }
-    gaps
-}
-
-fn host_hermes_profiles() -> Vec<HermesProfileStatus> needs { std.sys.Env, std.sys.Fs } {
-    let home = std.sys.Env.var("HOME") ?? ""
-    let env = host_env_map()
-    let root = std.path.join(home, ".hermes")
-    let profiles: Vec<(str, str)> = [("default", root.clone())]
-    let profiles_dir = std.path.join(root, "profiles")
-    if host_is_dir(profiles_dir) {
-        let entries = std.sys.Fs.list(profiles_dir) catch {
-            std.sys.IoError { .. } => []
-        }
-        let names: Vec<str> = []
-        for e in entries {
-            names.push(e.name.clone())
-        }
-        names.sort()
-        for name in names {
-            let phome = std.path.join(profiles_dir, name)
-            if host_is_file(std.path.join(phome, "config.yaml")) {
-                profiles.push((name.clone(), phome))
-            }
-        }
-    }
-    let any_linked = for pair in profiles {
-        if host_path_entry_exists(std.path.join(pair.1, "plugins/llmos")) {
-            break true
-        }
-    } else { false }
-    if !any_linked {
-        return []
-    }
-    let out: Vec<HermesProfileStatus> = []
-    for pair in profiles {
-        let gaps = hermes_profile_gaps(pair.1, home, env)
-        out.push(HermesProfileStatus {
-            name: pair.0.clone()
-            home: pair.1.clone()
-            gaps
-        })
-    }
-    out
 }
 
 /// Live `DoctorHost` layer reading host env, filesystem, qmd SQLite, service socket, and MCP probe.
@@ -1325,8 +1032,5 @@ pub layer LiveDoctorHost: DoctorHost needs {
     }
     fn unknown_heartbeat_time() -> Option<str> {
         host_unknown_heartbeat_time()
-    }
-    fn hermes_profiles() -> Vec<HermesProfileStatus> {
-        host_hermes_profiles()
     }
 }

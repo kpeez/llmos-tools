@@ -564,17 +564,6 @@ const hooks: Feature = (state) => {
     tool_input: { command: "ls" },
   });
   check(f, "pre-tool-use allows a Bash ls (exit 0, silent)", fine.code === 0 && fine.err === "");
-  const direct = run("guard-bash-event", "guard-bash", {
-    tool_name: "Bash",
-    cwd: state.vault,
-    tool_input: { command: `mv ${alpha} /tmp/x.md` },
-  });
-  check(
-    f,
-    "the guard-bash event, which Hermes runs, denies a raw mv of a vault note (exit 2)",
-    direct.code === 2 && direct.err.includes("obsidian-cli move"),
-    `exit ${direct.code}`,
-  );
   const post = run("post-tool-use-stamp", "post-tool-use", {
     tool_name: "Write",
     session_id: "verify",
