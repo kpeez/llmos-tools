@@ -1,0 +1,893 @@
+namespace llmos_frontmatter
+
+// ============================================================================
+// Canonical Frontmatter Emitter
+// Matches `simpleLines`, `sourceLines`, `yamlLines`, and `blockLines` in
+// `cli/src/frontmatter.ts` byte for byte.
+// ============================================================================
+
+priv fn is_quoted_style(style: ScalarStyle) -> bool {
+    style is .QuoteSingle | .QuoteDouble
+}
+
+/// A single-line string scalar with no anchor, tag, or comment.
+priv fn is_simple_scalar(node: YamlNode) -> bool {
+    if node.anchor.is_some() || node.tag.is_some() || node.comment.is_some() || node.comment_before.is_some() {
+        return false
+    }
+    match node.kind {
+        .Scalar { value, style } => {
+            (style is .Unset | .Plain | .QuoteSingle | .QuoteDouble) && !has_unrepresentable(value)
+        }
+        _ => false
+    }
+}
+
+/// A key the canonical form writes bare. A comment above it is written separately.
+priv fn is_simple_key(node: YamlNode) -> bool {
+    if node.anchor.is_some() || node.tag.is_some() || node.comment.is_some() {
+        return false
+    }
+    match node.kind {
+        .Scalar { value, style } => {
+            if !(style is .Unset | .Plain | .QuoteSingle | .QuoteDouble) {
+                return false
+            }
+            if has_unrepresentable(value) {
+                return false
+            }
+            if needs_quotes(value) || value.contains(":") {
+                return false
+            }
+            !(is_quoted_style(style) && is_typed_looking(value))
+        }
+        _ => false
+    }
+}
+
+/// Write a simple string scalar in the canonical form, keeping quotes that carry a type.
+priv fn render_simple_scalar(value: str, style: ScalarStyle) -> str {
+    if is_quoted_style(style) && (value.is_empty() || is_typed_looking(value)) {
+        return double_quoted(value)
+    }
+    if needs_quotes(value) {
+        double_quoted(value)
+    } else {
+        value.clone()
+    }
+}
+
+/// Lines for a property in the canonical simple form, or `.None` if it has none.
+priv fn simple_lines(pair: YamlPair) -> Option<Vec<str>> {
+    if !pair.has_value || !is_simple_key(pair.key) {
+        return .None
+    }
+    let key_val = match pair.key.kind {
+        .Scalar { value, .. } => value.clone()
+        _ => return .None
+    }
+    if is_simple_scalar(pair.value) {
+        match pair.value.kind {
+            .Scalar { value, style } => {
+                if value.is_empty() && !is_quoted_style(style) {
+                    return .Some(["$key_val:"])
+                }
+                return .Some(["$key_val: ${render_simple_scalar(value, style)}"])
+            }
+            _ => return .None
+        }
+    }
+    if pair.value.anchor.is_some() || pair.value.tag.is_some() || pair.value.comment.is_some() || pair.value.comment_before.is_some() {
+        return .None
+    }
+    match pair.value.kind {
+        .Seq { items, .. } => {
+            for item in items {
+                if !is_simple_scalar(item) {
+                    return .None
+                }
+                if item.kind is .Scalar { value, .. } && value.is_empty() {
+                    return .None
+                }
+            }
+            if items.is_empty() {
+                return .Some(["$key_val: []"])
+            }
+            let out: Vec<str> = Vec.with_capacity(items.len() + 1)
+            out.push("$key_val:")
+            for item in items {
+                if item.kind is .Scalar { value, style } {
+                    out.push("  - ${render_simple_scalar(value, style)}")
+                }
+            }
+            .Some(move out)
+        }
+        _ => .None
+    }
+}
+
+/// The property's verbatim source text, when it starts a line and can move as a unit.
+priv fn source_lines(pair: YamlPair, source: str) -> Option<Vec<str>> {
+    let .Some(kspan) = pair.key.span else { return .None }
+    let end_span = if pair.has_value { pair.value.span } else { pair.key.span }
+    let .Some(espan) = end_span else { return .None }
+    let start = kspan.start
+    let end = espan.node_end
+    if start > end || end > source.len() {
+        return .None
+    }
+    if start != 0 && source.byte(start - 1) != '\n' {
+        return .None
+    }
+    let trim_end = if end > start && source.byte(end - 1) == '\n' {
+        end - 1
+    } else {
+        end
+    }
+    let raw = slice_owned(source, start, trim_end)
+    let lines = raw.split("\n")
+    let has_block = pair.has_value && node_has_block_scalar(pair.value)
+    if has_block {
+        .Some(move lines)
+    } else {
+        let out: Vec<str> = Vec.with_capacity(lines.len())
+        for line in lines {
+            out.push(rstrip_py(line))
+        }
+        .Some(move out)
+    }
+}
+
+// ============================================================================
+// General YAML 1.2 Emitter matching `yaml@2.9.1` STRINGIFY_OPTIONS:
+// { indent: 2, indentSeq: true, lineWidth: 0, minContentWidth: 0, flowCollectionPadding: false }
+// ============================================================================
+
+priv fn push_indent(mut b: std.text.Builder, n: u64) {
+    for _ in 0..n {
+        b.push_byte(' ')
+    }
+}
+
+priv fn push_hex_byte(mut b: std.text.Builder, v: u8) {
+    let hi = (v >> 4) & 0x0F
+    let lo = v & 0x0F
+    b.push_byte(if hi < 10 { '0' + hi } else { 'a' + (hi - 10) })
+    b.push_byte(if lo < 10 { '0' + lo } else { 'a' + (lo - 10) })
+}
+
+priv fn push_hex_u16(mut b: std.text.Builder, v: u32) {
+    push_hex_byte(mut b, ((v >> 8) & 0xFF).to_u8())
+    push_hex_byte(mut b, (v & 0xFF).to_u8())
+}
+
+/// Full YAML 1.2 double-quoted string escaping (matching `yaml@2.9.1`).
+priv fn yaml_double_quote(s: str) -> str {
+    let b = std.text.Builder.new()
+    b.push_byte('"')
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = s.byte(i)
+        if ch < 0x80 {
+            match ch {
+                0x00 => b.push_str("\\0")
+                0x07 => b.push_str("\\a")
+                0x08 => b.push_str("\\b")
+                0x09 => b.push_str("\\t")
+                0x0A => b.push_str("\\n")
+                0x0B => b.push_str("\\v")
+                0x0C => b.push_str("\\f")
+                0x0D => b.push_str("\\r")
+                0x1B => b.push_str("\\e")
+                ' ' if i + 1 < n && s.byte(i + 1) == '\n' => b.push_str("\\ ")
+                '"' => b.push_str("\\\"")
+                '\\' => b.push_str("\\\\")
+                c if c < 0x20 || c == 0x7F => {
+                    b.push_str("\\x")
+                    push_hex_byte(mut b, c)
+                }
+                c => b.push_byte(c)
+            }
+            i += 1
+        } else {
+            let d = std.text.decode_char(s, i)
+            match d.c {
+                0x0085 => b.push_str("\\N")
+                0x00A0 => b.push_str("\\_")
+                0x2028 => b.push_str("\\L")
+                0x2029 => b.push_str("\\P")
+                cp if (cp >= 0x80 && cp <= 0x9F) => {
+                    b.push_str("\\x")
+                    push_hex_byte(mut b, cp.to_u8())
+                }
+                cp if cp == 0xFEFF => {
+                    b.push_str("\\u")
+                    push_hex_u16(mut b, cp)
+                }
+                cp => { let _ = b.push_scalar(cp) }
+            }
+            i += d.len
+        }
+    }
+    b.push_byte('"')
+    b.finish()
+}
+
+priv fn yaml_single_quote(s: str) -> str {
+    let b = std.text.Builder.new()
+    b.push_byte('\'')
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = s.byte(i)
+        if ch == '\'' {
+            b.push_str("''")
+            i += 1
+        } else if ch < 0x80 {
+            b.push_byte(ch)
+            i += 1
+        } else {
+            let d = std.text.decode_char(s, i)
+            let _ = b.push_scalar(d.c)
+            i += d.len
+        }
+    }
+    b.push_byte('\'')
+    b.finish()
+}
+
+priv fn has_disallowed_plain_control(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        let cp = d.c
+        // In YAML 1.2 plain scalars, \t (0x09) is allowed in middle, but other C0/DEL/NEL/LS/PS/C1/BOM are not.
+        if (cp < 0x20 && cp != 0x09) || cp == 0x7F || (cp >= 0x80 && cp <= 0x9F) || cp == 0x2028 || cp == 0x2029 || cp == 0xFEFF {
+            return true
+        }
+        i += d.len
+    }
+    false
+}
+
+priv fn has_non_printable_for_block(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        let cp = d.c
+        if (cp < 0x20 && cp != 0x09 && cp != 0x0A) || cp == 0x7F || (cp >= 0x80 && cp <= 0x9F) || cp == 0x2028 || cp == 0x2029 || cp == 0xFEFF {
+            return true
+        }
+        i += d.len
+    }
+    false
+}
+
+priv fn yaml_plain_safe(s: str, in_flow: bool, is_key: bool) -> bool {
+    if s.is_empty() {
+        return !in_flow
+    }
+    if has_disallowed_plain_control(s) {
+        return false
+    }
+    let first = s.byte(0)
+    let last = s.byte(s.len() - 1)
+    if is_ws_byte(first) || is_ws_byte(last) {
+        return false
+    }
+    if first == '-' || first == '?' || first == ':' {
+        if s.len() == 1 {
+            return false
+        }
+        let second = s.byte(1)
+        if is_ws_byte(second) || (in_flow && is_flow_indicator(second)) {
+            return false
+        }
+    } else if is_yaml_indicator(first) {
+        return false
+    }
+    if last == ':' {
+        return false
+    }
+    if s.contains(": ") || s.contains(":\t") || s.contains(" #") || s.contains("\t#") {
+        return false
+    }
+    if in_flow {
+        for i in 0..s.len() {
+            if is_flow_indicator(s.byte(i)) {
+                return false
+            }
+        }
+    }
+    if is_key && s.contains("\n") {
+        return false
+    }
+    true
+}
+
+priv fn format_tag_out(tag: str) -> str {
+    match tag {
+        "!" => "!"
+        "tag:yaml.org,2002:str" => "!!str"
+        "tag:yaml.org,2002:seq" => "!!seq"
+        "tag:yaml.org,2002:map" => "!!map"
+        _ => "!<$tag>"
+    }
+}
+
+priv fn push_props(mut b: std.text.Builder, node: YamlNode) -> bool {
+    let wrote = false
+    if node.tag is .Some(t) {
+        b.push_str(format_tag_out(t))
+        wrote = true
+    }
+    if node.anchor is .Some(a) {
+        if wrote {
+            b.push_byte(' ')
+        }
+        b.push_byte('&')
+        b.push_str(a)
+        wrote = true
+    }
+    wrote
+}
+
+/// True when `s` matches `/\n[\t ]+$/` (ends with a newline followed by spaces/tabs).
+priv fn ends_with_newline_then_hspace(s: str) -> bool {
+    let i = s.len()
+    let ws: u64 = 0
+    while i > 0 && is_ws_byte(s.byte(i - 1)) {
+        i -= 1
+        ws += 1
+    }
+    ws > 0 && i > 0 && s.byte(i - 1) == '\n'
+}
+
+/// Emit a block literal scalar matching `yaml@2.9.1`'s `blockString` in `stringifyString.js`.
+priv fn emit_block_literal(mut b: std.text.Builder, value: str, indent: u64) {
+    let n = value.len()
+    // Find `end_start`: right after the last char that is not '\n', '\t', or ' '.
+    let end_start = n
+    while end_start > 0 {
+        let ch = value.byte(end_start - 1)
+        if ch != '\n' && ch != '\t' && ch != ' ' {
+            break
+        }
+        end_start -= 1
+    }
+    let end_part = slice_owned(value, end_start, n)
+    let end_nl_pos: Option<u64> = for i in 0..end_part.len() {
+        if end_part.byte(i) == '\n' {
+            break .Some(i)
+        }
+    } else { .None }
+    let chomp_str = match end_nl_pos {
+        .None => "-"
+        .Some(pos) => {
+            if end_start == 0 || pos != end_part.len() - 1 {
+                "+"
+            } else {
+                ""
+            }
+        }
+    }
+    let body_prefix = slice_owned(value, 0, end_start)
+    // Determine indent indicator and leading empty lines from whitespace at start of `body_prefix`.
+    let start_with_space = false
+    let start_nl_pos: Option<u64> = .None
+    let start_end: u64 = 0
+    while start_end < body_prefix.len() {
+        let ch = body_prefix.byte(start_end)
+        if ch == ' ' {
+            start_with_space = true
+        } else if ch == '\n' {
+            start_nl_pos = .Some(start_end)
+        } else {
+            break
+        }
+        start_end += 1
+    }
+    let start_cut = match start_nl_pos {
+        .Some(nl) => nl + 1
+        .None => 0
+    }
+    let start_part = slice_owned(body_prefix, 0, start_cut)
+    let mid_part = slice_owned(body_prefix, start_cut, body_prefix.len())
+    let end_trimmed = if end_part.ends_with("\n") {
+        slice_owned(end_part, 0, end_part.len() - 1)
+    } else {
+        end_part
+    }
+
+    b.push_byte('|')
+    if start_with_space {
+        b.push_byte('2')
+    }
+    b.push_str(chomp_str)
+    b.push_byte('\n')
+    push_indent(mut b, indent)
+    // Emit `start_part`: after each run of `\n+`, emit indent.
+    emit_indented_nl_runs(mut b, start_part, indent, true)
+    // Emit `mid_part`: after each run of `\n+`, emit indent.
+    emit_indented_nl_runs(mut b, mid_part, indent, true)
+    // Emit `end_trimmed`: after each run of `\n+` NOT at end of `end_trimmed`, emit indent.
+    emit_indented_nl_runs(mut b, end_trimmed, indent, false)
+}
+
+priv fn emit_indented_nl_runs(mut b: std.text.Builder, s: str, indent: u64, indent_at_end: bool) {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = s.byte(i)
+        if ch == '\n' {
+            while i < n && s.byte(i) == '\n' {
+                b.push_byte('\n')
+                i += 1
+            }
+            if indent_at_end || i < n {
+                push_indent(mut b, indent)
+            }
+        } else if ch < 0x80 {
+            b.push_byte(ch)
+            i += 1
+        } else {
+            let d = std.text.decode_char(s, i)
+            let _ = b.push_scalar(d.c)
+            i += d.len
+        }
+    }
+}
+
+priv fn emit_scalar(
+    mut b: std.text.Builder,
+    value: str,
+    style: ScalarStyle,
+    indent: u64,
+    in_flow: bool,
+    is_key: bool,
+) {
+    if !in_flow && !is_key && value.contains("\n") && !has_non_printable_for_block(value) && (style is .Unset | .BlockLiteral | .BlockFolded) {
+        if ends_with_newline_then_hspace(value) {
+            b.push_str(yaml_double_quote(value))
+        } else {
+            emit_block_literal(mut b, value, indent)
+        }
+        return
+    }
+    if style is .QuoteDouble {
+        b.push_str(yaml_double_quote(value))
+        return
+    }
+    if style is .QuoteSingle && !has_disallowed_plain_control(value) && !value.contains("\n") {
+        b.push_str(yaml_single_quote(value))
+        return
+    }
+    if value.is_empty() {
+        if in_flow {
+            b.push_str("\"\"")
+        }
+        return
+    }
+    if yaml_plain_safe(value, in_flow, is_key) {
+        b.push_str(value)
+    } else {
+        b.push_str(yaml_double_quote(value))
+    }
+}
+
+priv fn emit_comment_before_lines(mut b: std.text.Builder, comment: Option<str>, indent: u64) {
+    for line in move comment_lines(comment) {
+        push_indent(mut b, indent)
+        b.push_str(line)
+        b.push_byte('\n')
+    }
+}
+
+priv fn emit_inline_comment(mut b: std.text.Builder, comment: Option<str>) {
+    let lines = comment_lines(comment)
+    if !lines.is_empty() {
+        b.push_byte(' ')
+        b.push_str(lines[0])
+    }
+}
+
+priv fn emit_flow_node(mut b: std.text.Builder, node: YamlNode) {
+    let wrote_prop = push_props(mut b, node)
+    match node.kind {
+        .Null => {
+            if !wrote_prop {
+                b.push_str("null")
+            }
+        }
+        .Alias { name } => {
+            b.push_byte('*')
+            b.push_str(name)
+        }
+        .Scalar { value, style } => {
+            if wrote_prop {
+                b.push_byte(' ')
+            }
+            emit_scalar(mut b, value, style, 0, true, false)
+        }
+        .Seq { items, .. } => {
+            if wrote_prop {
+                b.push_byte(' ')
+            }
+            b.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 {
+                    b.push_str(", ")
+                }
+                emit_flow_node(mut b, items[i])
+            }
+            b.push_byte(']')
+        }
+        .Map { pairs, .. } => {
+            if wrote_prop {
+                b.push_byte(' ')
+            }
+            b.push_byte('{')
+            for i in 0..pairs.len() {
+                if i > 0 {
+                    b.push_str(", ")
+                }
+                emit_flow_node(mut b, pairs[i].key)
+                if pairs[i].has_value {
+                    b.push_str(": ")
+                    emit_flow_node(mut b, pairs[i].value)
+                }
+            }
+            b.push_byte('}')
+        }
+    }
+}
+
+priv fn emit_block_pair(mut b: std.text.Builder, pair: YamlPair, indent: u64, skip_key_comment_before: bool) {
+    if !skip_key_comment_before {
+        emit_comment_before_lines(mut b, pair.key.comment_before, indent)
+    }
+    push_indent(mut b, indent)
+    let key_wrote_prop = push_props(mut b, pair.key)
+    match pair.key.kind {
+        .Scalar { value, style } => {
+            if key_wrote_prop && !value.is_empty() {
+                b.push_byte(' ')
+            }
+            emit_scalar(mut b, value, style, indent + 2, false, true)
+        }
+        .Alias { name } => {
+            b.push_byte('*')
+            b.push_str(name)
+        }
+        _ => {
+            if key_wrote_prop {
+                b.push_byte(' ')
+            }
+            emit_flow_node(mut b, pair.key)
+        }
+    }
+    b.push_byte(':')
+    if !pair.has_value {
+        emit_inline_comment(mut b, pair.key.comment)
+        return
+    }
+    emit_pair_value(mut b, pair.value, indent)
+}
+
+priv fn emit_pair_value(mut b: std.text.Builder, val: YamlNode, parent_indent: u64) {
+    let val_cb = comment_lines(val.comment_before)
+    let is_block_coll = match val.kind {
+        .Seq { items, flow } => !flow && !items.is_empty()
+        .Map { pairs, flow } => !flow && !pairs.is_empty()
+        _ => false
+    }
+    if is_block_coll {
+        if val.tag.is_some() || val.anchor.is_some() {
+            b.push_byte(' ')
+            let _ = push_props(mut b, val)
+        }
+        if !val_cb.is_empty() {
+            // Put comments before nested block collection on following lines
+            for cl in val_cb {
+                b.push_byte('\n')
+                push_indent(mut b, parent_indent + 2)
+                b.push_str(cl)
+            }
+        }
+        match val.kind {
+            .Seq { items, .. } => {
+                for item in items {
+                    b.push_byte('\n')
+                    emit_block_seq_item(mut b, item, parent_indent + 2)
+                }
+            }
+            .Map { pairs, .. } => {
+                for inner in pairs {
+                    b.push_byte('\n')
+                    emit_block_pair(mut b, inner, parent_indent + 2, false)
+                }
+            }
+            _ => ()
+        }
+        for cl in move comment_lines(val.comment) {
+            b.push_byte('\n')
+            push_indent(mut b, parent_indent + 2)
+            b.push_str(cl)
+        }
+        return
+    }
+
+    // Inline / scalar / flow / empty collection / alias value
+    if !val_cb.is_empty() {
+        for cl in val_cb {
+            b.push_byte('\n')
+            push_indent(mut b, parent_indent + 2)
+            b.push_str(cl)
+        }
+        b.push_byte('\n')
+        push_indent(mut b, parent_indent + 2)
+    }
+    let needs_leading_space = val_cb.is_empty()
+    let has_props = val.tag.is_some() || val.anchor.is_some()
+    match val.kind {
+        .Null => {
+            if has_props {
+                if needs_leading_space { b.push_byte(' ') }
+                let _ = push_props(mut b, val)
+            }
+            emit_inline_comment(mut b, val.comment)
+        }
+        .Alias { name } => {
+            if needs_leading_space { b.push_byte(' ') }
+            b.push_byte('*')
+            b.push_str(name)
+            emit_inline_comment(mut b, val.comment)
+        }
+        .Scalar { value, style } => {
+            let is_empty_plain = value.is_empty() && !is_quoted_style(style) && !has_props
+            if !is_empty_plain {
+                if needs_leading_space { b.push_byte(' ') }
+                if has_props {
+                    let _ = push_props(mut b, val)
+                    if !value.is_empty() || is_quoted_style(style) {
+                        b.push_byte(' ')
+                    }
+                }
+                emit_scalar(mut b, value, style, parent_indent + 2, false, false)
+            }
+            emit_inline_comment(mut b, val.comment)
+        }
+        .Seq { items, .. } => {
+            if needs_leading_space { b.push_byte(' ') }
+            if has_props {
+                let _ = push_props(mut b, val)
+                b.push_byte(' ')
+            }
+            if items.is_empty() {
+                b.push_str("[]")
+            } else {
+                b.push_byte('[')
+                for i in 0..items.len() {
+                    if i > 0 { b.push_str(", ") }
+                    emit_flow_node(mut b, items[i])
+                }
+                b.push_byte(']')
+            }
+            emit_inline_comment(mut b, val.comment)
+        }
+        .Map { pairs, .. } => {
+            if needs_leading_space { b.push_byte(' ') }
+            if has_props {
+                let _ = push_props(mut b, val)
+                b.push_byte(' ')
+            }
+            if pairs.is_empty() {
+                b.push_str("{}")
+            } else {
+                b.push_byte('{')
+                for i in 0..pairs.len() {
+                    if i > 0 { b.push_str(", ") }
+                    emit_flow_node(mut b, pairs[i].key)
+                    if pairs[i].has_value {
+                        b.push_str(": ")
+                        emit_flow_node(mut b, pairs[i].value)
+                    }
+                }
+                b.push_byte('}')
+            }
+            emit_inline_comment(mut b, val.comment)
+        }
+    }
+}
+
+priv fn emit_block_seq_item(mut b: std.text.Builder, item: YamlNode, indent: u64) {
+    emit_comment_before_lines(mut b, item.comment_before, indent)
+    push_indent(mut b, indent)
+    b.push_byte('-')
+    let has_props = item.tag.is_some() || item.anchor.is_some()
+    match item.kind {
+        .Null => {
+            if has_props {
+                b.push_byte(' ')
+                let _ = push_props(mut b, item)
+            }
+            emit_inline_comment(mut b, item.comment)
+        }
+        .Alias { name } => {
+            b.push_str(" *")
+            b.push_str(name)
+            emit_inline_comment(mut b, item.comment)
+        }
+        .Scalar { value, style } => {
+            if has_props {
+                b.push_byte(' ')
+                let _ = push_props(mut b, item)
+                if !value.is_empty() || is_quoted_style(style) {
+                    b.push_byte(' ')
+                    emit_scalar(mut b, value, style, indent + 2, false, false)
+                }
+            } else if !value.is_empty() || is_quoted_style(style) {
+                b.push_byte(' ')
+                emit_scalar(mut b, value, style, indent + 2, false, false)
+            }
+            emit_inline_comment(mut b, item.comment)
+        }
+        .Seq { items, flow } => {
+            if has_props {
+                b.push_byte(' ')
+                let _ = push_props(mut b, item)
+            }
+            if items.is_empty() {
+                b.push_str(" []")
+                emit_inline_comment(mut b, item.comment)
+            } else if flow {
+                b.push_str(" [")
+                for i in 0..items.len() {
+                    if i > 0 { b.push_str(", ") }
+                    emit_flow_node(mut b, items[i])
+                }
+                b.push_byte(']')
+                emit_inline_comment(mut b, item.comment)
+            } else {
+                for sub in items {
+                    b.push_byte('\n')
+                    emit_block_seq_item(mut b, sub, indent + 2)
+                }
+                for cl in move comment_lines(item.comment) {
+                    b.push_byte('\n')
+                    push_indent(mut b, indent + 2)
+                    b.push_str(cl)
+                }
+            }
+        }
+        .Map { pairs, flow } => {
+            if has_props {
+                b.push_byte(' ')
+                let _ = push_props(mut b, item)
+            }
+            if pairs.is_empty() {
+                b.push_str(" {}")
+                emit_inline_comment(mut b, item.comment)
+            } else if flow {
+                b.push_str(" {")
+                for i in 0..pairs.len() {
+                    if i > 0 { b.push_str(", ") }
+                    emit_flow_node(mut b, pairs[i].key)
+                    if pairs[i].has_value {
+                        b.push_str(": ")
+                        emit_flow_node(mut b, pairs[i].value)
+                    }
+                }
+                b.push_byte('}')
+                emit_inline_comment(mut b, item.comment)
+            } else {
+                for i in 0..pairs.len() {
+                    if i == 0 && !has_props && pairs[0].key.comment_before.is_none() {
+                        b.push_byte(' ')
+                        let kw = push_props(mut b, pairs[0].key)
+                        match pairs[0].key.kind {
+                            .Scalar { value, style } => {
+                                if kw && !value.is_empty() { b.push_byte(' ') }
+                                emit_scalar(mut b, value, style, indent + 4, false, true)
+                            }
+                            _ => {
+                                if kw { b.push_byte(' ') }
+                                emit_flow_node(mut b, pairs[0].key)
+                            }
+                        }
+                        b.push_byte(':')
+                        if pairs[0].has_value {
+                            emit_pair_value(mut b, pairs[0].value, indent + 2)
+                        }
+                    } else {
+                        b.push_byte('\n')
+                        emit_block_pair(mut b, pairs[i], indent + 2, false)
+                    }
+                }
+                for cl in move comment_lines(item.comment) {
+                    b.push_byte('\n')
+                    push_indent(mut b, indent + 2)
+                    b.push_str(cl)
+                }
+            }
+        }
+    }
+}
+
+/// Emit one top-level property without its key's `comment_before`, matching `yamlLines(pair)`.
+priv fn yaml_lines(pair: YamlPair) -> Vec<str> {
+    let b = std.text.Builder.new()
+    emit_block_pair(mut b, pair, 0, true)
+    let text = b.finish()
+    // Strip trailing newlines (matching `text.replace(/\n+$/, "")`)
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '\n' {
+        end -= 1
+    }
+    let trimmed = slice_owned(text, 0, end)
+    let raw = trimmed.split("\n")
+    let out: Vec<str> = []
+    for i in 0..raw.len() {
+        if i > 0 || !raw[i].is_empty() {
+            out.push(raw[i].clone())
+        }
+    }
+    out
+}
+
+/// Canonical lines between the `---` markers (matching `blockLines` in `cli/src/frontmatter.ts`).
+priv fn block_lines(doc: YamlDoc, source: Option<str>, changed: Set<str>) -> Vec<str> {
+    let lines: Vec<str> = []
+    for l in move comment_lines(doc.comment_before) {
+        lines.push(move l)
+    }
+    if doc.contents is .Some(root) {
+        if root.kind is .Map { pairs, .. } {
+            for l in move comment_lines(root.comment_before) {
+                lines.push(move l)
+            }
+            // Build sorted index list by code point order of key strings
+            let order: Vec<u64> = Vec.with_capacity(pairs.len())
+            for i in 0..pairs.len() {
+                order.push(i)
+            }
+            order.sort_by { a, b =>
+                let ka = pair_key_str(pairs[a]) ?? ""
+                let kb = pair_key_str(pairs[b]) ?? ""
+                cmp_code_points(ka, kb)
+            }
+            for idx in order {
+                for l in move comment_lines(pairs[idx].key.comment_before) {
+                    lines.push(move l)
+                }
+                let k = pair_key_str(pairs[idx]) ?? ""
+                let emitted = match simple_lines(pairs[idx]) {
+                    .Some(sl) => sl
+                    .None => {
+                        let verbatim: Option<Vec<str>> = match source {
+                            .Some(src) if !changed.contains(k) => source_lines(pairs[idx], src)
+                            _ => .None
+                        }
+                        match verbatim {
+                            .Some(vl) => vl
+                            .None => yaml_lines(pairs[idx])
+                        }
+                    }
+                }
+                for l in move emitted {
+                    lines.push(move l)
+                }
+            }
+            for l in move comment_lines(root.comment) {
+                lines.push(move l)
+            }
+        }
+    }
+    for l in move comment_lines(doc.comment) {
+        lines.push(move l)
+    }
+    lines
+}
