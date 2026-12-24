@@ -5,7 +5,7 @@
  *   bun scripts/release.ts bump <major|minor|patch>   (just release <level>)
  *   bun scripts/release.ts check [--base <ref>]        (just release-check)
  *
- * `bump` sets the four version fields and moves the CHANGELOG `## Unreleased`
+ * `bump` sets all tracked version fields and moves the CHANGELOG `## Unreleased`
  * body under a dated release heading. `check` fails when it finds no version at
  * the base ref (default `origin/main`), when the fields differ, when the
  * version differs from the base and the CHANGELOG has no heading for it, or
@@ -22,11 +22,17 @@ export const VERSION_FILES = [
   ".codex-plugin/plugin.json",
   ".antigravity-plugin/plugin.json",
   "cli/package.json",
+  "blood/crates/llmos-core/lib.blood",
 ];
 const SHIPPED = ["blood", "hooks", "skills", "hermes", "opencode", "scripts"];
 const LEVELS = ["major", "minor", "patch"] as const;
 type Level = (typeof LEVELS)[number];
-const VERSION_LINE = /^(\s*"version":\s*")([^"]+)(")/m;
+const JSON_VERSION_LINE = /^(\s*"version":\s*")([^"]+)(")/m;
+const BLOOD_VERSION_LINE = /(pub fn version\(\) -> str \{\n\s*")([^"]+)(")/m;
+
+function versionLineFor(file: string): RegExp {
+  return file.endsWith(".blood") ? BLOOD_VERSION_LINE : JSON_VERSION_LINE;
+}
 
 export function bumpVersion(version: string, level: Level): string {
   const parts = version.split(".").map(Number);
@@ -69,9 +75,7 @@ export function failures(facts: Facts): string[] {
     const listing = Object.entries(facts.fields)
       .map(([file, version]) => `${file} ${version}`)
       .join(", ");
-    found.push(
-      `the four version fields differ (${listing}); only \`just release <level>\` writes them`,
-    );
+    found.push(`the version fields differ (${listing}); only \`just release <level>\` writes them`);
   }
   const version = facts.fields[VERSION_FILES[0] as string] as string;
   if (version !== facts.baseVersion) {
@@ -97,7 +101,7 @@ function root(args: string[]): string {
 function readFields(top: string): Record<string, string> {
   const fields: Record<string, string> = {};
   for (const file of VERSION_FILES) {
-    const match = readFileSync(join(top, file), "utf8").match(VERSION_LINE);
+    const match = readFileSync(join(top, file), "utf8").match(versionLineFor(file));
     if (!match) throw new Error(`${file} has no version field`);
     fields[file] = match[2] as string;
   }
@@ -126,7 +130,7 @@ function bump(top: string, level: string | undefined): number {
   }
   for (const file of VERSION_FILES) {
     const path = join(top, file);
-    writeFileSync(path, readFileSync(path, "utf8").replace(VERSION_LINE, `$1${next}$3`));
+    writeFileSync(path, readFileSync(path, "utf8").replace(versionLineFor(file), `$1${next}$3`));
   }
   writeFileSync(changelogPath, changelog);
   console.log(`${current[0]} -> ${next}`);
@@ -154,7 +158,7 @@ function check(top: string, args: string[]): number {
   const base = at >= 0 ? args[at + 1] : "origin/main";
   const baseText =
     repoRoot && base ? gitOut(repoRoot, ["show", `${base}:${VERSION_FILES[0]}`]) : null;
-  const baseVersion = baseText?.match(VERSION_LINE)?.[2];
+  const baseVersion = baseText?.match(versionLineFor(VERSION_FILES[0] as string))?.[2];
   if (baseVersion === undefined) {
     console.error(
       `release-check: no plugin version at the base ref "${base ?? ""}"; run \`git fetch origin main\``,

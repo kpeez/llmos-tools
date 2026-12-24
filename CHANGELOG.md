@@ -2,9 +2,36 @@
 
 Newest first. Versions are the `version` field shared by
 `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`,
-`.antigravity-plugin/plugin.json`, and `cli/package.json`.
+`.antigravity-plugin/plugin.json`, `cli/package.json`, and
+`blood/crates/llmos-core/lib.blood`.
 
 ## Unreleased
+
+## 2.17.0 — 2026-12-24
+
+- Replace the TypeScript and Bun runtime with a native Blood `0.0.22` `llmos`
+  binary. All CLI commands, hooks, the Unix-socket service daemon, and the
+  10-tool MCP server now run natively without Bun.
+
+- Port hybrid search, indexing, and reranking (`llmos search`, `llmos reindex`,
+  `llmos service`) to Blood C FFI over `libllama`, `libsqlite3`, and
+  `sqlite-vec`, including Qwen3-Reranker and GBNF query expansion.
+
+- Port the 26 enabled Obsidian Linter rules (`llmos fmt`) and web, arXiv, and
+  PDF source capture (`llmos source add` via `curl --resolve`, external
+  `defuddle` CLI, and MinerU `pdf`) to native Blood.
+
+- Route `hooks/run-hook.sh`, `hooks/run-mcp.sh`, `.mcp.json`,
+  `.codex-mcp.json`, `mcp_config.json`, Hermes, and OpenCode through pure
+  native dispatch while leaving `hooks/hooks.json` unchanged.
+
+- Add reproducible native release packaging (`scripts/build-release.sh --verify`
+  with bundled `libllama` and `libggml` shared libraries) and SHA-256 verified
+  atomic installation (`scripts/install-native.sh`).
+
+- Sync `blood/crates/llmos-core/lib.blood` (`llmos --version`) into
+  `just release <level>` and `just release-check` alongside the four manifest
+  files.
 
 ## 2.16.1 — 2026-12-13
 

@@ -74,7 +74,7 @@ blood-bench *args:
     bun scripts/bench-blood.ts {{args}}
 
 # The only writer of the plugin version. The owner picks the level. It sets
-# the four version fields and dates the CHANGELOG `## Unreleased` notes.
+# the five version fields and dates the CHANGELOG `## Unreleased` notes.
 release level:
     bun scripts/release.ts bump {{level}}
 
