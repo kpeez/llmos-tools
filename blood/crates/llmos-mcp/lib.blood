@@ -1,0 +1,11 @@
+namespace llmos_mcp
+
+/// Skeleton identifier for the Blood port of the llmOS MCP server.
+pub fn crate_name() -> str {
+    "llmos_mcp"
+}
+
+test "mcp crate stub" {
+    assert crate_name() == "llmos_mcp"
+    assert !llmos_core.version().is_empty()
+}

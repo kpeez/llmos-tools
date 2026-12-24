@@ -1,0 +1,10 @@
+namespace llmos_fmt
+
+/// Stub for the pure Blood port of vault Markdown formatting rules.
+pub fn crate_name() -> str {
+    "llmos_fmt"
+}
+
+test "fmt crate stub" {
+    assert crate_name() == "llmos_fmt"
+}

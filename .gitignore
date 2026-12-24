@@ -18,5 +18,12 @@ dist/*
 artifacts
 node_modules/
 .tear-failures/
+# Blood compiler store, build output, and compiled native binaries.
+blood/.blood/
+blood/target/
+blood/crates/*/.blood/
+blood/crates/*/target/
+blood/llmos
+blood/llmos-*
 # The link to the project documents in the vault (see AGENTS.md).
 /.agents/docs

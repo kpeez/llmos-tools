@@ -1,0 +1,16 @@
+namespace llmos_hooks
+
+/// Skeleton identifier for the Blood port of llmOS hooks.
+pub fn crate_name() -> str {
+    "llmos_hooks"
+}
+
+/// Core version re-exported to verify workspace dependency wiring.
+pub fn core_version() -> str {
+    llmos_core.version()
+}
+
+test "hooks crate links core" {
+    assert crate_name() == "llmos_hooks"
+    assert !core_version().is_empty()
+}
