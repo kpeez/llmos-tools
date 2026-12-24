@@ -1,0 +1,108 @@
+namespace llmos_core.dirty
+
+test "dirty flag lifecycle: clean -> mark -> read -> clear, and concurrent mark survives clear" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("llmos-dirty-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let vault: str = tmp.join("vault")?
+        let link: str = tmp.join("vault-link")?
+        let state: str = tmp.join("state")?
+        std.sys.Fs.make_dir_all(vault)?
+        std.sys.Fs.symlink(vault, link)?
+
+        let env: Map<str, str> = Map.new()
+        env.insert("XDG_STATE_HOME", state)
+        env.insert("HOME", tmp.path())
+
+        // Symlinked vault root resolves to the same flag path.
+        assert flag_path(vault, env, tmp.path())? == flag_path(link, env, tmp.path())?
+
+        // Clean initially.
+        assert dirty_token(vault, env, tmp.path())?.is_none()
+
+        // Mark dirty and observe token.
+        mark_dirty(vault, env, tmp.path())
+        let tok1_opt = dirty_token(link, env, tmp.path())?
+        assert tok1_opt.is_some()
+        let tok1: str = tok1_opt ?? ""
+        assert tok1.ends_with("\n")
+
+        // A concurrent write marks dirty again with a new token; clearing the old token keeps the new flag!
+        mark_dirty(vault, env, tmp.path())
+        let tok2: str = dirty_token(vault, env, tmp.path())? ?? ""
+        assert tok2 != tok1
+
+        clear_dirty(vault, tok1, env, tmp.path())?
+        let still_dirty: Option<str> = dirty_token(vault, env, tmp.path())?
+        assert still_dirty == .Some(tok2.clone())
+
+        // Clearing with the current token cleans the flag.
+        clear_dirty(vault, tok2, env, tmp.path())?
+        assert dirty_token(vault, env, tmp.path())?.is_none()
+
+        // Clearing an already-clean flag is a no-op.
+        clear_dirty(vault, tok2, env, tmp.path())?
+    }
+}
+
+test "dirty flag refuses symlinked dirty folder; mark_dirty never throws" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("llmos-dirty-bad-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let vault: str = tmp.join("vault")?
+        let state: str = tmp.join("state")?
+        let decoys: str = tmp.join("decoys")?
+        std.sys.Fs.make_dir_all(vault)?
+        std.sys.Fs.make_dir_all(std.path.join(state, "llmos"))?
+        std.sys.Fs.make_dir_all(decoys)?
+        // Plant a symlink at `<state>/llmos/dirty`.
+        std.sys.Fs.symlink(decoys, std.path.join(std.path.join(state, "llmos"), "dirty"))?
+
+        let env: Map<str, str> = Map.new()
+        env.insert("XDG_STATE_HOME", state)
+        env.insert("HOME", tmp.path())
+
+        // mark_dirty swallows errors and writes nothing into the symlink target.
+        mark_dirty(vault, env, tmp.path())
+        assert std.sys.Fs.list(decoys)?.is_empty()
+
+        // dirty_token fails DirtyError.
+        let refused: bool = try {
+            let _ = dirty_token(vault, env, tmp.path())?
+            false
+        } catch {
+            DirtyError { message } => message.contains("not a private folder"),
+            std.sys.IoError { .. } | std.Malformed { .. } => false,
+        }
+        assert refused
+    }
+}
+
+test "dirty flag refuses group/world-writable dirty folder" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, llmos_core.run.Deadline.None } {
+        let tmp = std.r#test.TempDir.with_prefix("llmos-dirty-mode-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let vault: str = tmp.join("vault")?
+        let state: str = tmp.join("state")?
+        let dirty_dir: str = std.path.join(std.path.join(state, "llmos"), "dirty")
+        std.sys.Fs.make_dir_all(vault)?
+        std.sys.Fs.make_dir_all(dirty_dir)?
+        let ch = llmos_core.run.run("chmod", ["0777", dirty_dir], llmos_core.run.RunOptions {
+            timeout: .Ms { ms: 5_000u64 },
+        })?
+        assert ch.exit_code == .Some(0u8)
+
+        let env: Map<str, str> = Map.new()
+        env.insert("XDG_STATE_HOME", state)
+        env.insert("HOME", tmp.path())
+
+        let refused: bool = try {
+            let _ = dirty_token(vault, env, tmp.path())?
+            false
+        } catch {
+            DirtyError { message } => message.contains("not a private folder"),
+            std.sys.IoError { .. } | std.Malformed { .. } => false,
+        }
+        assert refused
+    }
+}

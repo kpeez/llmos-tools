@@ -1,0 +1,164 @@
+namespace llmos_core.misc_tests
+
+test "layout predicates match exact TS regex contracts" {
+    assert llmos_core.layout.DAILY_DIR == "daily"
+    assert llmos_core.layout.RAW_DIR == "raw"
+    assert llmos_core.layout.TEMPLATES_DIR == "categories/templates"
+
+    assert llmos_core.layout.is_capture_note("raw/my-paper/source.md")
+    assert !llmos_core.layout.is_capture_note("raw/source.md")
+    assert !llmos_core.layout.is_capture_note("raw/a/b/source.md")
+    assert !llmos_core.layout.is_capture_note("raw/my-paper/other.md")
+
+    assert llmos_core.layout.is_inbox_drop("raw/idea.md")
+    assert llmos_core.layout.is_inbox_drop("raw/sub/idea.md")
+    assert !llmos_core.layout.is_inbox_drop("raw/my-paper/source.md")
+    assert !llmos_core.layout.is_inbox_drop("knowledge/idea.md")
+
+    assert llmos_core.layout.is_memory_note("projects/llmos/memory/MEMORY.md")
+    assert llmos_core.layout.is_memory_note("projects/llmos/memory/sub/note.md")
+    assert !llmos_core.layout.is_memory_note("projects/llmos/memory/.md")
+    assert !llmos_core.layout.is_memory_note("projects/llmos/memory/data.json")
+    assert !llmos_core.layout.is_memory_note("projects//memory/a.md")
+
+    assert llmos_core.layout.is_shared_memory_path("projects/llmos/memory/data.json")
+    assert llmos_core.layout.is_shared_memory_path("projects/llmos/memory/MEMORY.md")
+    assert !llmos_core.layout.is_shared_memory_path("projects/llmos/memory/")
+    assert !llmos_core.layout.is_shared_memory_path("projects/llmos/other.md")
+
+    assert llmos_core.layout.is_daily_note("daily/2026-12-24.md")
+    assert !llmos_core.layout.is_daily_note("daily/2026-1-4.md")
+    assert !llmos_core.layout.is_daily_note("daily/2026-12-24.txt")
+    assert !llmos_core.layout.is_daily_note("notes/2026-12-24.md")
+}
+
+test "control_chars detects C0/DEL, honors allow and add, and formats regex classes" {
+    assert llmos_core.control_chars.is_control_byte(0x00u8)
+    assert llmos_core.control_chars.is_control_byte(0x1fu8)
+    assert llmos_core.control_chars.is_control_byte(0x7fu8)
+    assert !llmos_core.control_chars.is_control_byte(0x20u8)
+    assert !llmos_core.control_chars.is_control_byte('A')
+
+    assert llmos_core.control_chars.contains_control("a\nb", "", "")
+    assert !llmos_core.control_chars.contains_control("a\nb\tc", "\n\t", "")
+    assert llmos_core.control_chars.contains_control("a:b", "\n\t", ":")
+    assert llmos_core.control_chars.find_control("hello", "", "").is_none()
+    assert llmos_core.control_chars.find_control("hi\x07!", "", "") == .Some(7u32)
+
+    assert llmos_core.control_chars.any_of_pattern("\n\r") == "[\\u000a\\u000d]"
+    let pat: str = llmos_core.control_chars.control_characters_pattern("\n\t", "")
+    assert pat.starts_with("[\\u0000")
+    assert pat.ends_with("\\u007f]")
+    assert !pat.contains("\\u000a")
+    assert !pat.contains("\\u0009")
+    assert pat.contains("\\u000d")
+}
+
+test "inbox destination_properties derives categories and project alias cleanly" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/vault/projects/alpha")?
+        std.sys.Fs.write(
+            "/vault/projects/alpha/alpha.md",
+            std.bytes.of_str("---\nstatus: active\n---\n\n# Alpha Initiative\n\nBody.\n"),
+        )?
+
+        let k = llmos_core.inbox.destination_properties("/vault", "./knowledge//sub/../topic")?
+        assert k.get_view("categories").is_some()
+        if k.get_view("categories") is .Some(v) {
+            assert v.len() == 1u64
+            assert v[0u64] == "[[Knowledge]]"
+        }
+
+        let cap = llmos_core.inbox.destination_properties("/vault", "raw/paper-1/source.md")?
+        if cap.get_view("categories") is .Some(v) {
+            assert v[0u64] == "[[Sources]]"
+        } else {
+            assert false
+        }
+
+        let drop = llmos_core.inbox.destination_properties("/vault", "raw/loose-idea.md")?
+        assert drop.len() == 0u64
+
+        let landing = llmos_core.inbox.destination_properties("/vault", "projects/alpha/alpha.md")?
+        if landing.get_view("categories") is .Some(v) {
+            assert v[0u64] == "[[Projects]]"
+        } else {
+            assert false
+        }
+
+        let child = llmos_core.inbox.destination_properties("/vault", "projects/alpha/spec.md")?
+        if child.get_view("project") is .Some(v) {
+            assert v[0u64] == "[[projects/alpha/alpha|Alpha Initiative]]"
+        } else {
+            assert false
+        }
+
+        // Missing landing page falls back to slug.
+        let fallback = llmos_core.inbox.destination_properties("/vault", "projects/beta/spec")?
+        if fallback.get_view("project") is .Some(v) {
+            assert v[0u64] == "[[projects/beta/beta|beta]]"
+        } else {
+            assert false
+        }
+
+        // Unrecognized area fails InboxError.
+        let bad_area: bool = try {
+            let _ = llmos_core.inbox.destination_properties("/vault", "daily/2026-12-24.md")?
+            false
+        } catch {
+            llmos_core.inbox.InboxError { message } => message.contains("outside the recognized vault filing areas"),
+            std.sys.IoError { .. } | std.Malformed { .. } => false,
+        }
+        assert bad_area
+    }
+}
+
+test "project_slug handles exact, dot-stripped, and lowercased names, and checkout_at maps worktrees" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/vault/projects/exact-repo")?
+        std.sys.Fs.make_dir_all("/vault/projects/dotfiles")?
+        std.sys.Fs.make_dir_all("/vault/projects/llmos")?
+        std.sys.Fs.write("/vault/projects/not-a-dir", std.bytes.of_str("file"))?
+
+        assert llmos_core.project.project_slug("/code/exact-repo", "/vault") == .Some("exact-repo")
+        assert llmos_core.project.project_slug("/home/.dotfiles", "/vault") == .Some("dotfiles")
+        assert llmos_core.project.project_slug("/code/llmOS", "/vault") == .Some("llmos")
+        assert llmos_core.project.project_slug("/code/not-a-dir", "/vault").is_none()
+        assert llmos_core.project.project_slug("/code/unknown", "/vault").is_none()
+    }
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, llmos_core.run.Deadline.None } {
+        let tmp = std.r#test.TempDir.with_prefix("llmos-proj-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let env: Map<str, str> = Map.new()
+        env.insert("PATH", std.sys.Env.var("PATH") ?? "/usr/bin:/bin")
+        env.insert("HOME", tmp.path())
+        env.insert("GIT_AUTHOR_NAME", "t")
+        env.insert("GIT_AUTHOR_EMAIL", "t@example.com")
+        env.insert("GIT_COMMITTER_NAME", "t")
+        env.insert("GIT_COMMITTER_EMAIL", "t@example.com")
+
+        let outside: str = tmp.join("plain")?
+        std.sys.Fs.make_dir_all(outside)?
+        assert llmos_core.project.checkout_at(outside, env).is_none()
+
+        let main_repo: str = tmp.join("my-repo")?
+        std.sys.Fs.make_dir_all(main_repo)?
+        let env_vec = llmos_core.run.env_map_to_vec(env)
+        let _ = llmos_core.run.run("git", ["-C", main_repo.clone(), "init", "--quiet", "--initial-branch=main"], llmos_core.run.RunOptions { timeout: .Ms { ms: 5_000u64 }, env: .Some(env_vec.clone()) })?
+        std.sys.Fs.write(std.path.join(main_repo, "a.txt"), std.bytes.of_str("a\n"))?
+        let _ = llmos_core.run.run("git", ["-C", main_repo.clone(), "add", "a.txt"], llmos_core.run.RunOptions { timeout: .Ms { ms: 5_000u64 }, env: .Some(env_vec.clone()) })?
+        let _ = llmos_core.run.run("git", ["-C", main_repo.clone(), "commit", "--quiet", "-m", "init"], llmos_core.run.RunOptions { timeout: .Ms { ms: 5_000u64 }, env: .Some(env_vec.clone()) })?
+
+        let wt: str = tmp.join("my-repo-wt-1")?
+        let _ = llmos_core.run.run("git", ["-C", main_repo.clone(), "worktree", "add", "--quiet", "-b", "wt1", wt.clone()], llmos_core.run.RunOptions { timeout: .Ms { ms: 5_000u64 }, env: .Some(env_vec) })?
+
+        let ck = llmos_core.project.checkout_at(wt, env)
+        assert ck.is_some()
+        if ck is .Some(c) {
+            assert c.main.ends_with("/my-repo")
+            assert c.top.ends_with("/my-repo-wt-1")
+            assert c.common.ends_with("/my-repo/.git")
+        }
+    }
+}

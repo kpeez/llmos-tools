@@ -1,0 +1,247 @@
+namespace llmos_core.root
+
+pub const REPAIR_MESSAGE: str = "llmOS vault root is not configured. Run /setup-llmos, or set it manually:\n  export LLMOS_ROOT=/path/to/vault"
+
+/// Vault root resolution failed; only a CLI entry point turns this into an exit code.
+@derive(std.Eq, std.Show)
+pub struct VaultRootError {
+    pub message: str,
+}
+
+/// Optional overrides for vault-root resolution (primarily for tests).
+pub struct RootOptions {
+    pub config_path: Option<str> = .None,
+    pub registry_path: Option<str> = .None,
+    pub env: Option<Map<str, str>> = .None,
+    pub home: Option<str> = .None,
+}
+
+/// Default config path (`<home>/.config/llmos/config.json`).
+pub fn default_config_path(home: str) -> str {
+    std.path.join(std.path.join(std.path.join(home, ".config"), "llmos"), "config.json")
+}
+
+/// Default Obsidian vault registry path on macOS
+/// (`<home>/Library/Application Support/obsidian/obsidian.json`).
+pub fn default_registry_path(home: str) -> str {
+    std.path.join(
+        std.path.join(
+            std.path.join(std.path.join(home, "Library"), "Application Support"),
+            "obsidian",
+        ),
+        "obsidian.json",
+    )
+}
+
+/// Expand leading `~` or `~/` using `home`.
+pub fn expand_user(path: str, home: str) -> str {
+    if path == "~" {
+        return home.clone()
+    }
+    if path.starts_with("~/") {
+        let rest: view str = path[2u64..]
+        return std.path.join(home, rest.to_owned())
+    }
+    path.clone()
+}
+
+priv fn resolve_home(options: RootOptions) -> str needs { std.sys.Env } {
+    if options.home is .Some(h) {
+        return h.clone()
+    }
+    if options.env is .Some(env_map) {
+        if env_map.get_view("HOME") is .Some(h) {
+            return h.to_owned()
+        }
+    }
+    std.sys.Env.var("HOME") ?? ""
+}
+
+priv fn is_dir_follow(path: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    st.kind is std.sys.FileKind.Dir
+}
+
+priv fn is_file_follow(path: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    st.kind is std.sys.FileKind.File
+}
+
+/// Return `path` if it is a real vault (exists and contains `.obsidian/` and `AGENTS.md`);
+/// fail `VaultRootError` otherwise.
+pub fn validated(path: str) -> str needs { std.sys.Fs } fails { VaultRootError } {
+    let exists: bool = std.sys.Fs.exists(path) ?? false
+    let has_obsidian: bool = is_dir_follow(std.path.join(path, ".obsidian"))
+    let has_agents: bool = is_file_follow(std.path.join(path, "AGENTS.md"))
+    if !(exists && has_obsidian && has_agents) {
+        fail VaultRootError {
+            message: "llmOS root '$path' is not a valid vault (must exist and contain .obsidian/ and AGENTS.md).\n$REPAIR_MESSAGE",
+        }
+    }
+    path.clone()
+}
+
+priv fn value_to_string(v: std.json.Value) -> str {
+    match v {
+        std.json.Value.Str { value } => value.clone(),
+        std.json.Value.Null => "null",
+        std.json.Value.Bool { value } => if value { "true" } else { "false" },
+        _ => v.encode(),
+    }
+}
+
+/// The llmOS config file as a map of keys to JSON values.
+/// A missing file, or one that holds no JSON object, returns an empty map.
+pub fn read_config(config_path: str) -> Map<str, std.json.Value>
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.json.Bad, std.Malformed }
+{
+    let out: Map<str, std.json.Value> = Map.new()
+    if !(std.sys.Fs.exists(config_path)?) {
+        return out
+    }
+    let raw: str = std.sys.Fs.read_text(config_path)?
+    let doc: std.json.Value = std.json.Value.parse(raw)?
+    match doc {
+        std.json.Value.Object { keys, values } => {
+            let n: u64 = keys.len()
+            for i in 0u64..n {
+                out.insert(keys.get(i).clone(), values.get(i).clone())
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+/// Resolve the llmOS vault root: `$LLMOS_ROOT`, then the config file's `vault_root`,
+/// else fail `VaultRootError`.
+pub fn vault_root(options: RootOptions) -> str
+    needs { std.sys.Fs, std.sys.Env }
+    fails { VaultRootError }
+{
+    let home: str = resolve_home(options)
+    let from_env: Option<str> = match options.env {
+        .Some(env_map) => match env_map.get_view("LLMOS_ROOT") {
+            .Some(v) => .Some(v.to_owned()),
+            .None => .None,
+        },
+        .None => std.sys.Env.var("LLMOS_ROOT"),
+    }
+    if from_env is .Some(env_root) {
+        if !env_root.is_empty() {
+            return validated(expand_user(env_root, home))?
+        }
+    }
+    let cfg_path: str = match options.config_path {
+        .Some(p) => p.clone(),
+        .None => default_config_path(home),
+    }
+    let cfg: Map<str, std.json.Value> = try {
+        read_config(cfg_path)?
+    } catch {
+        std.sys.IoError { kind: _, path } => fail VaultRootError { message: "failed to read config '$path'" },
+        std.json.Bad { .. } => fail VaultRootError { message: "invalid JSON in config '$cfg_path'" },
+        std.Malformed { .. } => fail VaultRootError { message: "invalid UTF-8 in config '$cfg_path'" },
+    }
+    if cfg.get_view("vault_root") is .Some(root_val) {
+        let root_str: str = value_to_string(root_val.to_owned())
+        return validated(expand_user(root_str, home))?
+    }
+    fail VaultRootError { message: REPAIR_MESSAGE }
+}
+
+/// `vault_root()` made absolute: a relative root (`LLMOS_ROOT=vault`) is resolved
+/// against the working directory.
+pub fn absolute_vault_root(options: RootOptions) -> str
+    needs { std.sys.Fs, std.sys.Env }
+    fails { VaultRootError }
+{
+    let root: str = vault_root(options)?
+    if std.path.is_abs(root) {
+        return root
+    }
+    std.sys.Fs.resolve(root) ?? root
+}
+
+/// Every vault root Obsidian's registry knows about. Fails `VaultRootError` if missing.
+pub fn registered_vaults(registry_path: str, home: str) -> Vec<str>
+    needs { std.sys.Fs }
+    fails { VaultRootError }
+{
+    let exists: bool = std.sys.Fs.exists(registry_path) ?? false
+    if !exists {
+        fail VaultRootError {
+            message: "Obsidian vault registry not found at '$registry_path'.\nOpen Obsidian at least once so it records its known vaults.",
+        }
+    }
+    let raw: str = try {
+        std.sys.Fs.read_text(registry_path)?
+    } catch {
+        std.sys.IoError { .. } => fail VaultRootError { message: "failed to read Obsidian registry at '$registry_path'" },
+        std.Malformed { .. } => fail VaultRootError { message: "invalid UTF-8 in Obsidian registry at '$registry_path'" },
+    }
+    let doc: std.json.Value = try {
+        std.json.Value.parse(raw)?
+    } catch {
+        std.json.Bad { .. } => fail VaultRootError { message: "invalid JSON in Obsidian registry at '$registry_path'" },
+    }
+    let paths: Vec<str> = []
+    if doc.get_view("vaults") is .Some(vaults_val) {
+        match vaults_val {
+            std.json.Value.Object { keys: _, values } => {
+                let n: u64 = values.len()
+                for i in 0u64..n {
+                    let entry = values.get(i)
+                    if entry.get_view("path") is .Some(p_val) {
+                        paths.push(expand_user(value_to_string(p_val.to_owned()), home))
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    paths
+}
+
+priv fn path_basename(p: str) -> str {
+    let trimmed: str = if p.len() > 1u64 && p.ends_with("/") {
+        let s: view str = p[0u64..(p.len() - 1u64)]
+        s.to_owned()
+    } else {
+        p.clone()
+    }
+    std.path.file_name(trimmed) ?? trimmed
+}
+
+/// Resolve a `--vault` name: `"llmos"` via `vault_root`, any other name from the registry.
+pub fn resolve_vault_root(vault: str, options: RootOptions) -> str
+    needs { std.sys.Fs, std.sys.Env }
+    fails { VaultRootError }
+{
+    if vault == "llmos" {
+        return vault_root(options)?
+    }
+    let home: str = resolve_home(options)
+    let reg_path: str = match options.registry_path {
+        .Some(p) => p.clone(),
+        .None => default_registry_path(home),
+    }
+    let paths: Vec<str> = registered_vaults(reg_path, home)?
+    for p in paths {
+        if path_basename(p) == vault {
+            return p.clone()
+        }
+    }
+    fail VaultRootError {
+        message: "no registered vault named '$vault'. Open it in Obsidian at least once.",
+    }
+}

@@ -1,0 +1,110 @@
+namespace llmos_core.layout
+
+/// The llmOS vault's folder layout. Paths are vault-relative.
+/// `raw/` holds captured sources, each a `raw/<slug>/source.md` beside its
+/// page and assets, and the inbox: every other note in `raw/`.
+pub const DAILY_DIR: str = "daily"
+pub const RAW_DIR: str = "raw"
+pub const MEMORY_DIR: str = "memory"
+pub const MEMORY_INDEX: str = "MEMORY.md"
+pub const TEMPLATES_DIR: str = "categories/templates"
+pub const SCHEMA_NOTE: str = "schema.md"
+pub const AUTHORING_NOTE: str = "authoring.md"
+pub const INGEST_CONTRACT_NOTE: str = "ingest-contract.md"
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+/// A captured source's note: `raw/<slug>/source.md` (`^raw/[^/]+/source\.md$`).
+pub fn is_capture_note(path: str) -> bool {
+    let prefix: str = "raw/"
+    let suffix: str = "/source.md"
+    let plen: u64 = prefix.len()
+    let slen: u64 = suffix.len()
+    if path.len() <= plen + slen {
+        return false
+    }
+    if !path.starts_with(prefix) || !path.ends_with(suffix) {
+        return false
+    }
+    let end: u64 = path.len() - slen
+    for i in plen..end {
+        if path.byte(i) == '/' {
+            return false
+        }
+    }
+    true
+}
+
+/// Shared per-project working memory notes: `projects/<project>/memory/<...>.md`
+/// (`^projects/[^/]+/memory/.+\.md$`).
+pub fn is_memory_note(path: str) -> bool {
+    if !is_shared_memory_path(path) {
+        return false
+    }
+    if !path.ends_with(".md") {
+        return false
+    }
+    // Find end of `projects/<project>/memory/`.
+    let tail_start: u64 = shared_memory_tail_start(path)
+    // `.+\.md$` requires at least one character before `.md`.
+    path.len() > tail_start + 3u64
+}
+
+priv fn shared_memory_tail_start(path: str) -> u64 {
+    let prefix: str = "projects/"
+    if !path.starts_with(prefix) {
+        return 0u64
+    }
+    let slash: u64 = try {
+        path.find_from("/", prefix.len())?
+    } catch {
+        NotFound { .. } => return 0u64,
+    }
+    if slash == prefix.len() {
+        return 0u64
+    }
+    let mem: str = "/memory/"
+    if path.len() < slash + mem.len() {
+        return 0u64
+    }
+    let rest: view str = path[slash..]
+    if !rest.starts_with(mem) {
+        return 0u64
+    }
+    slash + mem.len()
+}
+
+/// Any file in a project's memory folder: `^projects/[^/]+/memory/.+`.
+/// Wider than `is_memory_note`, which takes only Markdown notes.
+pub fn is_shared_memory_path(path: str) -> bool {
+    let tail_start: u64 = shared_memory_tail_start(path)
+    tail_start > 0u64 && path.len() > tail_start
+}
+
+/// A daily note, `daily/<YYYY-MM-DD>.md` (`^daily/\d{4}-\d{2}-\d{2}\.md$`),
+/// which the digest writes.
+pub fn is_daily_note(path: str) -> bool {
+    if path.len() != 19u64 {
+        return false
+    }
+    if !path.starts_with("daily/") || !path.ends_with(".md") {
+        return false
+    }
+    is_ascii_digit(path.byte(6u64))
+        && is_ascii_digit(path.byte(7u64))
+        && is_ascii_digit(path.byte(8u64))
+        && is_ascii_digit(path.byte(9u64))
+        && path.byte(10u64) == '-'
+        && is_ascii_digit(path.byte(11u64))
+        && is_ascii_digit(path.byte(12u64))
+        && path.byte(13u64) == '-'
+        && is_ascii_digit(path.byte(14u64))
+        && is_ascii_digit(path.byte(15u64))
+}
+
+/// Whether a vault-relative path is an inbox drop: a note in `raw/` that is no capture.
+pub fn is_inbox_drop(path: str) -> bool {
+    path.starts_with("raw/") && !is_capture_note(path)
+}

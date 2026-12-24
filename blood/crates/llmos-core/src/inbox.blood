@@ -1,0 +1,91 @@
+namespace llmos_core.inbox
+
+/// Filing destination is outside the recognized vault areas or malformed.
+@derive(std.Eq, std.Show)
+pub struct InboxError {
+    pub message: str,
+}
+
+/// Whether `area` is one of the recognized vault filing areas (`knowledge`, `projects`, `raw`).
+pub fn is_recognized_area(area: str) -> bool {
+    area == "knowledge" || area == "projects" || area == "raw"
+}
+
+/// Display alias for a project link: the landing page's first H1 (`# ...`), else `slug`.
+pub fn project_alias(root: str, slug: str) -> str
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let text: str = try {
+        let vf = llmos_core.vault_file.resolve_in_vault(root, "projects/$slug/$slug.md")?
+        llmos_core.vault_file.read_text(vf)?
+    } catch {
+        llmos_core.vault_file.WriteRefused { .. } => return slug.clone(),
+        std.sys.IoError { kind, path } => {
+            if kind is std.sys.IoKind.NotFound {
+                return slug.clone()
+            }
+            fail std.sys.IoError { kind, path }
+        },
+        _ => ?,
+    }
+    let lines: Vec<str> = text.split("\n")
+    for line in lines {
+        if line.starts_with("# ") {
+            let heading: view str = line[2u64..]
+            return heading.trim()
+        }
+    }
+    slug.clone()
+}
+
+/// Derive the frontmatter properties a destination path implies.
+///
+/// - `knowledge/...` -> `categories: ["[[Knowledge]]"]`
+/// - `raw/<slug>/source.md` -> `categories: ["[[Sources]]"]`; other `raw/...` -> `{}`
+/// - `projects/<slug>/<slug>.md` -> `categories: ["[[Projects]]"]`
+/// - other `projects/<slug>/...` -> `project: ["[[projects/<slug>/<slug>|<alias>]]"]`
+///
+/// Normalizes `./`, `//`, and `..` before classifying. Fails `InboxError` outside
+/// the recognized areas (`knowledge`, `projects`, `raw`) or with no project slug.
+pub fn destination_properties(root: str, destination: str) -> Map<str, Vec<str>>
+    needs { std.sys.Fs }
+    fails { InboxError, std.sys.IoError, std.Malformed }
+{
+    let target: str = if destination.ends_with(".md") {
+        destination.clone()
+    } else {
+        "$destination.md"
+    }
+    let normalized: str = std.path.normalize(target)
+    let parts: Vec<str> = normalized.split("/")
+    let area: str = parts.get_cloned(0u64) ?? ""
+    if !is_recognized_area(area) {
+        fail InboxError {
+            message: "destination '$destination' is outside the recognized vault filing areas (knowledge, projects, raw)",
+        }
+    }
+    let out: Map<str, Vec<str>> = Map.new()
+    if area == "knowledge" {
+        out.insert("categories", ["[[Knowledge]]"])
+        return out
+    }
+    if area == "raw" {
+        if llmos_core.layout.is_capture_note(normalized) {
+            out.insert("categories", ["[[Sources]]"])
+        }
+        return out
+    }
+    // area == "projects"
+    if parts.len() < 2u64 {
+        fail InboxError { message: "destination '$destination' names no project slug" }
+    }
+    let slug: str = parts[1u64].clone()
+    if parts.len() == 3u64 && parts[2u64] == "$slug.md" {
+        out.insert("categories", ["[[Projects]]"])
+        return out
+    }
+    let alias: str = project_alias(root, slug)?
+    out.insert("project", ["[[projects/$slug/$slug|$alias]]"])
+    out
+}

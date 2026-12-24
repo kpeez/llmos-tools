@@ -1,0 +1,165 @@
+namespace llmos_core.dirty
+
+/// The dirty-flag folder failed safety validation (not a private directory).
+@derive(std.Eq, std.Show)
+pub struct DirtyError {
+    pub message: str,
+}
+
+/// Path to the dirty flag file for the vault at `root`:
+/// `<state_dir>/dirty/<16-hex sha256(realpath(root))>`.
+pub fn flag_path(root: str, env: Map<str, str>, fallback_home: str) -> str
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    let resolved: str = std.sys.Fs.resolve(root)?
+    let key: str = llmos_core.lock.subject_key(resolved)
+    std.path.join(std.path.join(llmos_core.heartbeat.state_dir(env, fallback_home), "dirty"), key)
+}
+
+/// Ensure the flag's folder exists (mode 0700) and is a real private directory
+/// (never a symlink, never group- or world-writable).
+priv fn safe_folder(flag: str) -> str
+    needs { std.sys.Fs }
+    fails { DirtyError, std.sys.IoError }
+{
+    let folder: str = try {
+        std.path.parent(flag)?
+    } catch {
+        NotFound { .. } => fail DirtyError { message: "'$flag' has no parent directory" },
+    }
+    if (try std.path.parent(folder)).ok() is .Some(grandparent) {
+        std.sys.Fs.make_dir_all(grandparent)?
+    }
+    try {
+        std.sys.Fs.create_dir_mode(folder, 0o700u32)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if !(kind is std.sys.IoKind.Exists) {
+                fail std.sys.IoError { kind, path }
+            }
+        },
+    }
+    // `Fs.stat` is `lstat` (does not follow a symlink at `folder`).
+    let st: std.sys.Stat = std.sys.Fs.stat(folder)?
+    let bad_mode: bool = st.mode != 0u16 && (st.mode & 0o022u16) != 0u16
+    if !(st.kind is std.sys.FileKind.Dir) || bad_mode {
+        fail DirtyError {
+            message: "$folder is not a private folder of this user; dirty flag not used",
+        }
+    }
+    folder
+}
+
+priv fn read_no_follow(path: str) -> str
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let fd: std.os.Fd = std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Fs.read_some(fd, mut buf)? > 0u64 {}
+    buf.to_str()?
+}
+
+priv fn random_hex_16() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw: Vec<u8> = std.sys.Random.bytes(16u64)?
+    let out = std.bytes.Bytes.with_capacity(32u64)
+    for b in raw {
+        out.push_hex(b.to_u64(), 2u64, std.enc.Case.Lower)
+    }
+    out.to_str() ?? "00000000000000000000000000000000"
+}
+
+priv fn try_mark_dirty(root: str, env: Map<str, str>, fallback_home: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { DirtyError, std.sys.IoError, std.os.Errno }
+{
+    let flag: str = flag_path(root, env, fallback_home)?
+    let folder: str = safe_folder(flag)?
+    let pid: u32 = std.sys.Process.pid()
+    let name_nonce: str = random_hex_16()?
+    let token: str = random_hex_16()?
+    let temporary: str = std.path.join(folder, ".$pid.$name_nonce")
+    let fd: std.os.Fd = std.sys.Fs.open_mode_os(
+        std.path.OsPath.from_str(temporary),
+        std.sys.OpenHow.CreateNew,
+        0o600u32,
+    )?
+    let write_res: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, std.bytes.of_str("$token\n").view_of())
+    std.sys.Fs.close_quiet(move fd)
+    match write_res {
+        .Ok(_) => {},
+        .Err(e) => {
+            let _ = try std.sys.Fs.remove(temporary)
+            fail e
+        },
+    }
+    try {
+        std.sys.Fs.rename(temporary, flag)?
+    } catch {
+        e => {
+            let _ = try std.sys.Fs.remove(temporary)
+            fail e
+        },
+    }
+}
+
+/// Set the dirty flag for the vault at `root` with a fresh random token.
+/// Never fails: the write it records is already done, and a lost flag only
+/// delays search until the next reindex.
+pub fn mark_dirty(root: str, env: Map<str, str>, fallback_home: str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random }
+{
+    let _: Option<()> = try try_mark_dirty(root, env, fallback_home)
+}
+
+/// The dirty flag's token for the vault at `root`, or `.None` when clean.
+pub fn dirty_token(root: str, env: Map<str, str>, fallback_home: str) -> Option<str>
+    needs { std.sys.Fs }
+    fails { DirtyError, std.sys.IoError, std.Malformed }
+{
+    let flag: str = flag_path(root, env, fallback_home)?
+    let _ = safe_folder(flag)?
+    try {
+        .Some(read_no_follow(flag)?)
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is std.sys.IoKind.NotFound {
+                .None
+            } else {
+                fail std.sys.IoError { kind, path }
+            }
+        },
+        _ => ?,
+    }
+}
+
+/// Clear the dirty flag for `root` after a successful reindex that started when
+/// the flag held `token`. A concurrent write left a new token, so the flag is
+/// restored atomically; the rename makes check-and-remove indivisible.
+pub fn clear_dirty(root: str, token: str, env: Map<str, str>, fallback_home: str)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { DirtyError, std.sys.IoError, std.Malformed }
+{
+    let flag: str = flag_path(root, env, fallback_home)?
+    let folder: str = safe_folder(flag)?
+    let pid: u32 = std.sys.Process.pid()
+    let claim: str = std.path.join(folder, ".claim.$pid")
+    try {
+        std.sys.Fs.rename(flag, claim)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is std.sys.IoKind.NotFound {
+                return
+            }
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    let claimed_token: str = read_no_follow(claim)?
+    if claimed_token == token {
+        std.sys.Fs.remove(claim)?
+    } else {
+        std.sys.Fs.rename(claim, flag)?
+    }
+}

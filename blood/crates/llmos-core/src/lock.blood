@@ -1,0 +1,163 @@
+namespace llmos_core.lock
+
+/// Timeout (ms) for locating a vault's git common dir when resolving a lock path.
+pub const LOCAL_GIT_MS: u64 = 5_000u64
+
+/// The lock path is a symbolic link or not a regular file; nothing was locked.
+@derive(std.Eq, std.Show)
+pub struct LockRefused {
+    pub message: str,
+}
+
+/// An exclusive advisory `flock` lock held on an `O_NOFOLLOW` regular file descriptor.
+///
+/// `linear` guarantees at compile time that every caller releases the lock via
+/// `HeldLock.release(move held)` (zero GC finalizer reliance). On process crash
+/// or exit, the OS kernel drops the flock automatically, so no stale-file cleanup
+/// logic is ever needed.
+pub linear struct HeldLock {
+    priv fd: std.os.Fd,
+    priv path: str,
+}
+
+/// The path of the held lock file.
+pub fn HeldLock.path(held: HeldLock) -> str {
+    held.path.clone()
+}
+
+/// Release the advisory lock and close the underlying descriptor.
+pub fn HeldLock.release(move held: HeldLock) needs { std.sys.Fs } {
+    let HeldLock { fd, path: _ } = held
+    let _ = try std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)
+    std.sys.Fs.close_quiet(move fd)
+}
+
+priv fn is_symlink_open_err(err: std.sys.IoError, path: str) -> bool needs { std.sys.Fs } {
+    if err.kind is std.sys.IoKind.Other { code } {
+        if code == std.os.ELOOP {
+            return true
+        }
+    }
+    if err.kind is std.sys.IoKind.Invalid {
+        let st = try {
+            std.sys.Fs.stat(path)?
+        } catch {
+            std.sys.IoError { .. } => return false,
+        }
+        return st.kind is std.sys.FileKind.Symlink
+    }
+    false
+}
+
+/// Take the exclusive lock at `path` once; `.None` while another holder owns it.
+/// Refuses symbolic links and non-regular files with `LockRefused` without
+/// creating targets outside `path`.
+pub fn try_lock(path: str) -> Option<HeldLock>
+    needs { std.sys.Fs }
+    fails { LockRefused, std.sys.IoError }
+{
+    let os_path = std.path.OsPath.from_str(path)
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.ReadWriteCreateNoFollow, 0o600u32)?
+    } catch {
+        e => {
+            if e.kind is std.sys.IoKind.IsDir {
+                fail LockRefused { message: "$path is not a regular file" }
+            }
+            if is_symlink_open_err(e, path) {
+                fail LockRefused { message: "$path is a symbolic link" }
+            }
+            fail e
+        },
+    }
+    let st: std.sys.Stat = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        e => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        },
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        std.sys.Fs.close_quiet(move fd)
+        fail LockRefused { message: "$path is not a regular file" }
+    }
+    let lock_res: Result<(), std.sys.IoError> = try std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)
+    match lock_res {
+        .Ok(_) => .Some(HeldLock { fd, path: path.clone() }),
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            if e.kind is std.sys.IoKind.WouldBlock {
+                .None
+            } else {
+                fail e
+            }
+        },
+    }
+}
+
+/// Take the lock at `path`, retrying every 5 ms for up to `wait_ms`; `.None` on timeout.
+pub fn wait_lock(path: str, wait_ms: u64) -> Option<HeldLock>
+    needs { std.sys.Fs, std.sys.Clock }
+    fails { LockRefused, std.sys.IoError }
+{
+    let start_ns: u64 = std.sys.Clock.now()
+    let wait_ns: u64 = if wait_ms > 18_000_000_000_000u64 {
+        18_000_000_000_000u64 * 1_000_000u64
+    } else {
+        wait_ms * 1_000_000u64
+    }
+    let deadline_ns: u64 = start_ns.saturating_add(wait_ns)
+    loop {
+        if try_lock(path)? is .Some(held) {
+            return .Some(held)
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            return .None
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000i64 })
+    }
+}
+
+/// Compute the 16-hex-character SHA-256 subject key used in vault lock filenames.
+pub fn subject_key(subject: str) -> str {
+    let bytes: Vec<u8> = std.bytes.of_str(subject)
+    let hex: str = llmos_core.heartbeat.hex_sha256(std.crypto.sha256(bytes.view_of()))
+    let prefix: view str = hex[0u64..16u64]
+    prefix.to_owned()
+}
+
+/// The lock file `name` of the vault at `root` (a 16-hex SHA-256 of `subject`
+/// distinguishes locks of one kind), kept outside the work tree so no link in
+/// the vault can redirect it and no sync sees it.
+///
+/// Inside a git checkout, lives in the git common dir (`llmos-<name>-<key>.lock.db`).
+/// Otherwise lives in `<state_dir>/locks/<name>-<key>.db` with directory mode 0700.
+pub fn vault_lock_path(
+    root: str,
+    name: str,
+    subject: str,
+    env: Map<str, str>,
+    fallback_home: str,
+) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, llmos_core.run.Deadline }
+    fails { std.sys.IoError }
+{
+    let key: str = subject_key(subject)
+    if llmos_core.git.locate(root, env, LOCAL_GIT_MS) is .Some(repo) {
+        return std.path.join(repo.common_dir, "llmos-$name-$key.lock.db")
+    }
+    let state: str = llmos_core.heartbeat.state_dir(env, fallback_home)
+    std.sys.Fs.make_dir_all(state)?
+    let folder: str = std.path.join(state, "locks")
+    try {
+        std.sys.Fs.create_dir_mode(folder, 0o700u32)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if !(kind is std.sys.IoKind.Exists) {
+                fail std.sys.IoError { kind, path }
+            }
+        },
+    }
+    std.path.join(folder, "$name-$key.db")
+}

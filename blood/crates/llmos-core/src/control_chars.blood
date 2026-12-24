@@ -1,0 +1,84 @@
+namespace llmos_core.control_chars
+
+/// Whether a byte is an ASCII C0 control character (`0x00..=0x1f`) or DEL (`0x7f`).
+pub fn is_control_byte(b: u8) -> bool {
+    b < 0x20u8 || b == 0x7fu8
+}
+
+/// Whether a Unicode scalar value is a C0 control character or DEL.
+pub fn is_control_char(c: u32) -> bool {
+    c < 0x20u32 || c == 0x7fu32
+}
+
+priv fn str_contains_char(s: str, target: u32) -> bool {
+    for c in s.chars() {
+        if c == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `text` contains any Unicode scalar value present in `chars`.
+pub fn contains_any_of(text: str, chars: str) -> bool {
+    for c in text.chars() {
+        if str_contains_char(chars, c) {
+            return true
+        }
+    }
+    false
+}
+
+/// Find the first C0/DEL control character (not in `allow`) or character in `add`.
+pub fn find_control(text: str, allow: str, add: str) -> Option<u32> {
+    for c in text.chars() {
+        if is_control_char(c) && !str_contains_char(allow, c) {
+            return .Some(c)
+        }
+        if str_contains_char(add, c) {
+            return .Some(c)
+        }
+    }
+    .None
+}
+
+/// Whether `text` contains any C0/DEL control character (except those in `allow`)
+/// or any character in `add`.
+pub fn contains_control(text: str, allow: str, add: str) -> bool {
+    find_control(text, allow, add).is_some()
+}
+
+/// A regex character class matching one character of `chars`, written as `\uXXXX`
+/// escapes so no raw control character appears in the pattern.
+pub fn any_of_pattern(chars: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for c in chars.chars() {
+        out.push_str("\\u")
+        out.push_hex(c.to_u64(), 4u64, std.enc.Case.Lower)
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+/// A regex character class matching one C0 control character or DEL (except those
+/// in `allow`), plus those in `add`. Matches `cli/src/control-characters.ts`.
+pub fn control_characters_pattern(allow: str, add: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for code in 0u32..0x20u32 {
+        if !str_contains_char(allow, code) {
+            out.push_str("\\u")
+            out.push_hex(code.to_u64(), 4u64, std.enc.Case.Lower)
+        }
+    }
+    if !str_contains_char(allow, 0x7fu32) {
+        out.push_str("\\u007f")
+    }
+    for c in add.chars() {
+        out.push_str("\\u")
+        out.push_hex(c.to_u64(), 4u64, std.enc.Case.Lower)
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
