@@ -1,0 +1,109 @@
+namespace llmos_service
+
+/// Errors returned while acquiring the start lock (`service.lock`).
+pub enum LockError {
+    Refused { path: str, message: str },
+    Timeout { path: str, message: str },
+    Io { path: str, message: str },
+}
+
+/// Linear handle to an exclusive POSIX `flock` start lock on `service.lock`.
+/// The kernel drops the lock when `release(move lock)` closes `fd` or when the process exits/crashes.
+/// The lock file is intentionally never unlinked (prevents unlink-race inode split).
+pub linear struct StartLock {
+    priv fd: std.os.Fd
+    pub path: str
+}
+
+/// Attempts a non-blocking exclusive `flock` on `path` (`O_NOFOLLOW | O_CREAT | O_RDWR`, mode `0600`).
+/// Returns `.None` when another process or handle currently holds the lock (`IoKind.WouldBlock`).
+/// Fails `LockError.Refused` if `path` is a symlink or non-regular file.
+pub fn StartLock.try_acquire(path: str) -> Option<StartLock> needs { std.sys.Fs } fails { LockError } {
+    let os_path = std.path.OsPath.from_str(path)
+    let open_res = try std.sys.Fs.open_mode_os(os_path, std.sys.OpenHow.ReadWriteCreateNoFollow, 384u32)
+    let fd = match move open_res {
+        .Ok(f) => move f,
+        .Err(e) => {
+            let is_symlink_or_dir = e.kind == std.sys.IoKind.IsDir
+                || e.kind == std.sys.IoKind.Other { code: std.os.ELOOP }
+            if is_symlink_or_dir {
+                fail LockError.Refused {
+                    path: path.clone(),
+                    message: "start lock path must be a regular file, not a symlink or directory",
+                }
+            }
+            fail LockError.Io {
+                path: path.clone(),
+                message: "failed opening start lock: ${std.text.show(e.kind)}",
+            }
+        }
+    }
+
+    let st_res = try std.sys.Fs.stat_fd(fd)
+    match st_res {
+        .Ok(st) => {
+            if st.kind != std.sys.FileKind.File {
+                std.sys.Fs.close_quiet(move fd)
+                fail LockError.Refused {
+                    path: path.clone(),
+                    message: "start lock descriptor is not a regular file",
+                }
+            }
+        }
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail LockError.Io {
+                path: path.clone(),
+                message: "failed stat on start lock: ${std.text.show(e.kind)}",
+            }
+        }
+    }
+
+    let lock_res = try std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)
+    match lock_res {
+        .Ok(_) => .Some(StartLock { fd: move fd, path: path.clone() }),
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            if e.kind == std.sys.IoKind.WouldBlock {
+                .None
+            } else {
+                fail LockError.Io {
+                    path: path.clone(),
+                    message: "flock failed: ${std.text.show(e.kind)}",
+                }
+            }
+        }
+    }
+}
+
+/// Releases the start lock by closing its open file descriptor (never unlinks the lock file).
+pub fn StartLock.release(move lock: StartLock) needs { std.sys.Fs } {
+    let StartLock { fd, path: _ } = move lock
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Acquires the start lock at `path`, polling every `retry_ms` up to `max_attempts`
+/// (default 100 attempts x 50 ms = 5 s, matching `cli/src/service.ts` `withStartLock`).
+pub fn acquire_start_lock(path: str, max_attempts: u64, retry_ms: u64) -> StartLock needs { std.sys.Fs, std.sys.Clock } fails { LockError } {
+    let attempt: u64 = 0
+    while true {
+        let got = StartLock.try_acquire(path)?
+        match move got {
+            .Some(held) => return move held,
+            .None => {
+                if attempt >= max_attempts {
+                    fail LockError.Timeout {
+                        path: path.clone(),
+                        message: "the start lock $path stayed busy for ${(max_attempts * retry_ms) / 1000} s",
+                    }
+                }
+                attempt += 1
+                std.time.sleep(std.time.millis(retry_ms.to_i64()))
+            }
+        }
+    }
+    fail LockError.Timeout {
+        path: path.clone(),
+        message: "the start lock $path stayed busy",
+    }
+}

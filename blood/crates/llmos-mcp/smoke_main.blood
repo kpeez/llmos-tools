@@ -1,0 +1,89 @@
+namespace llmos_mcp
+
+/// End-to-end stdio smoke binary (`mcp-smoke`).
+///
+/// With no arguments, serves newline-delimited JSON-RPC 2.0 over stdin/stdout pipes
+/// against `FixtureBackend` until stdin EOF.
+/// With `--self-check`, exercises the doctor probe helpers, tool-name classifiers,
+/// and `serve_lines` in memory and prints `ok: mcp-smoke self-check`.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args: Vec<str> = std.os.args()
+    if !args.is_empty() && args[0] == "--self-check" {
+        let init_line: str = build_doctor_initialize_request(1)
+        let notif_line: str = build_doctor_initialized_notification()
+        let list_line: str = build_doctor_tools_list_request(2)
+        let check_res: Result<McpCheckResult, McpError> = provide { FixtureBackend } {
+            try {
+                let _ = handle_frame_str(init_line)?
+                let _ = handle_frame_str(notif_line)?
+                let tools_resp: str = match handle_frame_str(list_line)? {
+                    .Some(r) => r,
+                    .None => fail McpError { message: "missing tools/list response" },
+                }
+                .Ok(evaluate_doctor_output("mcp-smoke", [tools_resp], ""))
+            } catch {
+                McpError { message } => .Err(McpError { message }),
+            }
+        }
+        let .Ok(res) = check_res else {
+            std.sys.Stdio.eprintln("mcp-smoke: self-check failed")
+            return 1u8
+        }
+        if !res.ok {
+            std.sys.Stdio.eprintln("mcp-smoke: ${res.detail}")
+            return 1u8
+        }
+        if read_tools().len() + write_tools().len() != all_tools().len() {
+            std.sys.Stdio.eprintln("mcp-smoke: tool count mismatch")
+            return 1u8
+        }
+        if !is_read_tool_name("read") || !is_write_tool_name("set_property") {
+            std.sys.Stdio.eprintln("mcp-smoke: tool classifier mismatch")
+            return 1u8
+        }
+        if !matches_mcp_write_tool_name("mcp__llmos__set_property")
+            || !is_mcp_write_tool("call_mcp_tool", .Some("llmos"), .Some("file_inbox"))
+        {
+            std.sys.Stdio.eprintln("mcp-smoke: write tool matcher mismatch")
+            return 1u8
+        }
+        let line_res: Result<(), McpError> = provide { FixtureBackend, StdioWriter } {
+            try {
+                serve_lines([notif_line])?
+                .Ok(())
+            } catch {
+                McpError { message } => .Err(McpError { message }),
+            }
+        }
+        if line_res is .Err(_) {
+            std.sys.Stdio.eprintln("mcp-smoke: serve_lines failed")
+            return 1u8
+        }
+        let ok_parse: Result<Option<Vec<str>>, std.json.Bad> = try {
+            .Ok(parse_tools_list_names("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[]}}", 2)?)
+        } catch {
+            std.json.Bad { at, field, expected, found } => .Err(std.json.Bad { at, field, expected, found }),
+        }
+        if !(ok_parse is .Ok(.Some(_))) {
+            std.sys.Stdio.eprintln("mcp-smoke: parse_tools_list_names failed")
+            return 1u8
+        }
+        std.sys.Stdio.eprintln("ok: mcp-smoke self-check (${res.detail})")
+        return 0u8
+    }
+    let res: Result<(), McpError> = provide { FixtureBackend, StdioWriter } {
+        try {
+            serve_stdio()?
+            .Ok(())
+        } catch {
+            McpError { message } => .Err(McpError { message }),
+        }
+    }
+    match res {
+        .Ok(()) => 0u8,
+        .Err(err) => {
+            std.sys.Stdio.eprintln("llmos mcp: ${err.message}")
+            1u8
+        },
+    }
+}

@@ -28,12 +28,12 @@ Package {
             ]
         }
         linux: Link {
+            // `llmos_llama.c` resolves sibling `libllama.so` via `realpath()` + `dlopen()`,
+            // so no `$ORIGIN` linker rpath flag is needed (and Blood 0.0.22 disallows it).
             libs: [
                 "dl",
                 "m",
             ]
-            // Blood 0.0.22 rejects `-Wl,-rpath,$ORIGIN` in `ld_flags`;
-            // `csrc/llmos_llama.c` locates sibling `libllama.so` via `realpath()` + `dlopen()`.
         }
     }
 }

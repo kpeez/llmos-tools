@@ -9,7 +9,14 @@ pub extern service LlamaRaw {
     fn embedder_dims(handle: u64) -> i32 = "llmos_llama_embedder_dims"
     fn embedder_pooling(handle: u64) -> i32 = "llmos_llama_embedder_pooling"
     fn embedder_embed(handle: u64, text: [u8], mut out_vec: [f32]) -> i32 = "llmos_llama_embedder_embed"
+    fn embedder_count_tokens(handle: u64, text: [u8]) -> i32 = "llmos_llama_embedder_count_tokens"
     fn embedder_free(handle: u64) = "llmos_llama_embedder_free"
+    fn reranker_load(model_path: std.ffi.CStr, n_ctx: u32, n_gpu_layers: i32, mut out_handle: u64) -> i32 = "llmos_llama_reranker_load"
+    fn reranker_score(handle: u64, query: [u8], doc: [u8], mut out_score: f64) -> i32 = "llmos_llama_reranker_score"
+    fn reranker_free(handle: u64) = "llmos_llama_reranker_free"
+    fn expander_load(model_path: std.ffi.CStr, n_ctx: u32, n_gpu_layers: i32, mut out_handle: u64) -> i32 = "llmos_llama_expander_load"
+    fn expander_expand(handle: u64, query: [u8], max_tokens: u32, seed: u32, mut out_buf: [u8]) -> i32 = "llmos_llama_expander_expand"
+    fn expander_free(handle: u64) = "llmos_llama_expander_free"
     fn shutdown() = "llmos_llama_shutdown"
 }
 
@@ -136,8 +143,89 @@ pub fn LlamaEmbedder.embed_document(emb: LlamaEmbedder, text: str, title: str, m
     emb.embed_raw(formatted)?
 }
 
+/// Counts tokens for `text` using the loaded embedding model's tokenizer.
+pub fn LlamaEmbedder.count_tokens(emb: LlamaEmbedder, text: str) -> u64 needs { LlamaRaw } {
+    let n = LlamaRaw.embedder_count_tokens(emb.handle, text)
+    if n > 0 { n.to_u64() } else { 0 }
+}
+
 /// Frees the llama.cpp context and model in strict dependency order.
 pub fn LlamaEmbedder.close(move emb: LlamaEmbedder) needs { LlamaRaw } {
     let LlamaEmbedder { handle, n_embd: _, pooling: _ } = move emb
     LlamaRaw.embedder_free(handle)
+}
+
+/// Linear handle to a loaded llama.cpp GGUF cross-encoder reranker (`LLAMA_POOLING_TYPE_RANK`).
+pub linear struct LlamaReranker {
+    priv handle: u64
+}
+
+/// Loads a GGUF reranker model from `model_path` (read-only).
+pub fn LlamaReranker.load(model_path: str, n_ctx: u32, n_gpu_layers: i32) -> LlamaReranker needs { LlamaRaw } fails { QmdError } {
+    let handle: u64 = 0
+    let rc: i32 = provide { std.mem.Arena } {
+        let cpath = try { std.ffi.CStr.from_str(model_path)? } catch {
+            std.Malformed { .. } => fail QmdError.InvalidInput { message: "reranker path contains NUL byte" }
+        }
+        LlamaRaw.reranker_load(cpath, n_ctx, n_gpu_layers, mut handle)
+    }
+    if rc != 0 || handle == 0 {
+        fail llama_err()
+    }
+    LlamaReranker { handle }
+}
+
+/// Scores `(query, document)` relevance in `[0.0, 1.0]`.
+pub fn LlamaReranker.score(rr: LlamaReranker, query: str, document: str) -> f64 needs { LlamaRaw } fails { QmdError } {
+    let out_score: f64 = 0.0
+    let rc = LlamaRaw.reranker_score(rr.handle, query, document, mut out_score)
+    if rc != 0 {
+        fail llama_err()
+    }
+    out_score
+}
+
+/// Frees the reranker context and model.
+pub fn LlamaReranker.close(move rr: LlamaReranker) needs { LlamaRaw } {
+    let LlamaReranker { handle } = move rr
+    LlamaRaw.reranker_free(handle)
+}
+
+/// Linear handle to a loaded llama.cpp GGUF query expansion model.
+pub linear struct LlamaExpander {
+    priv handle: u64
+}
+
+/// Loads a GGUF query expansion model from `model_path` (read-only).
+pub fn LlamaExpander.load(model_path: str, n_ctx: u32, n_gpu_layers: i32) -> LlamaExpander needs { LlamaRaw } fails { QmdError } {
+    let handle: u64 = 0
+    let rc: i32 = provide { std.mem.Arena } {
+        let cpath = try { std.ffi.CStr.from_str(model_path)? } catch {
+            std.Malformed { .. } => fail QmdError.InvalidInput { message: "expander path contains NUL byte" }
+        }
+        LlamaRaw.expander_load(cpath, n_ctx, n_gpu_layers, mut handle)
+    }
+    if rc != 0 || handle == 0 {
+        fail llama_err()
+    }
+    LlamaExpander { handle }
+}
+
+/// Generates GBNF-constrained `lex:`/`vec:`/`hyde:` expansion lines for `query`.
+pub fn LlamaExpander.expand_raw(ex: LlamaExpander, query: str, max_tokens: u32, seed: u32) -> str needs { LlamaRaw } fails { QmdError } {
+    let cap: u64 = 16384
+    let buf = std.bytes.Bytes.zeroed(cap)
+    let got = LlamaRaw.expander_expand(ex.handle, query, max_tokens, seed, mut buf.slice_mut(0, cap))
+    if got < 0 {
+        fail llama_err()
+    }
+    let len = got.to_u64()
+    buf.truncate(if len < cap { len } else { cap })
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+/// Frees the query expansion model.
+pub fn LlamaExpander.close(move ex: LlamaExpander) needs { LlamaRaw } {
+    let LlamaExpander { handle } = move ex
+    LlamaRaw.expander_free(handle)
 }

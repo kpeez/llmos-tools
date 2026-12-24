@@ -1,0 +1,430 @@
+namespace llmos_qmd
+
+/// How to execute a search: BM25 lexical only, vector similarity only, or hybrid pipeline.
+@derive(Copy, Eq)
+pub enum SearchMode {
+    Keyword,
+    Semantic,
+    Hybrid,
+}
+
+/// Parses a search mode string (`"keyword"`, `"semantic"`, `"hybrid"`).
+pub fn SearchMode.parse(s: str) -> Option<SearchMode> {
+    if s == "keyword" {
+        .Some(SearchMode.Keyword)
+    } else if s == "semantic" {
+        .Some(SearchMode.Semantic)
+    } else if s == "hybrid" {
+        .Some(SearchMode.Hybrid)
+    } else {
+        .None
+    }
+}
+
+/// Formats `mode` as its wire string (`"keyword"`, `"semantic"`, or `"hybrid"`).
+pub fn SearchMode.as_str(mode: SearchMode) -> str {
+    match mode {
+        .Keyword => "keyword",
+        .Semantic => "semantic",
+        .Hybrid => "hybrid",
+    }
+}
+
+/// Sub-query routing kind inside a structured query or LLM query expansion.
+@derive(Copy, Eq)
+pub enum QueryKind {
+    Lex,
+    Vec,
+    Hyde,
+}
+
+/// Formats `kind` as `"lex"`, `"vec"`, or `"hyde"`.
+pub fn QueryKind.as_str(kind: QueryKind) -> str {
+    match kind {
+        .Lex => "lex",
+        .Vec => "vec",
+        .Hyde => "hyde",
+    }
+}
+
+/// One typed sub-query line in a structured query document or expansion output.
+@derive(std.Json)
+pub struct ExpandedQuery {
+    pub kind: str
+    pub query: str
+    pub line: u64
+}
+
+/// Returns the `QueryKind` enum for an `ExpandedQuery`.
+pub fn ExpandedQuery.query_kind(eq: ExpandedQuery) -> QueryKind {
+    if eq.kind == "vec" {
+        QueryKind.Vec
+    } else if eq.kind == "hyde" {
+        QueryKind.Hyde
+    } else {
+        QueryKind.Lex
+    }
+}
+
+/// Parsed qmd structured query document (`lex:`, `vec:`, `hyde:`, and optional `intent:`).
+pub struct StructuredQuery {
+    pub queries: Vec<ExpandedQuery>
+    pub intent: Option<str>
+}
+
+/// Returns true if `s` contains any C0 control character (except `\n`) or DEL (`0x7F`),
+/// matching `cli/src/control-characters.ts` `controlCharacters("\n")`.
+pub fn has_disallowed_control_chars(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if (b < 0x20u8 && b != '\n') || b == 0x7Fu8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true if `s` contains any C0 control character (including `\n`) or DEL (`0x7F`).
+pub fn has_any_control_chars(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if b < 0x20u8 || b == 0x7Fu8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn match_prefix_ci(trimmed: str, prefix: str) -> Option<str> {
+    if trimmed.len() < prefix.len() {
+        return .None
+    }
+    let head_view: view str = trimmed[0..prefix.len()]
+    if to_ascii_lower(head_view.to_owned()) != prefix {
+        return .None
+    }
+    let rest_view: view str = trimmed[prefix.len()..trimmed.len()]
+    .Some(rest_view.trim())
+}
+
+priv fn split_lf_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let len = s.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < len {
+        if s.byte(i) == '\n' {
+            let seg: view str = s[start..i]
+            out.push(seg.to_owned())
+            start = i + 1
+        }
+        i += 1
+    }
+    let tail: view str = s[start..len]
+    out.push(tail.to_owned())
+    out
+}
+
+/// Parses a qmd structured query document (`lex:`, `vec:`, `hyde:`, optional `intent:` lines),
+/// matching `cli/src/qmd.ts` `parseStructuredQuery`.
+/// Returns `.None` for a plain single-line query (including a single `expand:` line).
+/// Fails `QmdError.InvalidInput` for malformed typed lines or plain multi-line input.
+pub fn parse_structured_query(query: str) -> Option<StructuredQuery> fails { QmdError } {
+    let raw = split_lf_lines(query)
+    let non_empty_text: Vec<str> = []
+    let non_empty_line: Vec<u64> = []
+    for idx in 0u64..raw.len() {
+        let trimmed = raw[idx].trim()
+        if !trimmed.is_empty() {
+            non_empty_text.push(move trimmed)
+            non_empty_line.push(idx + 1)
+        }
+    }
+    if non_empty_text.is_empty() {
+        return .None
+    }
+
+    let queries: Vec<ExpandedQuery> = []
+    let intent: Option<str> = .None
+    let total_lines = non_empty_text.len()
+
+    for i in 0u64..total_lines {
+        let trimmed = non_empty_text[i]
+        let line_no = non_empty_line[i]
+
+        if match_prefix_ci(trimmed, "expand:") is .Some(rest) {
+            if total_lines > 1 {
+                fail QmdError.InvalidInput {
+                    message: "line $line_no starts with expand:, which cannot be mixed with typed lines",
+                }
+            }
+            if rest.is_empty() {
+                fail QmdError.InvalidInput { message: "expand: query must include text" }
+            }
+            return .None
+        }
+
+        if match_prefix_ci(trimmed, "intent:") is .Some(rest) {
+            if intent is .Some(_) {
+                fail QmdError.InvalidInput {
+                    message: "line $line_no: only one intent: line is allowed per query",
+                }
+            }
+            if rest.is_empty() {
+                fail QmdError.InvalidInput { message: "line $line_no: intent: must include text" }
+            }
+            intent = .Some(move rest)
+            continue
+        }
+
+        let matched_kind = ""
+        let matched_rest = ""
+        if match_prefix_ci(trimmed, "lex:") is .Some(r) {
+            matched_kind = "lex"
+            matched_rest = move r
+        } else if match_prefix_ci(trimmed, "vec:") is .Some(r) {
+            matched_kind = "vec"
+            matched_rest = move r
+        } else if match_prefix_ci(trimmed, "hyde:") is .Some(r) {
+            matched_kind = "hyde"
+            matched_rest = move r
+        }
+
+        if !matched_kind.is_empty() {
+            if matched_rest.is_empty() {
+                fail QmdError.InvalidInput {
+                    message: "line $line_no ($matched_kind:) must include text",
+                }
+            }
+            queries.push(ExpandedQuery {
+                kind: move matched_kind,
+                query: move matched_rest,
+                line: line_no,
+            })
+            continue
+        }
+
+        if total_lines == 1 {
+            return .None
+        }
+        fail QmdError.InvalidInput {
+            message: "line $line_no is missing a lex:/vec:/hyde:/intent: prefix",
+        }
+    }
+
+    if intent is .Some(_) && queries.is_empty() {
+        fail QmdError.InvalidInput {
+            message: "intent: cannot appear alone; add at least one lex:, vec:, or hyde: line",
+        }
+    }
+    if queries.is_empty() {
+        .None
+    } else {
+        .Some(StructuredQuery { queries: move queries, intent })
+    }
+}
+
+/// Validates a search query string, matching `cli/src/qmd.ts` `validateSearchQuery`.
+/// Returns `.None` when valid, or `.Some(error_message)` when invalid.
+pub fn validate_search_query(query: str) -> Option<str> {
+    if query.trim().is_empty() {
+        return .Some("query must not be empty")
+    }
+    if has_disallowed_control_chars(query) {
+        return .Some("query must not contain control characters")
+    }
+    let parsed = try parse_structured_query(query)
+    match move parsed {
+        .Ok(opt) => {
+            if opt is .None && query.contains("\n") {
+                .Some("multi-line queries must use lex:, vec:, hyde:, or intent: prefixes")
+            } else {
+                .None
+            }
+        }
+        .Err(err) => {
+            match err {
+                .InvalidInput { message } => .Some(message),
+                .Sqlite { message, .. } => .Some(message),
+                .CollectionMissing { name } => .Some("collection missing: $name"),
+                .NoVectorIndex { message } => .Some(message),
+                .Llama { message } => .Some(message),
+                .EmbedLockBusy { message } => .Some(message),
+            }
+        }
+    }
+}
+
+/// Validates a `lex:` sub-query, matching `@tobilu/qmd` `validateLexQuery`.
+pub fn validate_lex_query(query: str) -> Option<str> {
+    for b in std.bytes.of_str(query) {
+        if b == '\r' || b == '\n' {
+            return .Some("Lex queries must be a single line. Remove newline characters or split into separate lex: lines.")
+        }
+    }
+    let quotes: u64 = 0
+    for b in std.bytes.of_str(query) {
+        if b == '"' {
+            quotes += 1
+        }
+    }
+    if quotes % 2 == 1 {
+        return .Some("Lex query has an unmatched double quote (\"). Add the closing quote or remove it.")
+    }
+    .None
+}
+
+priv fn is_word_or_quote_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '"'
+}
+
+/// Validates a `vec:`/`hyde:` sub-query, matching `@tobilu/qmd` `validateSemanticQuery`.
+pub fn validate_semantic_query(query: str) -> Option<str> {
+    let bytes = std.bytes.of_str(query)
+    let len = bytes.len()
+    for i in 0u64..len {
+        if bytes[i] == '-' && i + 1 < len && is_word_or_quote_byte(bytes[i + 1]) {
+            let at_boundary = if i == 0 {
+                true
+            } else {
+                let prev = bytes[i - 1]
+                prev == ' ' || prev == '\t' || prev == '\n' || prev == '\r'
+            }
+            if at_boundary {
+                return .Some("Negation (-term) is not supported in vec/hyde queries. Use lex for exclusions.")
+            }
+        }
+    }
+    .None
+}
+
+/// Returns true if executing `query` in `mode` with `rerank` will load or call a local GGUF model,
+/// matching `cli/src/qmd.ts` `needsModel`.
+pub fn needs_model(query: str, mode: SearchMode, rerank: bool) -> bool fails { QmdError } {
+    if parse_structured_query(query)? is .Some(sq) {
+        if rerank {
+            return true
+        }
+        for q in sq.queries {
+            if q.kind != "lex" {
+                return true
+            }
+        }
+        return false
+    }
+    mode != SearchMode.Keyword
+}
+
+priv fn extract_alnum_terms(s: str) -> Vec<str> {
+    let lower = to_ascii_lower(s)
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(lower) {
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') {
+            cur.push_byte(b)
+        } else if !cur.is_empty() {
+            out.push(std.text.from_utf8_lossy(cur.view_of()))
+            cur.clear()
+        }
+    }
+    if !cur.is_empty() {
+        out.push(std.text.from_utf8_lossy(cur.view_of()))
+    }
+    out
+}
+
+priv fn strip_think_suffix(s: str) -> str {
+    let t = s.trim()
+    if t.ends_with("</think>") {
+        let end = t.len() - 8
+        let v: view str = t[0..end]
+        v.trim()
+    } else {
+        t
+    }
+}
+
+/// Deduplicates expanded queries by `(kind, query)` preserving first-seen order.
+pub fn unique_expansions(items: [ExpandedQuery]) -> Vec<ExpandedQuery> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<ExpandedQuery> = []
+    for item in items {
+        let key = "${item.kind}\n${item.query}"
+        if seen.insert(move key) {
+            out.push(ExpandedQuery {
+                kind: item.kind.clone(),
+                query: item.query.clone(),
+                line: item.line,
+            })
+        }
+    }
+    out
+}
+
+/// Parses raw GBNF expansion text into filtered, deduplicated `ExpandedQuery` entries,
+/// matching `@tobilu/qmd` `expandQueryOnContext` (`hasQueryTerm` + fallback).
+pub fn parse_expansion_lines(query: str, raw: str, include_lexical: bool) -> Vec<ExpandedQuery> {
+    let query_terms = extract_alnum_terms(query)
+    let lines = split_lf_lines(raw.trim())
+    let parsed: Vec<ExpandedQuery> = []
+
+    for idx in 0u64..lines.len() {
+        let line = lines[idx].trim()
+        if line.is_empty() {
+            continue
+        }
+        let colon = (try line.find(":")).ok()
+        let .Some(colon_idx) = colon else {
+            continue
+        }
+        let kind_v: view str = line[0..colon_idx]
+        let kind = kind_v.trim()
+        if kind != "lex" && kind != "vec" && kind != "hyde" {
+            continue
+        }
+        if !include_lexical && kind == "lex" {
+            continue
+        }
+        let text_v: view str = line[colon_idx + 1..line.len()]
+        let text = strip_think_suffix(text_v.to_owned())
+        if text.is_empty() {
+            continue
+        }
+        let has_term = if query_terms.is_empty() {
+            true
+        } else {
+            let text_lower = to_ascii_lower(text)
+            for term in query_terms {
+                if text_lower.contains(term) {
+                    break true
+                }
+            } else {
+                false
+            }
+        }
+        if !has_term {
+            continue
+        }
+        if text == query {
+            continue
+        }
+        parsed.push(ExpandedQuery {
+            kind: move kind,
+            query: move text,
+            line: idx + 1,
+        })
+    }
+
+    let deduped = unique_expansions(parsed.view_of())
+    if !deduped.is_empty() {
+        return deduped
+    }
+
+    // Fallback matches @tobilu/qmd expandQueryOnContext + store.js filtering (text !== query leaves hyde).
+    let fallback: Vec<ExpandedQuery> = [
+        ExpandedQuery { kind: "hyde", query: "Information about $query", line: 1 },
+    ]
+    fallback
+}

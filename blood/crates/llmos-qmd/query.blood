@@ -340,8 +340,15 @@ priv fn truncate_utf16(s: str, max_units: u64) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
-/// Mirrors qmd 2.9.0 `extractSnippet(body, query, maxLen, chunkPos)`.
-pub fn extract_snippet(body: str, query: str, max_len: u64, chunk_pos: Option<u64>) -> SnippetResult {
+/// Mirrors qmd 2.9.0 `extractSnippet(body, query, maxLen, chunkPos, chunkLen, intent)`.
+pub fn extract_snippet_scored(
+    body: str,
+    query: str,
+    intent_terms: [str],
+    intent_weight: f64,
+    max_len: u64,
+    chunk_pos: Option<u64>,
+) -> SnippetResult {
     let total_lines = count_newlines(body) + 1
     let search_body = body.clone()
     let line_offset: u64 = 0
@@ -373,6 +380,11 @@ pub fn extract_snippet(body: str, query: str, max_len: u64, chunk_pos: Option<u6
                 score += 1.0
             }
         }
+        for iterm in intent_terms {
+            if line_lower.contains(iterm) {
+                score += intent_weight
+            }
+        }
         if score > best_score {
             best_score = score
             best_line = idx
@@ -382,7 +394,7 @@ pub fn extract_snippet(body: str, query: str, max_len: u64, chunk_pos: Option<u6
     if chunk_pos is .Some(cp) {
         if best_score <= 0.0 {
             if cp == 0 {
-                return extract_snippet(body, query, max_len, .None)
+                return extract_snippet_scored(body, query, intent_terms, intent_weight, max_len, .None)
             }
             if cp > context_start {
                 let rel = cp - context_start
@@ -405,7 +417,7 @@ pub fn extract_snippet(body: str, query: str, max_len: u64, chunk_pos: Option<u6
 
     if chunk_pos is .Some(cp) {
         if cp > 0 && snippet_text.trim().is_empty() {
-            return extract_snippet(body, query, max_len, .None)
+            return extract_snippet_scored(body, query, intent_terms, intent_weight, max_len, .None)
         }
     }
 
@@ -428,6 +440,11 @@ pub fn extract_snippet(body: str, query: str, max_len: u64, chunk_pos: Option<u6
         line: line_offset + best_line + 1,
         snippet: "$header\n$final_text",
     }
+}
+
+/// Mirrors qmd 2.9.0 `extractSnippet(body, query, maxLen, chunkPos)`.
+pub fn extract_snippet(body: str, query: str, max_len: u64, chunk_pos: Option<u64>) -> SnippetResult {
+    extract_snippet_scored(body, query, [], 0.0, max_len, chunk_pos)
 }
 
 /// Computes the Euclidean (L2) norm of a Float32 vector using f64 accumulation.

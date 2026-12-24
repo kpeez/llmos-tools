@@ -1,0 +1,291 @@
+namespace llmos_service
+
+priv fn parse_u64_arg(args: [str], idx: u64, fallback: u64) -> u64 {
+    if idx < args.len() {
+        (try std.num.parse_u64(args[idx])).ok() ?? fallback
+    } else {
+        fallback
+    }
+}
+
+priv fn cmd_serve(args: [str], env: Map<str, str>) -> u8 needs { llmos_qmd.SqliteRaw, llmos_qmd.LlamaRaw, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, SvcSys } {
+    let idle_override: Option<u64> = .None
+    let embed_retry_ms: u64 = 5000
+    let embed_cols: Vec<str> = []
+
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--idle-ms" && i + 1 < args.len() {
+            idle_override = .Some(parse_u64_arg(args, i + 1, DEFAULT_IDLE_MS))
+            i += 2
+        } else if a == "--embed-retry-ms" && i + 1 < args.len() {
+            embed_retry_ms = parse_u64_arg(args, i + 1, 5000)
+            i += 2
+        } else if a == "--embed" && i + 1 < args.len() {
+            embed_cols.push(args[i + 1].clone())
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+
+    let res = try serve_qmd_service(env, idle_override, embed_retry_ms, embed_cols)
+    match res {
+        .Ok(_) => 0,
+        .Err(ServiceError.InUse { .. }) => {
+            // Matching cli/src/commands.ts: a concurrent starter that loses the race exits 0 cleanly.
+            0
+        }
+        .Err(ServiceError.Refused { code, message }) => {
+            std.sys.Stdio.eprintln("llmos-service refused ($code): $message")
+            1
+        }
+        .Err(ServiceError.Internal { message }) => {
+            std.sys.Stdio.eprintln("llmos-service error: $message")
+            1
+        }
+    }
+}
+
+priv fn cmd_status(env: Map<str, str>) -> u8 needs { std.sys.Stdio, std.os.Libc, std.sys.Clock } {
+    match service_status(env) {
+        .Some(st) => {
+            let line = "${std.json.encode(st)}\n"
+            let w = try std.sys.Stdio.write_out(line)
+            if w.is_ok() { 0 } else { 1 }
+        }
+        .None => {
+            let w = try std.sys.Stdio.write_out("{\"running\":false}\n")
+            if w.is_ok() { 0 } else { 1 }
+        }
+    }
+}
+
+priv fn cmd_search(args: [str], env: Map<str, str>) -> u8 needs { llmos_qmd.SqliteRaw, llmos_qmd.LlamaRaw, std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, SvcSys } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: llmos-service search <query> [--collection C] [--limit N] [--mode keyword|semantic|hybrid] [--no-rerank] [--start]")
+        return 1
+    }
+    let query = args[1]
+    let collection = SERVICE_COLLECTION_LLMOS
+    let limit: u64 = 10
+    let mode = llmos_qmd.SearchMode.Keyword
+    let rerank = true
+    let start = false
+
+    let i: u64 = 2
+    while i < args.len() {
+        let a = args[i]
+        if a == "--collection" && i + 1 < args.len() {
+            collection = args[i + 1].clone()
+            i += 2
+        } else if a == "--limit" && i + 1 < args.len() {
+            limit = parse_u64_arg(args, i + 1, 10)
+            i += 2
+        } else if a == "--mode" && i + 1 < args.len() {
+            if llmos_qmd.SearchMode.parse(args[i + 1]) is .Some(m) {
+                mode = m
+            }
+            i += 2
+        } else if a == "--no-rerank" {
+            rerank = false
+            i += 1
+        } else if a == "--start" {
+            start = true
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+
+    let opts = llmos_qmd.SearchOptions {
+        collection: collection.clone(),
+        limit,
+        mode,
+        rerank,
+    }
+    let via_res = try try_via_service_search(env, query, opts, start, .None)
+    match move via_res {
+        .Ok(ViaServiceOutcome.Answered { hits }) => {
+            let line = "${std.json.encode(hits)}\n"
+            let w = try std.sys.Stdio.write_out(line)
+            if w.is_ok() { 0 } else { 1 }
+        }
+        .Ok(ViaServiceOutcome.Fallback) => {
+            // Local fallback when service is down.
+            let loc = llmos_qmd.qmd_location(env)
+            let cache_dir = llmos_qmd.model_cache_dir(env)
+            let open_r = try llmos_qmd.QmdStore.open(loc, cache_dir, env, false)
+            match move open_r {
+                .Ok(store) => {
+                    defer store.close()
+                    let s_res = try store.search(query, opts)
+                    match move s_res {
+                        .Ok(hits) => {
+                            let line = "${std.json.encode(hits)}\n"
+                            let w = try std.sys.Stdio.write_out(line)
+                            if w.is_ok() { 0 } else { 1 }
+                        }
+                        .Err(_) => {
+                            std.sys.Stdio.eprintln("local search fallback failed")
+                            1
+                        }
+                    }
+                }
+                .Err(_) => {
+                    std.sys.Stdio.eprintln("no qmd index available for local fallback")
+                    1
+                }
+            }
+        }
+        .Err(llmos_qmd.QmdError.CollectionMissing { name }) => {
+            std.sys.Stdio.eprintln("collection missing: $name")
+            1
+        }
+        .Err(_) => {
+            std.sys.Stdio.eprintln("search error")
+            1
+        }
+    }
+}
+
+priv fn cmd_embed(args: [str], env: Map<str, str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Clock, SvcSys } {
+    let collection = SERVICE_COLLECTION_LLMOS
+    let start = false
+    let update = false
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--collection" && i + 1 < args.len() {
+            collection = args[i + 1].clone()
+            i += 2
+        } else if a == "--start" {
+            start = true
+            i += 1
+        } else if a == "--update" {
+            update = true
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    let outcome = request_vault_embed(env, collection, VaultEmbedOptions {
+        start,
+        update,
+        cli_path: .None,
+    })
+    let line = "{\"outcome\":\"${outcome.as_str()}\"}\n"
+    let w = try std.sys.Stdio.write_out(line)
+    if w.is_ok() { 0 } else { 1 }
+}
+
+priv fn cmd_hold_lock(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, SvcSys } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: llmos-service hold-lock <lock_path> [ready_file]")
+        return 1
+    }
+    let lock_path = args[1]
+    install_signals()
+    let lock_res = try StartLock.try_acquire(lock_path)
+    match move lock_res {
+        .Ok(.Some(held)) => {
+            defer held.release()
+            if args.len() >= 3 {
+                let wrote = try std.sys.write_text(args[2], "held")
+                let _ok = wrote.is_ok()
+            }
+            while !stop_requested() {
+                std.time.sleep(std.time.millis(25))
+            }
+            0
+        }
+        .Ok(.None) => 2,
+        .Err(_) => 1,
+    }
+}
+
+priv fn cmd_stale_sock(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, SvcSys } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: llmos-service stale-sock <sock_path> [ready_file]")
+        return 1
+    }
+    let sock_path = args[1]
+    install_signals()
+    let l_res = try std.os.unix_listen(sock_path, 8)
+    match move l_res {
+        .Ok(fd) => {
+            defer {
+                let c = try std.os.close(move fd)
+                let _ok = c.is_ok()
+            }
+            if args.len() >= 3 {
+                let wrote = try std.sys.write_text(args[2], "up")
+                let _ok = wrote.is_ok()
+            }
+            while !stop_requested() {
+                std.time.sleep(std.time.millis(25))
+            }
+            0
+        }
+        .Err(_) => 1,
+    }
+}
+
+priv fn cmd_selftest(args: [str]) -> u8 needs { llmos_qmd.SqliteRaw, llmos_qmd.LlamaRaw, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, SvcSys } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: llmos-service self-test <scratch_dir>")
+        return 1
+    }
+    let exe = current_exe_path()
+    if exe.is_empty() {
+        std.sys.Stdio.eprintln("failed resolving current executable path")
+        return 1
+    }
+    let r = try run_multiprocess_selftest(exe, args[1])
+    match r {
+        .Ok(_) => 0,
+        .Err(ServiceError.Internal { message }) => {
+            std.sys.Stdio.eprintln("self-test failed: $message")
+            1
+        }
+        .Err(ServiceError.Refused { code, message }) => {
+            std.sys.Stdio.eprintln("self-test refused ($code): $message")
+            1
+        }
+        .Err(ServiceError.InUse { message }) => {
+            std.sys.Stdio.eprintln("self-test in-use: $message")
+            1
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let args = std.os.args()
+    let env = read_host_service_env()
+    provide { llmos_qmd.SqliteRaw, llmos_qmd.LlamaRaw, std.os.Libc, SvcSys } {
+        if args.is_empty() {
+            std.sys.Stdio.eprintln("usage: llmos-service <serve|status|search|embed|self-test>")
+            return 1
+        }
+        let cmd = args[0]
+        if cmd == "serve" {
+            cmd_serve(args.view_of(), env)
+        } else if cmd == "status" {
+            cmd_status(env)
+        } else if cmd == "search" {
+            cmd_search(args.view_of(), env)
+        } else if cmd == "embed" {
+            cmd_embed(args.view_of(), env)
+        } else if cmd == "hold-lock" {
+            cmd_hold_lock(args.view_of())
+        } else if cmd == "stale-sock" {
+            cmd_stale_sock(args.view_of())
+        } else if cmd == "self-test" {
+            cmd_selftest(args.view_of())
+        } else {
+            std.sys.Stdio.eprintln("unknown command '$cmd'")
+            1
+        }
+    }
+}

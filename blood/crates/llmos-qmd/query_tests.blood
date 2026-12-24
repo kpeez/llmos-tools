@@ -77,3 +77,116 @@ test "rrf_fuse applies weights and top-rank bonuses" {
     assert std.f64.abs(fused[0].score - (2.0 / 62.0 + 1.0 / 61.0 + 0.05)) < 1e-9
     assert std.f64.abs(fused[1].score - (2.0 / 61.0 + 0.05)) < 1e-9
 }
+
+test "structured query parser, validator, and needs_model match cli/src/qmd.ts" {
+    // Plain single-line queries
+    assert parse_structured_query("zebrafish heater")?.is_none()
+    assert parse_structured_query("expand: zebrafish heater")?.is_none()
+    assert validate_search_query("zebrafish heater").is_none()
+    assert validate_search_query("expand: zebrafish heater").is_none()
+    assert !needs_model("zebrafish", SearchMode.Keyword, true)?
+    assert needs_model("zebrafish", SearchMode.Semantic, false)?
+    assert needs_model("zebrafish", SearchMode.Hybrid, false)?
+
+    // Structured multi-line queries
+    let .Some(sq) = parse_structured_query("lex: zebrafish\nvec: aquarium heater\nhyde: Tank temperature guide\nintent: fish care")? else {
+        assert false
+        return
+    }
+    assert sq.queries.len() == 3
+    assert sq.queries[0].kind == "lex"
+    assert sq.queries[0].query == "zebrafish"
+    assert sq.queries[1].kind == "vec"
+    assert sq.queries[2].kind == "hyde"
+    assert sq.intent == .Some("fish care")
+
+    // lex-only without rerank needs no model; with rerank needs model
+    assert !needs_model("lex: zebrafish", SearchMode.Keyword, false)?
+    assert needs_model("lex: zebrafish", SearchMode.Keyword, true)?
+    assert needs_model("vec: zebrafish", SearchMode.Keyword, false)?
+
+    // Validation rejections
+    assert validate_search_query("   ").is_some()
+    assert validate_search_query("plain\nmultiline").is_some()
+    assert validate_search_query("hello\u{0007}world").is_some()
+    assert validate_search_query("expand: a\nlex: b").is_some()
+    assert validate_search_query("expand:   ").is_some()
+    assert validate_search_query("intent: only intent").is_some()
+    assert validate_search_query("intent: a\nintent: b\nlex: c").is_some()
+    assert validate_search_query("lex:   ").is_some()
+    assert validate_lex_query("unmatched \"quote").is_some()
+    assert validate_lex_query("\"matched quote\"").is_none()
+    assert validate_semantic_query("real-time search").is_none()
+    assert validate_semantic_query("search -exclude").is_some()
+}
+
+test "YAML config parser, fingerprint, title extraction, chunking, and glob matching" {
+    let yaml = """
+global_context: "Personal vault"
+models:
+  embed: hf:ggml-org/embeddinggemma-2-GGUF/embeddinggemma-2-Q8_0.gguf
+  rerank: hf:ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF/qwen3-reranker-0.6b-q8_0.gguf
+collections:
+  llmos:
+    path: /tmp/vault
+    pattern: "**/*.md"
+    ignore:
+      - "**/archive/**"
+      - "drafts/*"
+  notes:
+    path: /tmp/notes
+    pattern: "*.md,*.txt"
+    includeByDefault: false
+"""
+    let cfg = parse_qmd_config_yaml(yaml)
+    assert cfg.global_context == .Some("Personal vault")
+    assert cfg.models.embed == "hf:ggml-org/embeddinggemma-2-GGUF/embeddinggemma-2-Q8_0.gguf"
+    assert cfg.models.rerank == "hf:ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF/qwen3-reranker-0.6b-q8_0.gguf"
+    assert cfg.collections.len() == 2
+    assert cfg.collections[0].name == "llmos"
+    assert cfg.collections[0].ignore.len() == 2
+    assert cfg.collections[1].name == "notes"
+    assert !cfg.collections[1].include_by_default
+
+    // Exact qmd 2.9.0 embedding fingerprint for embeddinggemma-2
+    assert embedding_fingerprint("hf:ggml-org/embeddinggemma-2-GGUF/embeddinggemma-2-Q8_0.gguf") == "e317f4"
+
+    // Title extraction
+    assert extract_title("# My Heading\nBody", "notes/a.md") == "My Heading"
+    assert extract_title("# Notes\n\n## Actual Topic\nBody", "notes/b.md") == "Actual Topic"
+    assert extract_title("No heading here", "folder/plain-name.md") == "plain-name"
+
+    // Markdown chunking respects headings and code fences
+    let big = std.bytes.Bytes.new()
+    big.push_str("# Part One\n\n")
+    for _ in 0u64..100 {
+        big.push_str("Alpha sentence for chunking. ")
+    }
+    big.push_str("\n# Part Two\n\n```code\n")
+    for _ in 0u64..60 {
+        big.push_str("line inside code fence\n")
+    }
+    big.push_str("```\n\nClosing paragraph.\n")
+    let big_str = std.text.from_utf8_lossy(big.view_of())
+    let chunks = chunk_document_markdown(big_str, 1800, 200, 400)
+    assert chunks.len() >= 2
+    assert chunks[0].pos == 0
+
+    // Glob masks and ignore filtering
+    let ignores: Vec<str> = ["**/archive/**"]
+    assert matches_collection_masks("notes/alpha.md", "**/*.md", ignores.view_of())
+    assert !matches_collection_masks("notes/archive/old.md", "**/*.md", ignores.view_of())
+    assert !matches_collection_masks(".obsidian/app.md", "**/*.md", ignores.view_of())
+    assert matches_collection_masks("doc.txt", "*.md,*.txt", ignores.view_of())
+    assert matches_collection_masks("a/b.org", "**/*.{md,org}", ignores.view_of())
+
+    // Intent snippet weighting uses INTENT_WEIGHT_SNIPPET (0.3) vs 1.0 for query terms:
+    // line 2 has 3 intent terms (0.9) < line 4 with 1 query term (1.0),
+    // while line 6 with 4 intent terms (1.2) > line 4 (1.0).
+    let body_a = "intro\nalpha beta gamma\nspacer\ntarget\n"
+    let sn_a = extract_snippet_with_intent(body_a, "target", 300, .None, .Some("alpha beta gamma"))
+    assert sn_a.line == 4
+    let body_b = "intro\ntarget\nspacer\nalpha beta gamma delta\n"
+    let sn_b = extract_snippet_with_intent(body_b, "target", 300, .None, .Some("alpha beta gamma delta"))
+    assert sn_b.line == 4
+}

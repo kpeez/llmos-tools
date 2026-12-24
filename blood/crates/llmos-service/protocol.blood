@@ -1,0 +1,426 @@
+namespace llmos_service
+
+/// JSON-RPC-like request identifier accepted by `cli/src/service.ts` (`number | string (<=100) | null`).
+pub enum RequestId {
+    Null,
+    Int { value: i64 },
+    Float { value: f64 },
+    Str { value: str },
+}
+
+/// Service status payload returned by the `status` method, matching `cli/src/service.ts` `ServiceStatus`.
+@derive(std.Json)
+pub struct ServiceStatus {
+    pub pid: u32
+    pub started_at: str
+    pub index: str
+    pub requests: u64
+    pub idle_stop_ms: u64
+    pub models: llmos_qmd.LoadedModels
+    pub embedding: bool
+}
+
+/// Validated `status` request params.
+pub struct StatusParams {
+    pub index: Option<str>
+}
+
+/// Validated `search` request params.
+pub struct SearchParams {
+    pub query: str
+    pub collection: str
+    pub limit: u64
+    pub mode: llmos_qmd.SearchMode
+    pub rerank: bool
+    pub index: Option<str>
+}
+
+/// Validated `embed` request params.
+pub struct EmbedParams {
+    pub collection: str
+    pub update: bool
+    pub index: Option<str>
+}
+
+/// Validated parsed request ready for dispatch.
+pub enum ParsedRequest {
+    Status { id: RequestId, params: StatusParams },
+    Search { id: RequestId, params: SearchParams },
+    Embed { id: RequestId, params: EmbedParams },
+    Unknown { id: RequestId, method: str },
+}
+
+/// Protocol parse/validation failure with preserved request id (if extractable).
+pub struct ProtocolFailure {
+    pub id: RequestId
+    pub code: str
+    pub message: str
+}
+
+/// Client-side reply enum matching `cli/src/service-rpc.ts` `Reply`.
+pub enum ClientReply {
+    Ok { result_json: str },
+    Error { code: str, message: str },
+    Down,
+    Failed { message: str },
+}
+
+priv fn write_request_id(mut w: std.json.Writer, id: RequestId) {
+    match id {
+        .Null => w.null(),
+        .Int { value } => w.i64(value),
+        .Float { value } => w.f64(value),
+        .Str { value } => w.str(value),
+    }
+}
+
+/// Encodes a successful NDJSON reply line (`{"id":...,"ok":true,"result":...}\n`).
+pub fn encode_ok_reply(id: RequestId, result_raw_json: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("id")
+    write_request_id(mut w, id)
+    w.field_bool("ok", true)
+    let raw_res = try w.field_raw("result", result_raw_json)
+    if raw_res.is_err() {
+        w.field_null("result")
+    }
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+/// Encodes an error NDJSON reply line (`{"id":...,"ok":false,"error":{"code":...,"message":...}}\n`).
+pub fn encode_error_reply(id: RequestId, code: str, message: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("id")
+    write_request_id(mut w, id)
+    w.field_bool("ok", false)
+    w.key("error")
+    w.begin_object()
+    w.field_str("code", code)
+    w.field_str("message", message)
+    w.end_object()
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn extract_loose_id(root: std.json.Value) -> RequestId {
+    let .Some(id_v) = root.get_view("id") else {
+        return RequestId.Null
+    }
+    if id_v.is_null() {
+        return RequestId.Null
+    }
+    if id_v.as_i64() is .Some(i) {
+        return RequestId.Int { value: i }
+    }
+    if id_v.as_f64() is .Some(f) {
+        return RequestId.Float { value: f }
+    }
+    if id_v.as_str() is .Some(s) {
+        return RequestId.Str { value: move s }
+    }
+    RequestId.Null
+}
+
+priv fn parse_strict_id(root: std.json.Value) -> Option<RequestId> {
+    let .Some(id_v) = root.get_view("id") else {
+        return .Some(RequestId.Null)
+    }
+    if id_v.is_null() {
+        return .Some(RequestId.Null)
+    }
+    if id_v.as_i64() is .Some(i) {
+        return .Some(RequestId.Int { value: i })
+    }
+    if id_v.as_f64() is .Some(f) {
+        return .Some(RequestId.Float { value: f })
+    }
+    if id_v.as_str() is .Some(s) {
+        if s.len() <= 100 {
+            return .Some(RequestId.Str { value: move s })
+        }
+        return .None
+    }
+    .None
+}
+
+priv fn parse_optional_index(obj: std.json.Value, mut matched: u64) -> Option<str> fails { ProtocolFailure } {
+    let .Some(idx_v) = obj.get_view("index") else {
+        return .None
+    }
+    matched += 1
+    let .Some(s) = idx_v.as_str() else {
+        fail ProtocolFailure { id: RequestId.Null, code: "bad_request", message: "index: expected string" }
+    }
+    if s.is_empty() || s.len() > 4096 {
+        fail ProtocolFailure { id: RequestId.Null, code: "bad_request", message: "index: must be 1..4096 bytes" }
+    }
+    .Some(move s)
+}
+
+priv fn clone_id(id: RequestId) -> RequestId {
+    match id {
+        .Null => RequestId.Null,
+        .Int { value } => RequestId.Int { value },
+        .Float { value } => RequestId.Float { value },
+        .Str { value } => RequestId.Str { value: value.clone() },
+    }
+}
+
+priv fn bad_req(id: RequestId, message: str) -> ProtocolFailure {
+    ProtocolFailure { id: clone_id(id), code: "bad_request", message: message.clone() }
+}
+
+priv fn check_no_extra_keys(obj: std.json.Value, matched: u64, id: RequestId, scope: str) fails { ProtocolFailure } {
+    if obj.len() != matched {
+        fail bad_req(id, "$scope: unrecognized key(s) in object")
+    }
+}
+
+priv fn parse_status_params(id: RequestId, params_opt: Option<std.json.Value>) -> StatusParams fails { ProtocolFailure } {
+    let .Some(obj) = params_opt else {
+        return StatusParams { index: .None }
+    }
+    if !obj.is_object() {
+        fail bad_req(id, "params: expected object")
+    }
+    let matched: u64 = 0
+    let idx = try { parse_optional_index(obj, mut matched)? } catch {
+        ProtocolFailure { code, message, .. } => fail ProtocolFailure { id: clone_id(id), code, message }
+    }
+    check_no_extra_keys(obj, matched, id, "params")?
+    StatusParams { index: idx }
+}
+
+priv fn parse_search_params(id: RequestId, params_opt: Option<std.json.Value>) -> SearchParams fails { ProtocolFailure } {
+    let .Some(obj) = params_opt else {
+        fail bad_req(id, "params: required for search")
+    }
+    if !obj.is_object() {
+        fail bad_req(id, "params: expected object")
+    }
+    let matched: u64 = 0
+
+    // query: string 1..2000 + validate_search_query
+    let .Some(q_v) = obj.get_view("query") else {
+        fail bad_req(id, "query: required")
+    }
+    matched += 1
+    let .Some(query) = q_v.as_str() else {
+        fail bad_req(id, "query: expected string")
+    }
+    if query.is_empty() || query.len() > 2000 {
+        fail bad_req(id, "query: must be 1..2000 bytes")
+    }
+    if llmos_qmd.validate_search_query(query) is .Some(qerr) {
+        fail bad_req(id, "query: $qerr")
+    }
+
+    // collection: enum SERVICE_COLLECTIONS ("llmos")
+    let .Some(c_v) = obj.get_view("collection") else {
+        fail bad_req(id, "collection: required")
+    }
+    matched += 1
+    let .Some(collection) = c_v.as_str() else {
+        fail bad_req(id, "collection: expected string")
+    }
+    if !is_allowed_collection(collection) {
+        fail bad_req(id, "collection: must be 'llmos'")
+    }
+
+    // limit: strict integer 1..200
+    let .Some(l_v) = obj.get_view("limit") else {
+        fail bad_req(id, "limit: required")
+    }
+    matched += 1
+    let .Some(limit_i) = l_v.as_i64() else {
+        fail bad_req(id, "limit: expected integer")
+    }
+    if limit_i < 1 || limit_i > 200 {
+        fail bad_req(id, "limit: must be between 1 and 200")
+    }
+    let limit = limit_i.to_u64()
+
+    // mode: "keyword" | "semantic" | "hybrid"
+    let .Some(m_v) = obj.get_view("mode") else {
+        fail bad_req(id, "mode: required")
+    }
+    matched += 1
+    let .Some(mode_s) = m_v.as_str() else {
+        fail bad_req(id, "mode: expected string")
+    }
+    let .Some(mode) = llmos_qmd.SearchMode.parse(mode_s) else {
+        fail bad_req(id, "mode: must be keyword, semantic, or hybrid")
+    }
+
+    // rerank?: boolean (defaults to true)
+    let rerank = true
+    if obj.get_view("rerank") is .Some(r_v) {
+        matched += 1
+        let .Some(rb) = r_v.as_bool() else {
+            fail bad_req(id, "rerank: expected boolean")
+        }
+        rerank = rb
+    }
+
+    // index?: string 1..4096
+    let idx = try { parse_optional_index(obj, mut matched)? } catch {
+        ProtocolFailure { code, message, .. } => fail ProtocolFailure { id: clone_id(id), code, message }
+    }
+
+    check_no_extra_keys(obj, matched, id, "params")?
+    SearchParams {
+        query,
+        collection,
+        limit,
+        mode,
+        rerank,
+        index: idx,
+    }
+}
+
+priv fn parse_embed_params(id: RequestId, params_opt: Option<std.json.Value>) -> EmbedParams fails { ProtocolFailure } {
+    let .Some(obj) = params_opt else {
+        fail bad_req(id, "params: required for embed")
+    }
+    if !obj.is_object() {
+        fail bad_req(id, "params: expected object")
+    }
+    let matched: u64 = 0
+
+    let .Some(c_v) = obj.get_view("collection") else {
+        fail bad_req(id, "collection: required")
+    }
+    matched += 1
+    let .Some(collection) = c_v.as_str() else {
+        fail bad_req(id, "collection: expected string")
+    }
+    if !is_allowed_collection(collection) {
+        fail bad_req(id, "collection: must be 'llmos'")
+    }
+
+    let update = false
+    if obj.get_view("update") is .Some(u_v) {
+        matched += 1
+        let .Some(ub) = u_v.as_bool() else {
+            fail bad_req(id, "update: expected boolean")
+        }
+        update = ub
+    }
+
+    let idx = try { parse_optional_index(obj, mut matched)? } catch {
+        ProtocolFailure { code, message, .. } => fail ProtocolFailure { id: clone_id(id), code, message }
+    }
+
+    check_no_extra_keys(obj, matched, id, "params")?
+    EmbedParams {
+        collection,
+        update,
+        index: idx,
+    }
+}
+
+/// Strictly parses and validates one NDJSON request line, matching `cli/src/service.ts`.
+pub fn parse_request_line(line: str) -> ParsedRequest fails { ProtocolFailure } {
+    if line.len() > MAX_LINE_BYTES {
+        fail bad_req(RequestId.Null, "request is longer than $MAX_LINE_BYTES bytes")
+    }
+    let root = try { std.json.Value.parse(line)? } catch {
+        std.json.Bad { .. } => fail bad_req(RequestId.Null, "request is not JSON")
+    }
+    if !root.is_object() {
+        fail bad_req(RequestId.Null, "(request): expected JSON object")
+    }
+    let loose_id = extract_loose_id(root)
+    let matched_top: u64 = 0
+
+    let id = match parse_strict_id(root) {
+        .Some(parsed_id) => {
+            if root.get_view("id").is_some() {
+                matched_top += 1
+            }
+            move parsed_id
+        }
+        .None => fail bad_req(loose_id, "id: expected number, string (<=100), or null"),
+    }
+
+    let .Some(method_v) = root.get_view("method") else {
+        fail bad_req(id, "method: required")
+    }
+    matched_top += 1
+    let .Some(method) = method_v.as_str() else {
+        fail bad_req(id, "method: expected string")
+    }
+    if method.len() > 40 {
+        fail bad_req(id, "method: exceeds 40 bytes")
+    }
+
+    let p_res = try root.get("params")
+    let params_opt: Option<std.json.Value> = match move p_res {
+        .Ok(pv) => {
+            matched_top += 1
+            if !pv.is_object() {
+                fail bad_req(id, "params: expected object")
+            }
+            .Some(move pv)
+        }
+        .Err(_) => .None,
+    }
+
+    check_no_extra_keys(root, matched_top, id, "(request)")?
+
+    if method == "status" {
+        let p = parse_status_params(id, params_opt)?
+        ParsedRequest.Status { id, params: p }
+    } else if method == "search" {
+        let p = parse_search_params(id, params_opt)?
+        ParsedRequest.Search { id, params: p }
+    } else if method == "embed" {
+        let p = parse_embed_params(id, params_opt)?
+        ParsedRequest.Embed { id, params: p }
+    } else {
+        ParsedRequest.Unknown { id, method }
+    }
+}
+
+/// Parses one NDJSON response line received from the service socket into `ClientReply`.
+pub fn parse_reply_line(line: str) -> ClientReply {
+    let val_opt: Option<std.json.Value> = try {
+        .Some(std.json.Value.parse(line)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(root) = val_opt else {
+        return ClientReply.Failed { message: "the answer is not JSON" }
+    }
+    let ok_flag = match root.get_view("ok") {
+        .Some(v) => v.as_bool() ?? false,
+        .None => false,
+    }
+    if ok_flag {
+        let res_json = match root.get_view("result") {
+            .Some(rv) => rv.encode(),
+            .None => "null",
+        }
+        return ClientReply.Ok { result_json: res_json }
+    }
+    let code = match root.get_view("error") {
+        .Some(ev) => match ev.get_view("code") {
+            .Some(cv) => cv.as_str() ?? "internal",
+            .None => "internal",
+        },
+        .None => "internal",
+    }
+    let message = match root.get_view("error") {
+        .Some(ev) => match ev.get_view("message") {
+            .Some(mv) => mv.as_str() ?? "the service failed",
+            .None => "the service failed",
+        },
+        .None => "the service failed",
+    }
+    ClientReply.Error { code, message }
+}

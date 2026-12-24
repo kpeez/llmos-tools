@@ -1,0 +1,1027 @@
+namespace llmos_service
+
+/// Errors raised by service startup or request dispatch.
+pub enum ServiceError {
+    InUse { message: str },
+    Refused { code: str, message: str },
+    Internal { message: str },
+}
+
+/// Result of one background embed attempt.
+@derive(Copy, Eq)
+pub enum EmbedAttempt {
+    Done,
+    Busy,
+    Failed,
+}
+
+/// Injectable backend seam so real daemon mode uses `llmos_qmd.QmdStore` while
+/// tests can inject recording / `EmbedLockBusy`-simulating stand-ins.
+pub service ServiceBackend {
+    fn search(
+        collection: str,
+        query: str,
+        limit: u64,
+        mode: llmos_qmd.SearchMode,
+        rerank: bool,
+    ) -> Vec<llmos_qmd.SearchHit> fails { ServiceError }
+    fn update(collection: str) fails { ServiceError }
+    fn embed_step(collection: str) -> EmbedAttempt fails { ServiceError }
+    fn loaded_models() -> llmos_qmd.LoadedModels
+    fn warm()
+}
+
+/// Linear handle to a bound Unix domain listening socket (`service.sock`).
+/// `close(move bs)` unlinks `socket_path` ONCE and closes the listening descriptor,
+/// upholding `NoLiveSocketDeleted`.
+pub linear struct BoundSocket {
+    pub raw_fd: i32
+    pub socket_path: str
+}
+
+/// Closes the listening socket cleanly (unlinks `service.sock` once, then closes fd).
+pub fn BoundSocket.close(move bs: BoundSocket) needs { std.os.Libc } {
+    let BoundSocket { raw_fd, socket_path } = move bs
+    std.os.unlink_quiet(socket_path)
+    let fd = std.os.from_raw(raw_fd)
+    let closed = try std.os.close(move fd)
+    let _close_ok = closed.is_ok()
+}
+
+/// Probes whether a live process is currently listening on Unix socket `path`.
+pub fn socket_live(path: str) -> bool needs { std.os.Libc } {
+    let conn = try std.os.unix_connect(path)
+    match move conn {
+        .Ok(fd) => {
+            let closed = try std.os.close(move fd)
+            let _close_ok = closed.is_ok()
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+/// Binds `paths.socket` under the exclusive POSIX `flock` start lock (`paths.lock`):
+/// 1. Ensures `paths.socket` <= `MAX_SOCKET_PATH` (100 bytes).
+/// 2. Creates `paths.dir` with mode `0700` and enforces `chmod(0700)`.
+/// 3. Holds `StartLock` while probing `socket_live`, unlinking any dead socket file,
+///    binding under `umask(0177)`, and applying `chmod(0600)`.
+/// 4. Releases `StartLock` immediately after bind (never unlinks `paths.lock`).
+pub fn bind_service_socket(paths: ServicePaths, lock_retries: u64) -> BoundSocket needs { std.sys.Fs, std.sys.Clock, std.os.Libc, SvcSys } fails { ServiceError } {
+    if paths.socket.len() > MAX_SOCKET_PATH {
+        fail ServiceError.Internal {
+            message: "the socket path is too long for a Unix socket: ${paths.socket}",
+        }
+    }
+    let mk_res = try std.sys.Fs.make_dir_all(paths.dir)
+    if mk_res is .Err(e) {
+        fail ServiceError.Internal {
+            message: "failed creating state dir ${paths.dir}: ${std.text.show(e.kind)}",
+        }
+    }
+    let _ch_dir = chmod_path(paths.dir, 448u32)
+
+    let lock = try { acquire_start_lock(paths.lock, lock_retries, 50)? } catch {
+        LockError.Refused { message, .. } => fail ServiceError.Internal { message },
+        LockError.Timeout { message, .. } => fail ServiceError.Internal { message },
+        LockError.Io { message, .. } => fail ServiceError.Internal { message },
+    }
+    defer lock.release()
+
+    if socket_live(paths.socket) {
+        fail ServiceError.InUse {
+            message: "a service already listens on ${paths.socket}",
+        }
+    }
+
+    // No process listens on a leftover socket file: safe to remove under StartLock.
+    std.os.unlink_quiet(paths.socket)
+
+    let prev_mask = set_umask(127u32) // 0o177 -> socket created 0600
+    let listen_res = try std.os.unix_listen(paths.socket, 64)
+    let _restored = set_umask(prev_mask)
+
+    let listener = match move listen_res {
+        .Ok(fd) => move fd,
+        .Err(e) => fail ServiceError.Internal {
+            message: "unix_listen(${paths.socket}) failed: ${e.message()}",
+        },
+    }
+    let _ch_sock = chmod_path(paths.socket, 384u32) // 0o600
+    let nb = try std.os.set_nonblocking(listener)
+    if nb is .Err(e) {
+        std.os.unlink_quiet(paths.socket)
+        let c = try std.os.close(move listener)
+        let _closed = c.is_ok()
+        fail ServiceError.Internal { message: "set_nonblocking failed: ${e.message()}" }
+    }
+    BoundSocket { raw_fd: std.os.into_raw(move listener), socket_path: paths.socket.clone() }
+}
+
+/// Configuration for `serve_loop`.
+pub struct ServeConfig {
+    pub index_path: str
+    pub idle_ms: u64
+    pub embed_retry_ms: u64
+    pub embed_on_start: Vec<str>
+    pub warm_on_start: bool
+    pub max_embed_attempts: u64
+}
+
+priv struct ActiveEmbedJob {
+    collection: str
+    needs_update: bool
+    updated_done: bool
+    attempts: u64
+    next_try_ms: u64
+}
+
+priv struct ClientConn {
+    raw_fd: i32
+    buf: std.bytes.Bytes
+    closed: bool
+}
+
+priv struct ServiceState {
+    index_path: str
+    started_at: str
+    idle_ms: u64
+    embed_retry_ms: u64
+    max_embed_attempts: u64
+    requests: u64
+    pending_embeds: Map<str, bool>
+    active_embed: Option<ActiveEmbedJob>
+}
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1000000
+}
+
+priv fn service_busy(st: ServiceState) -> bool {
+    st.active_embed.is_some() || st.pending_embeds.len() > 0
+}
+
+priv fn queue_embed_job(mut st: ServiceState, collection: str, update: bool) {
+    let prior = st.pending_embeds.get_cloned(collection) ?? false
+    st.pending_embeds.insert(collection.clone(), prior || update)
+}
+
+priv fn check_index_match(st: ServiceState, requested: Option<str>) fails { ServiceError } {
+    if requested is .Some(req) {
+        if req != st.index_path {
+            fail ServiceError.Refused {
+                code: "index_mismatch",
+                message: "this service serves ${st.index_path}, not $req",
+            }
+        }
+    }
+}
+
+priv fn index_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn require_index_exists(st: ServiceState) needs { std.sys.Fs } fails { ServiceError } {
+    if !index_file_exists(st.index_path) {
+        fail ServiceError.Refused {
+            code: "no_index",
+            message: "no qmd index at ${st.index_path}",
+        }
+    }
+}
+
+@derive(std.Json, Copy)
+priv struct EmbedAccepted {
+    accepted: bool
+}
+
+priv fn dispatch_request(mut st: ServiceState, line: str) -> str needs { ServiceBackend, std.sys.Fs } {
+    let parsed = try parse_request_line(line)
+    let req = match move parsed {
+        .Ok(r) => move r,
+        .Err(f) => return encode_error_reply(f.id, f.code, f.message),
+    }
+
+    st.requests += 1
+    match move req {
+        .Status { id, params } => {
+            let chk = try check_index_match(st, params.index)
+            if chk is .Err(e) {
+                return match e {
+                    .Refused { code, message } => encode_error_reply(id, code, message),
+                    .InUse { message } => encode_error_reply(id, "internal", message),
+                    .Internal { message } => encode_error_reply(id, "internal", message),
+                }
+            }
+            let status = ServiceStatus {
+                pid: std.os.current_pid(),
+                started_at: st.started_at.clone(),
+                index: st.index_path.clone(),
+                requests: st.requests,
+                idle_stop_ms: st.idle_ms,
+                models: ServiceBackend.loaded_models(),
+                embedding: st.active_embed.is_some(),
+            }
+            encode_ok_reply(id, std.json.encode(status))
+        }
+        .Search { id, params } => {
+            let res = try {
+                check_index_match(st, params.index)?
+                require_index_exists(st)?
+                ServiceBackend.search(
+                    params.collection,
+                    params.query,
+                    params.limit,
+                    params.mode,
+                    params.rerank,
+                )?
+            }
+            match move res {
+                .Ok(hits) => encode_ok_reply(id, std.json.encode(hits)),
+                .Err(e) => match e {
+                    .Refused { code, message } => encode_error_reply(id, code, message),
+                    .InUse { message } => encode_error_reply(id, "internal", message),
+                    .Internal { message } => encode_error_reply(id, "internal", message),
+                },
+            }
+        }
+        .Embed { id, params } => {
+            let res = try {
+                check_index_match(st, params.index)?
+                require_index_exists(st)?
+            }
+            match res {
+                .Ok(_) => {
+                    queue_embed_job(mut st, params.collection, params.update)
+                    encode_ok_reply(id, std.json.encode(EmbedAccepted { accepted: true }))
+                }
+                .Err(e) => match e {
+                    .Refused { code, message } => encode_error_reply(id, code, message),
+                    .InUse { message } => encode_error_reply(id, "internal", message),
+                    .Internal { message } => encode_error_reply(id, "internal", message),
+                },
+            }
+        }
+        .Unknown { id, method } => {
+            encode_error_reply(id, "unknown_method", "unknown method '$method'")
+        }
+    }
+}
+
+priv fn step_background_embed(mut st: ServiceState, cur_ms: u64) needs { ServiceBackend, std.sys.Fs } {
+    if st.active_embed is .None {
+        let keys = st.pending_embeds.keys_view()
+        if keys.is_empty() {
+            return
+        }
+        let col = keys[0].clone()
+        let needs_upd = st.pending_embeds.remove(col) ?? false
+        st.active_embed = .Some(ActiveEmbedJob {
+            collection: move col,
+            needs_update: needs_upd,
+            updated_done: false,
+            attempts: 0,
+            next_try_ms: cur_ms,
+        })
+    }
+
+    let .Some(job) = st.active_embed else {
+        return
+    }
+    if cur_ms < job.next_try_ms {
+        return
+    }
+    if !index_file_exists(st.index_path) {
+        st.active_embed = .None
+        return
+    }
+
+    let col = job.collection.clone()
+    let needs_update = job.needs_update
+    let updated_done = job.updated_done
+    let attempts = job.attempts
+
+    if needs_update && !updated_done {
+        let upd_res = try ServiceBackend.update(col)
+        let _upd_ok = upd_res.is_ok()
+    }
+
+    let emb_res = try ServiceBackend.embed_step(col)
+    match emb_res {
+        .Ok(EmbedAttempt.Done) => {
+            st.active_embed = .None
+        }
+        .Ok(EmbedAttempt.Failed) => {
+            st.active_embed = .None
+        }
+        .Ok(EmbedAttempt.Busy) => {
+            let next_att = attempts + 1
+            if next_att >= st.max_embed_attempts {
+                st.active_embed = .None
+            } else {
+                st.active_embed = .Some(ActiveEmbedJob {
+                    collection: move col,
+                    needs_update,
+                    updated_done: true,
+                    attempts: next_att,
+                    next_try_ms: cur_ms + st.embed_retry_ms,
+                })
+            }
+        }
+        .Err(_) => {
+            st.active_embed = .None
+        }
+    }
+}
+
+priv fn find_newline(bytes: [u8]) -> Option<u64> {
+    for i in 0u64..bytes.len() {
+        if bytes[i] == '\n' {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn write_reply_fd(raw_fd: i32, reply: str) -> bool needs { std.os.Libc } {
+    let r = try std.os.write_raw_all(raw_fd, std.bytes.of_str(reply))
+    r.is_ok()
+}
+
+priv fn close_raw_fd(raw_fd: i32) needs { std.os.Libc } {
+    let fd = std.os.from_raw(raw_fd)
+    let r = try std.os.close(move fd)
+    let _ok = r.is_ok()
+}
+
+/// Runs the event loop on `bound` until idle timeout (deferred while embeds run)
+/// or SIGTERM/SIGINT (`stop_requested()`), then cleanly closes all clients and `bound`.
+pub fn serve_loop(
+    cfg: ServeConfig,
+    move bound: BoundSocket,
+) needs { ServiceBackend, std.sys.Fs, std.sys.Clock, std.os.Libc, SvcSys } {
+    defer bound.close()
+    install_signals()
+
+    let started_iso = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+    let st = ServiceState {
+        index_path: cfg.index_path.clone(),
+        started_at: move started_iso,
+        idle_ms: cfg.idle_ms,
+        embed_retry_ms: cfg.embed_retry_ms,
+        max_embed_attempts: if cfg.max_embed_attempts > 0 { cfg.max_embed_attempts } else { 24 },
+        requests: 0,
+        pending_embeds: Map.new(),
+        active_embed: .None,
+    }
+
+    if !cfg.embed_on_start.is_empty() {
+        for col in cfg.embed_on_start {
+            queue_embed_job(mut st, col, false)
+        }
+    } else if cfg.warm_on_start {
+        ServiceBackend.warm()
+    }
+
+    let listener_raw = bound.raw_fd
+    let clients: Vec<ClientConn> = []
+    let last_activity_ms = now_ms()
+    let read_chunk = std.bytes.Bytes.zeroed(4096)
+
+    while !stop_requested() {
+        let cur_ms = now_ms()
+        if service_busy(st) {
+            step_background_embed(mut st, cur_ms)
+            last_activity_ms = now_ms()
+        } else if cur_ms >= last_activity_ms && cur_ms - last_activity_ms >= st.idle_ms {
+            break
+        }
+
+        // Build poll array: slot 0 = listener, slots 1.. = active clients.
+        let poll_count = 1 + clients.len()
+        let pfds: Vec<i32> = Vec.with_capacity(poll_count)
+        let pevents: Vec<i16> = Vec.with_capacity(poll_count)
+        let prevents: Vec<i16> = Vec.with_capacity(poll_count)
+        pfds.push(listener_raw)
+        pevents.push(std.os.POLLIN)
+        prevents.push(0i16)
+        for c in clients {
+            pfds.push(c.raw_fd)
+            pevents.push(std.os.POLLIN)
+            prevents.push(0i16)
+        }
+
+        let wait_ms: i32 = if service_busy(st) { 20 } else { 50 }
+        let ready = poll_fds(pfds.view_of(), pevents.view_of(), mut prevents.view_of_mut(), wait_ms)
+        if stop_requested() {
+            break
+        }
+        if ready <= 0 {
+            continue
+        }
+
+        // Accept any pending client connections.
+        let existing_clients = clients.len()
+        if (prevents[0] & std.os.POLLIN) != 0i16 {
+            while true {
+                let lfd_tmp = std.os.from_raw(listener_raw)
+                let acc = try std.os.unix_accept(lfd_tmp)
+                let _kept_l = std.os.into_raw(move lfd_tmp)
+                match move acc {
+                    .Ok(cfd) => {
+                        let nb_ok = try std.os.set_nonblocking(cfd)
+                        if nb_ok.is_ok() {
+                            let raw_c = std.os.into_raw(move cfd)
+                            clients.push(ClientConn {
+                                raw_fd: raw_c,
+                                buf: std.bytes.Bytes.new(),
+                                closed: false,
+                            })
+                        } else {
+                            let cl = try std.os.close(move cfd)
+                            let _ok = cl.is_ok()
+                        }
+                    }
+                    .Err(_) => break,
+                }
+            }
+        }
+
+        // Service readable clients (only those present in `prevents`).
+        let any_closed = false
+        for i in 0u64..existing_clients {
+            let rev = prevents[i + 1]
+            if rev == 0i16 {
+                continue
+            }
+            let cfd_tmp = std.os.from_raw(clients[i].raw_fd)
+            let read_res = try std.os.read(cfd_tmp, mut read_chunk.slice_mut(0, 4096))
+            let _kept_raw = std.os.into_raw(move cfd_tmp)
+
+            match read_res {
+                .Ok(n) => {
+                    if n == 0 {
+                        clients[i].closed = true
+                        any_closed = true
+                    } else {
+                        clients[i].buf.push_bytes(read_chunk.view_of()[0..n])
+                        // Drain all complete newline-delimited lines in order.
+                        while find_newline(clients[i].buf.view_of()) is .Some(nl) {
+                            let line_bytes = clients[i].buf.view_of()[0..nl]
+                            let line_str = std.text.from_utf8_lossy(line_bytes)
+                            let rest_len = clients[i].buf.len() - (nl + 1)
+                            let tail = std.bytes.Bytes.with_capacity(rest_len)
+                            if rest_len > 0 {
+                                tail.push_bytes(clients[i].buf.view_of()[nl + 1..clients[i].buf.len()])
+                            }
+                            clients[i].buf = move tail
+
+                            last_activity_ms = now_ms()
+                            let reply = if line_str.len() > MAX_LINE_BYTES {
+                                encode_error_reply(
+                                    RequestId.Null,
+                                    "bad_request",
+                                    "request is longer than $MAX_LINE_BYTES bytes",
+                                )
+                            } else {
+                                dispatch_request(mut st, line_str)
+                            }
+                            if !write_reply_fd(clients[i].raw_fd, reply) {
+                                clients[i].closed = true
+                                any_closed = true
+                                break
+                            }
+                            last_activity_ms = now_ms()
+                        }
+
+                        if !clients[i].closed && clients[i].buf.len() > MAX_LINE_BYTES {
+                            clients[i].buf.clear()
+                            let _sent = write_reply_fd(
+                                clients[i].raw_fd,
+                                encode_error_reply(
+                                    RequestId.Null,
+                                    "bad_request",
+                                    "request is longer than $MAX_LINE_BYTES bytes",
+                                ),
+                            )
+                            clients[i].closed = true
+                            any_closed = true
+                        }
+                    }
+                }
+                .Err(e) => {
+                    if e.code != std.os.EAGAIN && e.code != std.os.EINTR {
+                        clients[i].closed = true
+                        any_closed = true
+                    }
+                }
+            }
+        }
+
+        if any_closed {
+            let kept: Vec<ClientConn> = []
+            for i in 0u64..clients.len() {
+                if clients[i].closed {
+                    close_raw_fd(clients[i].raw_fd)
+                } else {
+                    let b = std.mem.take(mut clients[i].buf)
+                    kept.push(ClientConn {
+                        raw_fd: clients[i].raw_fd,
+                        buf: move b,
+                        closed: false,
+                    })
+                }
+            }
+            clients = move kept
+        }
+    }
+
+    for c in clients {
+        close_raw_fd(c.raw_fd)
+    }
+}
+
+/// Runs the production llmOS daemon backed by a real lazy `llmos_qmd.QmdStore`.
+pub fn serve_qmd_service(
+    env: Map<str, str>,
+    idle_ms_override: Option<u64>,
+    embed_retry_ms: u64,
+    embed_on_start: Vec<str>,
+) needs { llmos_qmd.SqliteRaw, llmos_qmd.LlamaRaw, std.sys.Fs, std.sys.Clock, std.os.Libc, SvcSys } fails { ServiceError } {
+    let paths = service_paths(env)
+    let bound = bind_service_socket(paths, 100)?
+    let loc = llmos_qmd.qmd_location(env)
+    let cache_dir = llmos_qmd.model_cache_dir(env)
+    let idle_ms = idle_ms_override ?? idle_limit_ms(env)
+    let warm_on_start = llmos_qmd.embedding_model_on_disk(cache_dir)
+
+    let cfg = ServeConfig {
+        index_path: loc.db_path.clone(),
+        idle_ms,
+        embed_retry_ms,
+        embed_on_start: embed_on_start.clone(),
+        warm_on_start,
+        max_embed_attempts: 24,
+    }
+
+    serve_qmd_with_store(cfg, move bound, loc, cache_dir, env)
+}
+
+priv fn map_qmd_err(move e: llmos_qmd.QmdError) -> ServiceError {
+    match move e {
+        .CollectionMissing { name } => ServiceError.Refused {
+            code: "collection_missing",
+            message: "qmd collection '$name' not found",
+        },
+        .Sqlite { message, .. } => ServiceError.Internal { message },
+        .NoVectorIndex { message } => ServiceError.Internal { message },
+        .Llama { message } => ServiceError.Internal { message },
+        .EmbedLockBusy { message } => ServiceError.Internal { message },
+        .InvalidInput { message } => ServiceError.Refused { code: "bad_request", message },
+    }
+}
+
+priv fn serve_qmd_with_store(
+    cfg: ServeConfig,
+    move bound: BoundSocket,
+    loc: llmos_qmd.QmdLocation,
+    cache_dir: str,
+    env: Map<str, str>,
+) needs { llmos_qmd.SqliteRaw, llmos_qmd.LlamaRaw, std.sys.Fs, std.sys.Clock, std.os.Libc, SvcSys } {
+    // Keep one warm QmdStore when the index exists; if no index exists yet, open on demand.
+    let opened_store: Option<llmos_qmd.QmdStore> = if index_file_exists(loc.db_path) {
+        let r = try llmos_qmd.QmdStore.open(loc, cache_dir, env, false)
+        match move r {
+            .Ok(s) => .Some(move s),
+            .Err(_) => .None,
+        }
+    } else {
+        .None
+    }
+    defer {
+        match move opened_store {
+            .Some(s) => s.close(),
+            .None => (),
+        }
+    }
+
+    // Single-threaded event loop: store operations execute directly without extra locks.
+    // Note: Blood layers capture immutable views; to mutate `opened_store` (lazy model load),
+    // we drive the loop directly with a dedicated `serve_loop_qmd` using `mut opened_store`.
+    serve_loop_qmd(cfg, move bound, loc, cache_dir, env, mut opened_store)
+}
+
+priv fn ensure_open_qmd(
+    mut store_opt: Option<llmos_qmd.QmdStore>,
+    loc: llmos_qmd.QmdLocation,
+    cache_dir: str,
+    env: Map<str, str>,
+) needs { llmos_qmd.SqliteRaw, llmos_qmd.LlamaRaw, std.sys.Fs } fails { ServiceError } {
+    if store_opt.is_some() {
+        return
+    }
+    if !index_file_exists(loc.db_path) {
+        fail ServiceError.Refused {
+            code: "no_index",
+            message: "no qmd index at ${loc.db_path}",
+        }
+    }
+    let opened = try { llmos_qmd.QmdStore.open(loc, cache_dir, env, false)? } catch {
+        llmos_qmd.QmdError.Sqlite { message, .. } => fail ServiceError.Internal { message },
+        llmos_qmd.QmdError.CollectionMissing { name } => fail ServiceError.Refused { code: "collection_missing", message: "qmd collection '$name' not found" },
+        llmos_qmd.QmdError.NoVectorIndex { message } => fail ServiceError.Internal { message },
+        llmos_qmd.QmdError.Llama { message } => fail ServiceError.Internal { message },
+        llmos_qmd.QmdError.EmbedLockBusy { message } => fail ServiceError.Internal { message },
+        llmos_qmd.QmdError.InvalidInput { message } => fail ServiceError.Refused { code: "bad_request", message },
+    }
+    let prev = std.mem.replace(mut store_opt, .Some(move opened))
+    match move prev {
+        .Some(old) => old.close(),
+        .None => (),
+    }
+}
+
+priv fn dispatch_qmd_request(
+    mut st: ServiceState,
+    mut store_opt: Option<llmos_qmd.QmdStore>,
+    loc: llmos_qmd.QmdLocation,
+    cache_dir: str,
+    env: Map<str, str>,
+    line: str,
+) -> str needs { llmos_qmd.SqliteRaw, llmos_qmd.LlamaRaw, std.sys.Fs, std.sys.Clock } {
+    let parsed = try parse_request_line(line)
+    let req = match move parsed {
+        .Ok(r) => move r,
+        .Err(f) => return encode_error_reply(f.id, f.code, f.message),
+    }
+
+    st.requests += 1
+    match move req {
+        .Status { id, params } => {
+            let chk = try check_index_match(st, params.index)
+            if chk is .Err(e) {
+                return match e {
+                    .Refused { code, message } => encode_error_reply(id, code, message),
+                    .InUse { message } => encode_error_reply(id, "internal", message),
+                    .Internal { message } => encode_error_reply(id, "internal", message),
+                }
+            }
+            let models = match store_opt {
+                .Some(s) => s.loaded_models(),
+                .None => llmos_qmd.LoadedModels { embed: false, rerank: false, generate: false },
+            }
+            let status = ServiceStatus {
+                pid: std.os.current_pid(),
+                started_at: st.started_at.clone(),
+                index: st.index_path.clone(),
+                requests: st.requests,
+                idle_stop_ms: st.idle_ms,
+                models,
+                embedding: st.active_embed.is_some(),
+            }
+            encode_ok_reply(id, std.json.encode(status))
+        }
+        .Search { id, params } => {
+            let chk = try {
+                check_index_match(st, params.index)?
+                ensure_open_qmd(mut store_opt, loc, cache_dir, env)?
+            }
+            if chk is .Err(e) {
+                return match e {
+                    .Refused { code, message } => encode_error_reply(id, code, message),
+                    .InUse { message } => encode_error_reply(id, "internal", message),
+                    .Internal { message } => encode_error_reply(id, "internal", message),
+                }
+            }
+            let taken = std.mem.replace(mut store_opt, .None)
+            match move taken {
+                .Some(s) => {
+                    let search_res = try s.search(params.query, llmos_qmd.SearchOptions {
+                        collection: params.collection,
+                        limit: params.limit,
+                        mode: params.mode,
+                        rerank: params.rerank,
+                    })
+                    let prev = std.mem.replace(mut store_opt, .Some(move s))
+                    match move prev {
+                        .Some(old) => old.close(),
+                        .None => (),
+                    }
+                    match move search_res {
+                        .Ok(hits) => encode_ok_reply(id, std.json.encode(hits)),
+                        .Err(e) => {
+                            let se = map_qmd_err(move e)
+                            match se {
+                                .Refused { code, message } => encode_error_reply(id, code, message),
+                                .InUse { message } => encode_error_reply(id, "internal", message),
+                                .Internal { message } => encode_error_reply(id, "internal", message),
+                            }
+                        }
+                    }
+                }
+                .None => encode_error_reply(id, "no_index", "no qmd index at ${st.index_path}"),
+            }
+        }
+        .Embed { id, params } => {
+            let chk = try {
+                check_index_match(st, params.index)?
+                ensure_open_qmd(mut store_opt, loc, cache_dir, env)?
+            }
+            match chk {
+                .Ok(_) => {
+                    queue_embed_job(mut st, params.collection, params.update)
+                    encode_ok_reply(id, std.json.encode(EmbedAccepted { accepted: true }))
+                }
+                .Err(e) => match e {
+                    .Refused { code, message } => encode_error_reply(id, code, message),
+                    .InUse { message } => encode_error_reply(id, "internal", message),
+                    .Internal { message } => encode_error_reply(id, "internal", message),
+                },
+            }
+        }
+        .Unknown { id, method } => {
+            encode_error_reply(id, "unknown_method", "unknown method '$method'")
+        }
+    }
+}
+
+priv fn step_qmd_embed(
+    mut st: ServiceState,
+    mut store_opt: Option<llmos_qmd.QmdStore>,
+    loc: llmos_qmd.QmdLocation,
+    cache_dir: str,
+    env: Map<str, str>,
+    cur_ms: u64,
+) needs { llmos_qmd.SqliteRaw, llmos_qmd.LlamaRaw, std.sys.Fs, std.sys.Clock } {
+    if st.active_embed is .None {
+        let keys = st.pending_embeds.keys_view()
+        if keys.is_empty() {
+            return
+        }
+        let col = keys[0].clone()
+        let needs_upd = st.pending_embeds.remove(col) ?? false
+        st.active_embed = .Some(ActiveEmbedJob {
+            collection: move col,
+            needs_update: needs_upd,
+            updated_done: false,
+            attempts: 0,
+            next_try_ms: cur_ms,
+        })
+    }
+
+    let .Some(job) = st.active_embed else {
+        return
+    }
+    if cur_ms < job.next_try_ms {
+        return
+    }
+    let open_res = try ensure_open_qmd(mut store_opt, loc, cache_dir, env)
+    if open_res.is_err() {
+        st.active_embed = .None
+        return
+    }
+
+    let col = job.collection.clone()
+    let needs_update = job.needs_update
+    let updated_done = job.updated_done
+    let attempts = job.attempts
+
+    let taken = std.mem.replace(mut store_opt, .None)
+    match move taken {
+        .Some(s) => {
+            if needs_update && !updated_done {
+                let u_res = try llmos_qmd.update_collection(s.db, col)
+                let _u_ok = u_res.is_ok()
+            }
+            let e_res = try llmos_qmd.embed_collection(mut s, col, false)
+            let prev = std.mem.replace(mut store_opt, .Some(move s))
+            match move prev {
+                .Some(old) => old.close(),
+                .None => (),
+            }
+            match e_res {
+                .Ok(_) => {
+                    st.active_embed = .None
+                }
+                .Err(llmos_qmd.QmdError.EmbedLockBusy { .. }) => {
+                    let next_att = attempts + 1
+                    if next_att >= st.max_embed_attempts {
+                        st.active_embed = .None
+                    } else {
+                        st.active_embed = .Some(ActiveEmbedJob {
+                            collection: move col,
+                            needs_update,
+                            updated_done: true,
+                            attempts: next_att,
+                            next_try_ms: cur_ms + st.embed_retry_ms,
+                        })
+                    }
+                }
+                .Err(_) => {
+                    st.active_embed = .None
+                }
+            }
+        }
+        .None => {
+            st.active_embed = .None
+        }
+    }
+}
+
+priv fn serve_loop_qmd(
+    cfg: ServeConfig,
+    move bound: BoundSocket,
+    loc: llmos_qmd.QmdLocation,
+    cache_dir: str,
+    env: Map<str, str>,
+    mut store_opt: Option<llmos_qmd.QmdStore>,
+) needs { llmos_qmd.SqliteRaw, llmos_qmd.LlamaRaw, std.sys.Fs, std.sys.Clock, std.os.Libc, SvcSys } {
+    defer bound.close()
+    install_signals()
+
+    let started_iso = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+    let st = ServiceState {
+        index_path: cfg.index_path.clone(),
+        started_at: move started_iso,
+        idle_ms: cfg.idle_ms,
+        embed_retry_ms: cfg.embed_retry_ms,
+        max_embed_attempts: if cfg.max_embed_attempts > 0 { cfg.max_embed_attempts } else { 24 },
+        requests: 0,
+        pending_embeds: Map.new(),
+        active_embed: .None,
+    }
+
+    if !cfg.embed_on_start.is_empty() {
+        for col in cfg.embed_on_start {
+            queue_embed_job(mut st, col, false)
+        }
+    } else if cfg.warm_on_start {
+        let taken = std.mem.replace(mut store_opt, .None)
+        match move taken {
+            .Some(s) => {
+                let _warmed = s.warm_embedder()
+                let prev = std.mem.replace(mut store_opt, .Some(move s))
+                match move prev {
+                    .Some(old) => old.close(),
+                    .None => (),
+                }
+            }
+            .None => (),
+        }
+    }
+
+    let listener_raw = bound.raw_fd
+    let clients: Vec<ClientConn> = []
+    let last_activity_ms = now_ms()
+    let read_chunk = std.bytes.Bytes.zeroed(4096)
+
+    while !stop_requested() {
+        let cur_ms = now_ms()
+        if service_busy(st) {
+            step_qmd_embed(mut st, mut store_opt, loc, cache_dir, env, cur_ms)
+            last_activity_ms = now_ms()
+        } else if cur_ms >= last_activity_ms && cur_ms - last_activity_ms >= st.idle_ms {
+            break
+        }
+
+        let poll_count = 1 + clients.len()
+        let pfds: Vec<i32> = Vec.with_capacity(poll_count)
+        let pevents: Vec<i16> = Vec.with_capacity(poll_count)
+        let prevents: Vec<i16> = Vec.with_capacity(poll_count)
+        pfds.push(listener_raw)
+        pevents.push(std.os.POLLIN)
+        prevents.push(0i16)
+        for c in clients {
+            pfds.push(c.raw_fd)
+            pevents.push(std.os.POLLIN)
+            prevents.push(0i16)
+        }
+
+        let wait_ms: i32 = if service_busy(st) { 20 } else { 50 }
+        let ready = poll_fds(pfds.view_of(), pevents.view_of(), mut prevents.view_of_mut(), wait_ms)
+        if stop_requested() {
+            break
+        }
+        if ready <= 0 {
+            continue
+        }
+
+        let existing_clients = clients.len()
+        if (prevents[0] & std.os.POLLIN) != 0i16 {
+            while true {
+                let lfd_tmp = std.os.from_raw(listener_raw)
+                let acc = try std.os.unix_accept(lfd_tmp)
+                let _kept_l = std.os.into_raw(move lfd_tmp)
+                match move acc {
+                    .Ok(cfd) => {
+                        let nb_ok = try std.os.set_nonblocking(cfd)
+                        if nb_ok.is_ok() {
+                            let raw_c = std.os.into_raw(move cfd)
+                            clients.push(ClientConn {
+                                raw_fd: raw_c,
+                                buf: std.bytes.Bytes.new(),
+                                closed: false,
+                            })
+                        } else {
+                            let cl = try std.os.close(move cfd)
+                            let _ok = cl.is_ok()
+                        }
+                    }
+                    .Err(_) => break,
+                }
+            }
+        }
+
+        let any_closed = false
+        for i in 0u64..existing_clients {
+            let rev = prevents[i + 1]
+            if rev == 0i16 {
+                continue
+            }
+            let cfd_tmp = std.os.from_raw(clients[i].raw_fd)
+            let read_res = try std.os.read(cfd_tmp, mut read_chunk.slice_mut(0, 4096))
+            let _kept_raw = std.os.into_raw(move cfd_tmp)
+
+            match read_res {
+                .Ok(n) => {
+                    if n == 0 {
+                        clients[i].closed = true
+                        any_closed = true
+                    } else {
+                        clients[i].buf.push_bytes(read_chunk.view_of()[0..n])
+                        while find_newline(clients[i].buf.view_of()) is .Some(nl) {
+                            let line_bytes = clients[i].buf.view_of()[0..nl]
+                            let line_str = std.text.from_utf8_lossy(line_bytes)
+                            let rest_len = clients[i].buf.len() - (nl + 1)
+                            let tail = std.bytes.Bytes.with_capacity(rest_len)
+                            if rest_len > 0 {
+                                tail.push_bytes(clients[i].buf.view_of()[nl + 1..clients[i].buf.len()])
+                            }
+                            clients[i].buf = move tail
+
+                            last_activity_ms = now_ms()
+                            let reply = if line_str.len() > MAX_LINE_BYTES {
+                                encode_error_reply(
+                                    RequestId.Null,
+                                    "bad_request",
+                                    "request is longer than $MAX_LINE_BYTES bytes",
+                                )
+                            } else {
+                                dispatch_qmd_request(mut st, mut store_opt, loc, cache_dir, env, line_str)
+                            }
+                            if !write_reply_fd(clients[i].raw_fd, reply) {
+                                clients[i].closed = true
+                                any_closed = true
+                                break
+                            }
+                            last_activity_ms = now_ms()
+                        }
+
+                        if !clients[i].closed && clients[i].buf.len() > MAX_LINE_BYTES {
+                            clients[i].buf.clear()
+                            let _sent = write_reply_fd(
+                                clients[i].raw_fd,
+                                encode_error_reply(
+                                    RequestId.Null,
+                                    "bad_request",
+                                    "request is longer than $MAX_LINE_BYTES bytes",
+                                ),
+                            )
+                            clients[i].closed = true
+                            any_closed = true
+                        }
+                    }
+                }
+                .Err(e) => {
+                    if e.code != std.os.EAGAIN && e.code != std.os.EINTR {
+                        clients[i].closed = true
+                        any_closed = true
+                    }
+                }
+            }
+        }
+
+        if any_closed {
+            let kept: Vec<ClientConn> = []
+            for i in 0u64..clients.len() {
+                if clients[i].closed {
+                    close_raw_fd(clients[i].raw_fd)
+                } else {
+                    let b = std.mem.take(mut clients[i].buf)
+                    kept.push(ClientConn {
+                        raw_fd: clients[i].raw_fd,
+                        buf: move b,
+                        closed: false,
+                    })
+                }
+            }
+            clients = move kept
+        }
+    }
+
+    for c in clients {
+        close_raw_fd(c.raw_fd)
+    }
+}

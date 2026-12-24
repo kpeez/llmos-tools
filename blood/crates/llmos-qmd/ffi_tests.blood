@@ -285,3 +285,262 @@ test "libllama FFI loads embeddinggemma-2 GGUF read-only and produces determinis
         assert l2_norm(v_long.view_of()) > 10.0
     }
 }
+
+test "libllama FFI reranker matches qmd Qwen3-Reranker scores and expander generates typed variants" {
+    provide { std.sys.Host, LlamaRaw } {
+        let .Some(home) = std.sys.Env.var("HOME") else {
+            assert false
+            return
+        }
+        let rerank_path = "$home/.cache/qmd/models/hf_ggml-org_qwen3-reranker-0.6b-q8_0.gguf"
+        let expand_path = "$home/.cache/qmd/models/hf_tobil_qmd-query-expansion-1.7B-q4_k_m.gguf"
+        if !std.sys.Fs.exists(rerank_path)? || !std.sys.Fs.exists(expand_path)? {
+            assert true
+            return
+        }
+
+        let _ = llama_init("")?
+        defer llama_shutdown()
+
+        {
+            let rr = LlamaReranker.load(rerank_path, 4096, 999)?
+            defer rr.close()
+            let q = "how does daily digest work"
+            let s0 = rr.score(q, "The daily digest collects today's activity logs and summarizes them into daily/YYYY-MM-DD.md using markers.")?
+            let s1 = rr.score(q, "Zebrafish tank heaters should maintain a steady 28 degrees Celsius for larval development.")?
+            let s2 = rr.score(q, "SQLite WAL mode uses a shared-memory shm file and exclusive locks for concurrent writers.")?
+            // Reference @tobilu/qmd scores: 0.9993427, 0.0001741, 0.0001372.
+            assert std.f64.abs(s0 - 0.9993427) < 0.001
+            assert std.f64.abs(s1 - 0.0001741) < 0.001
+            assert std.f64.abs(s2 - 0.0001372) < 0.001
+        }
+
+        {
+            let ex = LlamaExpander.load(expand_path, 2048, 999)?
+            defer ex.close()
+            let raw = ex.expand_raw("daily digest markers", 256, 42)?
+            assert !raw.is_empty()
+            let parsed = parse_expansion_lines("daily digest markers", raw, true)
+            assert !parsed.is_empty()
+            assert parsed[0].kind == "lex" || parsed[0].kind == "vec" || parsed[0].kind == "hyde"
+        }
+    }
+}
+
+test "end-to-end scratch vault update, embed, search modes, embed lock contention, and maintenance" {
+    provide { std.sys.Host, SqliteRaw, LlamaRaw } {
+        let .Some(home) = std.sys.Env.var("HOME") else {
+            assert false
+            return
+        }
+        let cache_dir = "$home/.cache/qmd/models"
+        let embed_gguf = "$cache_dir/hf_ggml-org_embeddinggemma-2-Q8_0.gguf"
+        if !std.sys.Fs.exists(embed_gguf)? {
+            assert true
+            return
+        }
+
+        let dir = std.r#test.TempDir.with_prefix("llmos_qmd_e2e_")?
+        defer std.r#test.TempDir.close(move dir)?
+        let vault_dir = dir.join("vault")?
+        let notes_dir = dir.join("vault/notes")?
+        let cfg_dir = dir.join("cfg")?
+        std.sys.Fs.make_dir_all(notes_dir)?
+        std.sys.Fs.make_dir_all(cfg_dir)?
+
+        std.sys.write_text(
+            dir.join("vault/notes/tank.md")?,
+            "# Zebrafish Heater\n\nThe zebrafish tank needs a steady 28C heater for larval development.\n",
+        )?
+        std.sys.write_text(
+            dir.join("vault/notes/digest.md")?,
+            "# Daily Digest\n\nThe daily digest collects activity logs and summarizes them using markers.\n",
+        )?
+        std.sys.write_text(
+            dir.join("vault/notes/ephemeral.md")?,
+            "# Ephemeral\n\nTemporary note that will be deleted before cleanup.\n",
+        )?
+
+        let db_path = dir.join("index.sqlite")?
+        let yml_path = dir.join("cfg/index.yml")?
+        let yml = """
+models:
+  embed: hf:ggml-org/embeddinggemma-2-GGUF/embeddinggemma-2-Q8_0.gguf
+  rerank: hf:ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF/qwen3-reranker-0.6b-q8_0.gguf
+  generate: hf:tobil/qmd-query-expansion-1.7B-gguf/qmd-query-expansion-1.7B-q4_k_m.gguf
+collections:
+  llmos:
+    path: $vault_dir
+    pattern: "**/*.md"
+"""
+        std.sys.write_text(yml_path, yml)?
+
+        let env: Map<str, str> = Map.new()
+        env.insert("HOME", home.clone())
+        env.insert("INDEX_PATH", db_path.clone())
+        env.insert("QMD_CONFIG_DIR", cfg_dir.clone())
+
+        let loc = qmd_location(env)
+        assert loc.db_path == db_path
+        assert loc.config_path == .Some(yml_path.clone())
+
+        // 1. Open with sync_config=true and run full reindex (update + embed + maintenance).
+        {
+            let store = QmdStore.open(loc, cache_dir, env, true)?
+            defer store.close()
+
+            let res = reindex_collection(mut store, "llmos", true)?
+            assert res.update.indexed == 3
+            assert res.update.removed == 0
+            let .Some(emb_sum) = res.embed else {
+                assert false
+                return
+            }
+            assert emb_sum.docs_processed == 3
+            assert emb_sum.chunks_embedded == 3
+            assert emb_sum.errors == 0
+            assert store.loaded_models().embed
+
+            // Keyword search
+            let kw = store.search("zebrafish", SearchOptions {
+                collection: "llmos",
+                limit: 5,
+                mode: SearchMode.Keyword,
+                rerank: false,
+            })?
+            assert kw.len() == 1
+            assert kw[0].path == "notes/tank.md"
+
+            // Semantic search
+            let sem = store.search("aquarium temperature for fish larvae", SearchOptions {
+                collection: "llmos",
+                limit: 5,
+                mode: SearchMode.Semantic,
+                rerank: false,
+            })?
+            assert !sem.is_empty()
+            assert sem[0].path == "notes/tank.md"
+
+            // Structured search (lex + vec + intent, with rerank: false)
+            let st_hits = store.search(
+                "lex: digest\nvec: summarizing daily activity logs\nintent: daily workflow",
+                SearchOptions {
+                    collection: "llmos",
+                    limit: 5,
+                    mode: SearchMode.Hybrid,
+                    rerank: false,
+                },
+            )?
+            assert !st_hits.is_empty()
+            assert st_hits[0].path == "notes/digest.md"
+
+            // Hybrid search with rerank enabled (if reranker GGUF cached)
+            if std.sys.Fs.exists("$cache_dir/hf_ggml-org_qwen3-reranker-0.6b-q8_0.gguf")? {
+                let hyb = store.search(
+                    "lex: digest\nvec: summarizing daily activity logs",
+                    SearchOptions {
+                        collection: "llmos",
+                        limit: 5,
+                        mode: SearchMode.Hybrid,
+                        rerank: true,
+                    },
+                )?
+                assert !hyb.is_empty()
+                assert hyb[0].path == "notes/digest.md"
+                assert store.loaded_models().rerank
+            }
+
+            // EmbedLock contention: holding sidecar lock causes embed_collection to fail EmbedLockBusy.
+            let held = EmbedLock.acquire(db_path)?
+            let busy_res = try embed_collection(mut store, "llmos", false)
+            held.release()
+            match busy_res {
+                .Err(QmdError.EmbedLockBusy { .. }) => assert true,
+                .Err(_) => assert false,
+                .Ok(_) => assert false,
+            }
+
+            // Delete ephemeral.md -> update deactivates it -> maintenance cleans inactive doc + orphan vector + orphan content.
+            std.sys.Fs.remove(dir.join("vault/notes/ephemeral.md")?)?
+            let upd2 = update_collection(store.db, "llmos")?
+            assert upd2.removed == 1
+            let clean = run_maintenance(store.db)?
+            assert clean.orphaned_vectors >= 1
+            assert clean.inactive_docs == 1
+            assert clean.orphaned_content >= 1
+        }
+
+        // 2. Verify sync_config=false honors YAML models override WITHOUT mutating store_collections.
+        let yml2 = """
+models:
+  embed: hf:ggml-org/embeddinggemma-2-GGUF/embeddinggemma-2-Q8_0.gguf
+collections:
+  completely_different:
+    path: $vault_dir
+"""
+        std.sys.write_text(yml_path, yml2)?
+        let ro_store = QmdStore.open(loc, cache_dir, env, false)?
+        defer ro_store.close()
+        assert ro_store.models.embed == "hf:ggml-org/embeddinggemma-2-GGUF/embeddinggemma-2-Q8_0.gguf"
+        let cols_after = list_collections(ro_store.db)?
+        assert cols_after.len() == 1
+        assert cols_after[0] == "llmos"
+    }
+}
+
+test "expand_query and hybrid search do not poison llm_cache when expander model is missing" {
+    provide { std.sys.Host, SqliteRaw, LlamaRaw } {
+        let dir = std.r#test.TempDir.with_prefix("llmos_qmd_nocache_")?
+        defer std.r#test.TempDir.close(move dir)?
+        let vault_dir = dir.join("vault")?
+        let cfg_dir = dir.join("cfg")?
+        std.sys.Fs.make_dir_all(dir.join("vault/notes")?)?
+        std.sys.Fs.make_dir_all(cfg_dir)?
+        std.sys.write_text(
+            dir.join("vault/notes/digest.md")?,
+            "# Daily Digest\n\nSummarizes daily activity logs and morning journal entries.\n",
+        )?
+
+        let db_path = dir.join("index.sqlite")?
+        let yml_path = dir.join("cfg/index.yml")?
+        let yml = """
+models:
+  generate: /nonexistent/missing-expander.gguf
+collections:
+  llmos:
+    path: $vault_dir
+    pattern: "**/*.md"
+"""
+        std.sys.write_text(yml_path, yml)?
+
+        let env: Map<str, str> = Map.new()
+        env.insert("INDEX_PATH", db_path.clone())
+        env.insert("QMD_CONFIG_DIR", cfg_dir.clone())
+        let loc = qmd_location(env)
+
+        let store = QmdStore.open(loc, dir.join("empty-models")?, env, true)?
+        defer store.close()
+
+        let upd = update_collection(store.db, "llmos")?
+        assert upd.indexed == 1
+
+        // Direct expand_query returns [] on missing expander and writes nothing to llm_cache.
+        let exp = store.expand_query("activity logs")
+        assert exp.is_empty()
+
+        // Hybrid search (rerank: false) still succeeds via FTS and leaves llm_cache completely empty.
+        let hits = store.search("activity logs", SearchOptions {
+            collection: "llmos",
+            limit: 5,
+            mode: SearchMode.Hybrid,
+            rerank: false,
+        })?
+        assert hits.len() == 1
+        assert hits[0].path == "notes/digest.md"
+
+        let cnt_stmt = store.db.prepare("SELECT COUNT(*) FROM llm_cache")?
+        defer cnt_stmt.finalize()
+        assert cnt_stmt.step()?
+        assert cnt_stmt.col_i64(0) == 0
+    }
+}

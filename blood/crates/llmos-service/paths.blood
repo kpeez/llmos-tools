@@ -1,0 +1,101 @@
+namespace llmos_service
+
+/// Allowed collection served by the llmOS service (matches `SERVICE_COLLECTIONS`).
+pub const SERVICE_COLLECTION_LLMOS: str = "llmos"
+/// Unix socket path byte limit fitting `sockaddr_un` (104 bytes on macOS).
+pub const MAX_SOCKET_PATH: u64 = 100
+/// Default idle shutdown timeout (30 minutes, matching `cli/src/service.ts`).
+pub const DEFAULT_IDLE_MS: u64 = 1800000
+/// Maximum single newline-delimited JSON request size (16 KiB).
+pub const MAX_LINE_BYTES: u64 = 16384
+
+/// Filesystem paths owned by one host's llmOS service.
+pub struct ServicePaths {
+    pub dir: str
+    pub socket: str
+    pub lock: str
+}
+
+priv fn env_get(env: Map<str, str>, key: str) -> Option<str> {
+    match env.get_view(key) {
+        .Some(v) => if v.is_empty() { .None } else { .Some(v.to_owned()) },
+        .None => .None,
+    }
+}
+
+/// Resolves the llmOS state directory (`$XDG_STATE_HOME/llmos` when absolute,
+/// else `$HOME/.local/state/llmos`), matching `cli/src/heartbeat.ts` `stateDir`.
+pub fn state_dir(env: Map<str, str>) -> str {
+    let base = match env_get(env, "XDG_STATE_HOME") {
+        .Some(xdg) => {
+            if xdg.starts_with("/") {
+                move xdg
+            } else {
+                let home = env_get(env, "HOME") ?? "/"
+                std.path.join(std.path.join(home, ".local"), "state")
+            }
+        }
+        .None => {
+            let home = env_get(env, "HOME") ?? "/"
+            std.path.join(std.path.join(home, ".local"), "state")
+        }
+    }
+    std.path.join(base, "llmos")
+}
+
+/// Resolves `{ dir, socket, lock }` paths for the llmOS service.
+pub fn service_paths(env: Map<str, str>) -> ServicePaths {
+    let dir = state_dir(env)
+    ServicePaths {
+        socket: std.path.join(dir, "service.sock"),
+        lock: std.path.join(dir, "service.lock"),
+        dir,
+    }
+}
+
+/// Returns true when `LLMOS_SERVICE=off` disables the daemon for clients.
+pub fn service_disabled(env: Map<str, str>) -> bool {
+    match env.get_view("LLMOS_SERVICE") {
+        .Some(v) => v.to_owned() == "off",
+        .None => false,
+    }
+}
+
+/// Parses `LLMOS_SERVICE_IDLE_MS` (positive integer ms), falling back to `DEFAULT_IDLE_MS` (30 min).
+pub fn idle_limit_ms(env: Map<str, str>) -> u64 {
+    let .Some(raw) = env_get(env, "LLMOS_SERVICE_IDLE_MS") else {
+        return DEFAULT_IDLE_MS
+    }
+    let parsed = (try std.num.parse_u64(raw.trim())).ok() ?? 0
+    if parsed > 0 { parsed } else { DEFAULT_IDLE_MS }
+}
+
+/// Returns true if `collection` is permitted by `SERVICE_COLLECTIONS`.
+pub fn is_allowed_collection(collection: str) -> bool {
+    collection == SERVICE_COLLECTION_LLMOS
+}
+
+/// Collects all host environment variables relevant to `llmos-service` and `llmos-qmd`.
+pub fn read_host_service_env() -> Map<str, str> needs { std.sys.Env } {
+    let keys: [str; 12] = [
+        "HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "INDEX_PATH",
+        "QMD_CONFIG_DIR",
+        "QMD_EMBED_MODEL",
+        "QMD_GENERATE_MODEL",
+        "QMD_RERANK_MODEL",
+        "LLMOS_SERVICE",
+        "LLMOS_SERVICE_IDLE_MS",
+        "LLMOS_SQLITE_VEC_PATH",
+    ]
+    let m: Map<str, str> = Map.new()
+    for k in keys {
+        if std.sys.Env.var(k) is .Some(v) {
+            m.insert(k.clone(), move v)
+        }
+    }
+    m
+}

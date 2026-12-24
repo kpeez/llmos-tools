@@ -1,0 +1,665 @@
+namespace llmos_qmd
+
+/// Chunking constants matching `@tobilu/qmd` 2.9.0 `store.js`.
+pub const CHUNK_SIZE_TOKENS: u64 = 900
+pub const CHUNK_OVERLAP_TOKENS: u64 = 135
+pub const CHUNK_WINDOW_TOKENS: u64 = 200
+pub const CHUNK_SIZE_CHARS: u64 = 3600
+pub const CHUNK_OVERLAP_CHARS: u64 = 540
+pub const CHUNK_WINDOW_CHARS: u64 = 800
+
+/// Computes the lowercase hex SHA-256 digest of `text`.
+pub fn sha256_hex(text: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(text))
+    let hex_chars: [u8; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    ]
+    let out = std.bytes.Bytes.with_capacity(64)
+    for b in digest {
+        let hi = (b >> 4).to_u64()
+        let lo = (b & 0x0Fu8).to_u64()
+        out.push_byte(hex_chars[hi])
+        out.push_byte(hex_chars[lo])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Computes qmd 2.9.0 `getEmbeddingFingerprint(model)` (first 6 hex chars for local models,
+/// full 64-char SHA-256 for `remote-openai:` models).
+pub fn embedding_fingerprint(model_uri: str) -> str {
+    let q_probe = format_query_for_embedding("__qmd_embedding_query_probe__", model_uri)
+    let d_probe = format_doc_for_embedding("__qmd_embedding_document_probe__", "__qmd_embedding_title_probe__", model_uri)
+    let sig = "model:$model_uri\nquery:$q_probe\ndoc:$d_probe\nchunk_tokens:$CHUNK_SIZE_TOKENS\nchunk_overlap_tokens:$CHUNK_OVERLAP_TOKENS"
+    let digest = sha256_hex(sig)
+    if model_uri.starts_with("remote-openai:") {
+        digest
+    } else if digest.len() >= 6 {
+        let v: view str = digest[0..6]
+        v.to_owned()
+    } else {
+        digest
+    }
+}
+
+/// Computes qmd 2.9.0 `getCacheKey(url, body)` = `sha256_hex(url + JSON.stringify(body))`.
+pub fn llm_cache_key(url: str, json_body: str) -> str {
+    sha256_hex("$url$json_body")
+}
+
+/// Extracts document title matching `@tobilu/qmd` 2.9.0 `extractTitle(content, filename)`.
+pub fn extract_title(content: str, filename: str) -> str {
+    let lower_name = to_ascii_lower(filename)
+    if lower_name.ends_with(".md") {
+        let lines = content.lines()
+        let first_heading = ""
+        let first_h2 = ""
+        for raw in lines {
+            let line = raw.replace("\r", "")
+            if line.starts_with("# ") && first_heading.is_empty() {
+                let v: view str = line[2..line.len()]
+                let t = v.trim()
+                if !t.is_empty() {
+                    first_heading = move t
+                }
+            } else if line.starts_with("## ") {
+                let v: view str = line[3..line.len()]
+                let t = v.trim()
+                if !t.is_empty() {
+                    if first_heading.is_empty() {
+                        first_heading = t.clone()
+                    }
+                    if first_h2.is_empty() {
+                        first_h2 = move t
+                    }
+                }
+            }
+        }
+        if !first_heading.is_empty() {
+            if (first_heading == "📝 Notes" || first_heading == "Notes") && !first_h2.is_empty() {
+                return first_h2
+            }
+            return first_heading
+        }
+    } else if lower_name.ends_with(".org") {
+        let lines = content.lines()
+        for raw in lines {
+            let line = raw.replace("\r", "")
+            let low = to_ascii_lower(line)
+            if low.starts_with("#+title:") {
+                let v: view str = line[8..line.len()]
+                let t = v.trim()
+                if !t.is_empty() {
+                    return t
+                }
+            }
+        }
+        for raw in lines {
+            let line = raw.replace("\r", "")
+            let i: u64 = 0
+            while i < line.len() && line.byte(i) == '*' {
+                i += 1
+            }
+            if i > 0 && i < line.len() && line.byte(i) == ' ' {
+                let v: view str = line[i + 1..line.len()]
+                let t = v.trim()
+                if !t.is_empty() {
+                    return t
+                }
+            }
+        }
+    }
+
+    // Fallback: filename stem without extension or leading directories.
+    let base = filename
+    let last_slash: Option<u64> = .None
+    for i in 0u64..base.len() {
+        if base.byte(i) == '/' {
+            last_slash = .Some(i)
+        }
+    }
+    let leaf = match last_slash {
+        .Some(idx) => {
+            let v: view str = base[idx + 1..base.len()]
+            v.to_owned()
+        }
+        .None => base.clone(),
+    }
+    let last_dot: Option<u64> = .None
+    for i in 0u64..leaf.len() {
+        if leaf.byte(i) == '.' {
+            last_dot = .Some(i)
+        }
+    }
+    match last_dot {
+        .Some(dot) => {
+            if dot > 0 {
+                let v: view str = leaf[0..dot]
+                v.to_owned()
+            } else {
+                leaf
+            }
+        }
+        .None => leaf,
+    }
+}
+
+/// One Markdown chunk with its starting byte offset in the source document.
+pub struct TextChunk {
+    pub text: str
+    pub pos: u64
+    pub tokens: u64
+}
+
+@derive(Copy)
+priv struct BreakPoint {
+    pos: u64
+    score: f64
+}
+
+@derive(Copy)
+priv struct FenceSpan {
+    start: u64
+    end: u64
+}
+
+priv fn is_hr_after_nl(bytes: [u8], pos: u64) -> bool {
+    let len = bytes.len()
+    let i = pos + 1
+    if i + 3 > len {
+        return false
+    }
+    let ch = bytes[i]
+    if ch != '-' && ch != '*' && ch != '_' {
+        return false
+    }
+    if bytes[i + 1] != ch || bytes[i + 2] != ch {
+        return false
+    }
+    let j = i + 3
+    while j < len && (bytes[j] == ' ' || bytes[j] == '\t' || bytes[j] == '\r') {
+        j += 1
+    }
+    j < len && bytes[j] == '\n'
+}
+
+priv fn is_numlist_after_nl(bytes: [u8], pos: u64) -> bool {
+    let len = bytes.len()
+    let i = pos + 1
+    let start = i
+    while i < len && bytes[i] >= '0' && bytes[i] <= '9' {
+        i += 1
+    }
+    i > start && i + 1 < len && bytes[i] == '.' && (bytes[i + 1] == ' ' || bytes[i + 1] == '\t')
+}
+
+priv fn scan_break_points(text: str) -> Vec<BreakPoint> {
+    let bytes = std.bytes.of_str(text)
+    let len = bytes.len()
+    let out: Vec<BreakPoint> = []
+
+    for i in 0u64..len {
+        if bytes[i] != '\n' {
+            continue
+        }
+        let best: f64 = 1.0
+        if i + 1 < len {
+            let next = bytes[i + 1]
+            if next == '#' {
+                let hashes: u64 = 0
+                while i + 1 + hashes < len && bytes[i + 1 + hashes] == '#' {
+                    hashes += 1
+                }
+                if hashes == 1 {
+                    best = 100.0
+                } else if hashes == 2 {
+                    best = 90.0
+                } else if hashes == 3 {
+                    best = 80.0
+                } else if hashes == 4 {
+                    best = 70.0
+                } else if hashes == 5 {
+                    best = 60.0
+                } else if hashes == 6 {
+                    best = 50.0
+                }
+            } else if next == '`' && i + 3 < len && bytes[i + 2] == '`' && bytes[i + 3] == '`' {
+                best = 80.0
+            } else if is_hr_after_nl(bytes, i) {
+                best = 60.0
+            } else if next == '\n' {
+                best = 20.0
+            } else if (next == '-' || next == '*') && i + 2 < len && (bytes[i + 2] == ' ' || bytes[i + 2] == '\t') {
+                best = 5.0
+            } else if is_numlist_after_nl(bytes, i) {
+                best = 5.0
+            }
+        }
+        out.push(BreakPoint { pos: i, score: best })
+    }
+    out
+}
+
+priv fn find_code_fences(text: str) -> Vec<FenceSpan> {
+    let bytes = std.bytes.of_str(text)
+    let len = bytes.len()
+    let regions: Vec<FenceSpan> = []
+    let in_fence = false
+    let fence_start: u64 = 0
+
+    for i in 0u64..len {
+        if bytes[i] == '\n' && i + 3 < len && bytes[i + 1] == '`' && bytes[i + 2] == '`' && bytes[i + 3] == '`' {
+            if !in_fence {
+                fence_start = i
+                in_fence = true
+            } else {
+                regions.push(FenceSpan { start: fence_start, end: i + 4 })
+                in_fence = false
+            }
+        }
+    }
+    if in_fence {
+        regions.push(FenceSpan { start: fence_start, end: len })
+    }
+    regions
+}
+
+priv fn is_inside_fence(pos: u64, fences: [FenceSpan]) -> bool {
+    for f in fences {
+        if pos > f.start && pos < f.end {
+            return true
+        }
+    }
+    false
+}
+
+priv fn find_best_cutoff(
+    bps: [BreakPoint],
+    target_pos: u64,
+    window_chars: u64,
+    fences: [FenceSpan],
+) -> u64 {
+    if window_chars == 0 {
+        return target_pos
+    }
+    let window_start = if target_pos > window_chars { target_pos - window_chars } else { 0 }
+    let best_score: f64 = -1.0
+    let best_pos = target_pos
+    let wf = window_chars.to_f64()
+
+    for bp in bps {
+        if bp.pos < window_start {
+            continue
+        }
+        if bp.pos > target_pos {
+            break
+        }
+        if is_inside_fence(bp.pos, fences) {
+            continue
+        }
+        let dist = (target_pos - bp.pos).to_f64()
+        let norm = dist / wf
+        let mult = 1.0 - (norm * norm) * 0.7
+        let final_score = bp.score * mult
+        if final_score > best_score {
+            best_score = final_score
+            best_pos = bp.pos
+        }
+    }
+    best_pos
+}
+
+priv fn safe_boundary(s: str, pos: u64, floor: u64) -> u64 {
+    if pos >= s.len() {
+        return s.len()
+    }
+    let b = s.floor_char_boundary(pos)
+    if b > floor {
+        return b
+    }
+    let nxt = pos + 1
+    while nxt < s.len() && !s.is_char_boundary(nxt) {
+        nxt += 1
+    }
+    nxt
+}
+
+/// Chunks Markdown text using qmd 2.9.0's scored heading/fence/paragraph break points
+/// and squared-distance decay (`0.7`), preserving UTF-8 character boundaries.
+pub fn chunk_document_markdown(
+    content: str,
+    max_chars: u64,
+    overlap_chars: u64,
+    window_chars: u64,
+) -> Vec<TextChunk> {
+    if content.len() <= max_chars || max_chars == 0 {
+        return [TextChunk { text: content.clone(), pos: 0, tokens: (content.len() + 3) / 4 }]
+    }
+    let bps = scan_break_points(content)
+    let fences = find_code_fences(content)
+    let chunks: Vec<TextChunk> = []
+    let pos: u64 = 0
+    let total = content.len()
+
+    while pos < total {
+        let target_end = if pos + max_chars < total { pos + max_chars } else { total }
+        let end_pos = target_end
+        if end_pos < total {
+            let cut = find_best_cutoff(bps.view_of(), target_end, window_chars, fences.view_of())
+            if cut > pos && cut <= target_end {
+                end_pos = cut
+            }
+        }
+        if end_pos <= pos {
+            end_pos = target_end
+        }
+        end_pos = safe_boundary(content, end_pos, pos)
+        let piece_v: view str = content[pos..end_pos]
+        let piece = piece_v.to_owned()
+        let est_toks = (piece.len() + 3) / 4
+        chunks.push(TextChunk { text: move piece, pos, tokens: est_toks })
+        if end_pos >= total {
+            break
+        }
+        let next_pos = if end_pos > overlap_chars { end_pos - overlap_chars } else { 0 }
+        if next_pos <= pos {
+            pos = end_pos
+        } else {
+            pos = safe_boundary(content, next_pos, pos)
+        }
+    }
+    chunks
+}
+
+priv fn push_chunk_within_token_limit(
+    emb: LlamaEmbedder,
+    text: str,
+    pos: u64,
+    max_tokens: u64,
+    overlap_chars: u64,
+    window_chars: u64,
+    depth: u64,
+    mut out: Vec<TextChunk>,
+) needs { LlamaRaw } {
+    let tok_count = emb.count_tokens(text)
+    if tok_count <= max_tokens || text.len() <= 1 || depth >= 8 {
+        if !text.is_empty() {
+            out.push(TextChunk { text: text.clone(), pos, tokens: tok_count })
+        }
+        return
+    }
+
+    let ratio = text.len().to_f64() / tok_count.to_f64()
+    let raw_max = (max_tokens.to_f64() * ratio * 0.95).to_i64()
+    let safe_max: u64 = if raw_max < 1 {
+        let half = text.len() / 2
+        if half < 1 { 1 } else { half }
+    } else {
+        let u = raw_max.to_u64()
+        if u >= text.len() { text.len() - 1 } else { u }
+    }
+    let raw_ov = ((overlap_chars.to_f64() * ratio) / 2.0).to_i64()
+    let next_ov: u64 = if safe_max <= 1 || raw_ov <= 0 {
+        0
+    } else {
+        let u = raw_ov.to_u64()
+        if u >= safe_max { safe_max - 1 } else { u }
+    }
+    let raw_win = ((window_chars.to_f64() * ratio) / 2.0).to_i64()
+    let next_win: u64 = if raw_win > 0 { raw_win.to_u64() } else { 0 }
+
+    let subs = chunk_document_markdown(text, safe_max, next_ov, next_win)
+    if subs.len() <= 1 || subs[0].text.len() >= text.len() {
+        let half = if text.len() / 2 > 0 { text.len() / 2 } else { 1 }
+        subs = chunk_document_markdown(text, half, 0, 0)
+    }
+    if subs.len() <= 1 || subs[0].text.len() >= text.len() {
+        out.push(TextChunk { text: text.clone(), pos, tokens: tok_count })
+        return
+    }
+    for sub in subs {
+        push_chunk_within_token_limit(
+            emb,
+            sub.text,
+            pos + sub.pos,
+            max_tokens,
+            next_ov,
+            next_win,
+            depth + 1,
+            mut out,
+        )
+    }
+}
+
+/// Token-aware Markdown chunker matching `@tobilu/qmd` 2.9.0 `chunkDocumentByTokensWithLlm`.
+pub fn chunk_document_by_tokens(
+    emb: LlamaEmbedder,
+    content: str,
+    max_tokens: u64,
+    overlap_tokens: u64,
+    window_tokens: u64,
+) -> Vec<TextChunk> needs { LlamaRaw } {
+    let max_chars = max_tokens * 3
+    let overlap_chars = overlap_tokens * 3
+    let window_chars = window_tokens * 3
+    let char_chunks = chunk_document_markdown(content, max_chars, overlap_chars, window_chars)
+    let results: Vec<TextChunk> = []
+    for ch in char_chunks {
+        push_chunk_within_token_limit(
+            emb,
+            ch.text,
+            ch.pos,
+            max_tokens,
+            overlap_chars,
+            window_chars,
+            0,
+            mut results,
+        )
+    }
+    results
+}
+
+/// Splits a comma-separated glob mask outside `{...}` and `[...]`, matching `store.js` `splitGlobMask`.
+pub fn split_glob_mask(mask: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let brace_depth: u64 = 0
+    let bracket_depth: u64 = 0
+    for b in std.bytes.of_str(mask) {
+        if b == '{' {
+            brace_depth += 1
+            cur.push_byte(b)
+        } else if b == '}' && brace_depth > 0 {
+            brace_depth -= 1
+            cur.push_byte(b)
+        } else if b == '[' {
+            bracket_depth += 1
+            cur.push_byte(b)
+        } else if b == ']' && bracket_depth > 0 {
+            bracket_depth -= 1
+            cur.push_byte(b)
+        } else if b == ',' && brace_depth == 0 && bracket_depth == 0 {
+            let seg = std.text.from_utf8_lossy(cur.view_of()).trim()
+            if !seg.is_empty() {
+                parts.push(move seg)
+            }
+            cur.clear()
+        } else {
+            cur.push_byte(b)
+        }
+    }
+    let tail = std.text.from_utf8_lossy(cur.view_of()).trim()
+    if !tail.is_empty() {
+        parts.push(move tail)
+    }
+    if parts.is_empty() {
+        [mask.clone()]
+    } else {
+        parts
+    }
+}
+
+priv fn expand_braces(pattern: str) -> Vec<str> {
+    let open: Option<u64> = .None
+    let close: Option<u64> = .None
+    let depth: u64 = 0
+    for i in 0u64..pattern.len() {
+        let b = pattern.byte(i)
+        if b == '{' {
+            if depth == 0 && open is .None {
+                open = .Some(i)
+            }
+            depth += 1
+        } else if b == '}' && depth > 0 {
+            depth -= 1
+            if depth == 0 && open is .Some(_) && close is .None {
+                close = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(oi) = open else {
+        return [pattern.clone()]
+    }
+    let .Some(ci) = close else {
+        return [pattern.clone()]
+    }
+    let pre_v: view str = pattern[0..oi]
+    let pre = pre_v.to_owned()
+    let mid_v: view str = pattern[oi + 1..ci]
+    let mid = mid_v.to_owned()
+    let suf_v: view str = pattern[ci + 1..pattern.len()]
+    let suf = suf_v.to_owned()
+
+    let alts = split_glob_mask(mid)
+    let out: Vec<str> = []
+    for alt in alts {
+        let combined = "$pre$alt$suf"
+        let sub = expand_braces(combined)
+        for s in sub {
+            out.push(s.clone())
+        }
+    }
+    out
+}
+
+priv fn glob_match_simple(pat: [u8], pi: u64, txt: [u8], ti: u64) -> bool {
+    let plen = pat.len()
+    let tlen = txt.len()
+    let p = pi
+    let t = ti
+    while p < plen {
+        if pat[p] == '*' {
+            // Check for `**` (matches across `/` boundaries).
+            if p + 1 < plen && pat[p + 1] == '*' {
+                let np = p + 2
+                if np < plen && pat[np] == '/' {
+                    np += 1
+                    // `**/` can match zero or more path segments.
+                    if glob_match_simple(pat, np, txt, t) {
+                        return true
+                    }
+                    let k = t
+                    while k < tlen {
+                        if txt[k] == '/' && glob_match_simple(pat, np, txt, k + 1) {
+                            return true
+                        }
+                        k += 1
+                    }
+                    return false
+                }
+                // Trailing or bare `**` matches any remaining characters.
+                if np >= plen {
+                    return true
+                }
+                let k = t
+                while k <= tlen {
+                    if glob_match_simple(pat, np, txt, k) {
+                        return true
+                    }
+                    k += 1
+                }
+                return false
+            }
+            // Single `*` matches zero or more non-`/` bytes.
+            let np = p + 1
+            let k = t
+            while k <= tlen {
+                if glob_match_simple(pat, np, txt, k) {
+                    return true
+                }
+                if k == tlen || txt[k] == '/' {
+                    break
+                }
+                k += 1
+            }
+            return false
+        } else if pat[p] == '?' {
+            if t >= tlen || txt[t] == '/' {
+                return false
+            }
+            p += 1
+            t += 1
+        } else {
+            if t >= tlen || pat[p] != txt[t] {
+                return false
+            }
+            p += 1
+            t += 1
+        }
+    }
+    t == tlen
+}
+
+/// Matches a relative POSIX path against a glob pattern supporting `**`, `*`, `?`, and `{a,b}`.
+pub fn glob_match(pattern: str, rel_path: str) -> bool {
+    let norm_path = rel_path.replace("\\", "/")
+    let trimmed_path = if norm_path.starts_with("/") {
+        let v: view str = norm_path[1..norm_path.len()]
+        v.to_owned()
+    } else {
+        norm_path
+    }
+    let norm_pat = pattern.replace("\\", "/")
+    let trimmed_pat = if norm_pat.starts_with("/") {
+        let v: view str = norm_pat[1..norm_pat.len()]
+        v.to_owned()
+    } else {
+        norm_pat
+    }
+    let expanded = expand_braces(trimmed_pat)
+    let txt = std.bytes.of_str(trimmed_path)
+    for pat in expanded {
+        if glob_match_simple(std.bytes.of_str(pat), 0, txt, 0) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns true if `rel_path` matches any comma/brace pattern in `mask`, has no hidden
+/// (`.`-prefixed) segments, and does not match default or collection `ignore` patterns.
+pub fn matches_collection_masks(rel_path: str, mask: str, ignore: [str]) -> bool {
+    let norm = rel_path.replace("\\", "/")
+    let segs = norm.split("/")
+    for seg in segs {
+        if seg.starts_with(".") {
+            return false
+        }
+        if seg == "node_modules" || seg == "vendor" || seg == "dist" || seg == "build" {
+            return false
+        }
+    }
+    for rule in ignore {
+        if glob_match(rule, norm) {
+            return false
+        }
+    }
+    let patterns = split_glob_mask(mask)
+    for pat in patterns {
+        if glob_match(pat, norm) {
+            return true
+        }
+    }
+    false
+}

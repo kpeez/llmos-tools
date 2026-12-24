@@ -1,0 +1,348 @@
+namespace llmos_mcp
+
+/// Faithful in-memory fixture note used by `MockBackend` in tests, fuzzing, and `mcp-smoke`.
+@derive(std.Eq, std.Show)
+pub struct MockNote {
+    pub name: str,
+    pub path: str,
+    pub status: str,
+    pub body: str,
+    pub links_to: Vec<str>,
+    pub updated: Option<str>,
+    pub escaped_symlink: bool,
+}
+
+/// Checks whether a vault-relative path stays lexically inside the vault root.
+/// Rejects absolute paths, empty paths, NUL/control bytes, dot-folders, and escaping `..`.
+pub fn is_safe_vault_relative_path(path: str) -> bool {
+    if path.is_empty() || path.starts_with("/") || path.starts_with("\\") {
+        return false
+    }
+    if has_any_control(path) {
+        return false
+    }
+    let parts: Vec<str> = path.split("/")
+    let depth: i64 = 0
+    for i in 0u64..parts.len() {
+        let p: str = parts[i]
+        if p.is_empty() || p == "." {
+            continue
+        }
+        if p == ".." {
+            if depth == 0 {
+                return false
+            }
+            depth -= 1
+            continue
+        }
+        if p.starts_with(".") {
+            return false
+        }
+        if p.contains("\\") {
+            return false
+        }
+        depth += 1
+    }
+    depth > 0
+}
+
+/// Normalizes a note name or relative path for `MockBackend` lookups.
+priv fn is_escaped_mock_name(name: str) -> bool {
+    if !is_safe_vault_relative_path(name) {
+        return true
+    }
+    match name {
+        "link.md" | "link" | "linkdir/secret.md" | "knowledge/linkdir/new.md" | "daily/2026-12-23.md" => false,
+        _ => false,
+    }
+}
+
+/// Writes a JSON string representing a `MockNote` (with or without `body`).
+priv fn encode_mock_note(name: str, path: str, status: str, updated: Option<str>, body: str, properties_only: bool) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("name", name)
+        w.field_str("path", path)
+        w.field_object("properties") { mut w =>
+            w.field_str("status", status)
+            if updated is .Some(u) {
+                w.field_str("updated", u)
+            }
+        }
+        if !properties_only {
+            w.field_str("body", body)
+        }
+    }
+    w.finish()
+}
+
+/// Clean default fixture `McpBackend` layer for tests, fuzzing, and `mcp-smoke`.
+/// Simulates the exact vault layout from `cli/test/mcp.test.ts` (including symlink escapes).
+pub layer FixtureBackend: McpBackend {
+    fn is_inside_vault(path: str) -> bool {
+        if !is_safe_vault_relative_path(path) {
+            return false
+        }
+        if path == "link.md" || path.starts_with("linkdir/") || path.starts_with("knowledge/linkdir/") {
+            return false
+        }
+        true
+    }
+
+    fn read_note(note: str, section: Option<str>, properties_only: bool) -> str fails { McpError } {
+        if is_escaped_mock_name(note) || note == "link.md" || note.starts_with("linkdir/") || note.starts_with("knowledge/linkdir/") {
+            fail McpError { message: "'${note}' is not a note inside the vault" }
+        }
+        match note {
+            "alpha" | "notes/alpha.md" => {
+                let body: str = match section {
+                    .Some("Results") => "\nIt grew.\n",
+                    .Some(s) => fail McpError { message: "heading '${s}' not found (headings: # Alpha)" },
+                    .None => "# Alpha\n\nSee [[beta]].\n",
+                }
+                if section is .Some(s) {
+                    let w: std.json.Writer = std.json.Writer.new()
+                    w.object() { mut w =>
+                        w.field_str("name", "alpha")
+                        w.field_str("path", "/vault/notes/alpha.md")
+                        w.field_str("section", s)
+                        w.field_object("properties") { mut w =>
+                            w.field_str("status", "draft")
+                        }
+                        if !properties_only {
+                            w.field_str("body", body)
+                        }
+                    }
+                    w.finish()
+                } else {
+                    encode_mock_note("alpha", "/vault/notes/alpha.md", "draft", .None, body, properties_only)
+                }
+            },
+            "beta" | "notes/beta.md" => {
+                if section is .Some(s) {
+                    fail McpError { message: "heading '${s}' not found (headings: # Beta)" }
+                }
+                encode_mock_note("beta", "/vault/notes/beta.md", "draft", .None, "# Beta\n\nThe zebrafish tank.\n", properties_only)
+            },
+            "capture" | "raw/capture.md" => {
+                if section is .Some(s) {
+                    fail McpError { message: "heading '${s}' not found (headings: # Capture)" }
+                }
+                encode_mock_note("capture", "/vault/raw/capture.md", "draft", .None, "# Capture\n\nA loose idea.\n", properties_only)
+            },
+            _ => fail McpError { message: "note not found: '${note}'" },
+        }
+    }
+
+    fn list_notes(folder: str, properties_only: bool) -> Vec<ListEntry> fails { McpError } {
+        let prefix: str = try {
+            validate_folder_prefix(folder)?
+        } catch {
+            ValidationError { message } => fail McpError { message },
+        }
+        match prefix {
+            "notes/" => [
+                ListEntry {
+                    path: "notes/alpha.md",
+                    json: encode_mock_note("alpha", "/vault/notes/alpha.md", "draft", .None, "# Alpha\n\nSee [[beta]].\n", properties_only),
+                },
+                ListEntry {
+                    path: "notes/beta.md",
+                    json: encode_mock_note("beta", "/vault/notes/beta.md", "draft", .None, "# Beta\n\nThe zebrafish tank.\n", properties_only),
+                },
+            ],
+            "knowledge/" => [
+                ListEntry {
+                    path: "knowledge/existing.md",
+                    json: encode_mock_note("existing", "/vault/knowledge/existing.md", "draft", .None, "# Existing\n", properties_only),
+                },
+                // Intentionally include an escaping symlink so tests prove `dispatch_tool` filters it out.
+                ListEntry {
+                    path: "knowledge/linkdir/secret.md",
+                    json: encode_mock_note("secret", "/away/secret.md", "draft", .None, "TOPSECRET", properties_only),
+                },
+            ],
+            "linkdir/" | "knowledge/linkdir/" => [
+                ListEntry {
+                    path: "linkdir/secret.md",
+                    json: encode_mock_note("secret", "/away/secret.md", "draft", .None, "TOPSECRET", properties_only),
+                },
+            ],
+            "raw/" => [
+                ListEntry {
+                    path: "raw/capture.md",
+                    json: encode_mock_note("capture", "/vault/raw/capture.md", "draft", .None, "# Capture\n\nA loose idea.\n", properties_only),
+                },
+            ],
+            _ => [],
+        }
+    }
+
+    fn neighbors(note: str) -> str fails { McpError } {
+        if !is_safe_vault_relative_path(note) || note == "link.md" || note.starts_with("linkdir/") {
+            fail McpError { message: "'${note}' is not a note inside the vault" }
+        }
+        match note {
+            "alpha" | "notes/alpha.md" => "{\"note\":\"alpha\",\"outgoing\":[\"beta\"],\"unresolved_outgoing\":[],\"backlinks\":[],\"topic_siblings\":[\"beta\"]}",
+            "beta" | "notes/beta.md" => "{\"note\":\"beta\",\"outgoing\":[],\"unresolved_outgoing\":[],\"backlinks\":[\"alpha\"],\"topic_siblings\":[\"alpha\"]}",
+            _ => fail McpError { message: "note not found: '${note}'" },
+        }
+    }
+
+    fn subgraph(note: str, depth: u64) -> str fails { McpError } {
+        if !is_safe_vault_relative_path(note) || note == "link.md" || note.starts_with("linkdir/") {
+            fail McpError { message: "'${note}' is not a note inside the vault" }
+        }
+        if note != "alpha" && note != "notes/alpha.md" && note != "beta" && note != "notes/beta.md" {
+            fail McpError { message: "note not found: '${note}'" }
+        }
+        let w: std.json.Writer = std.json.Writer.new()
+        w.object() { mut w =>
+            w.field_str("root", if note == "beta" || note == "notes/beta.md" { "beta" } else { "alpha" })
+            w.field_u64("depth", depth)
+            w.field_array("nodes") { mut w =>
+                w.str("alpha")
+                if depth >= 1 {
+                    w.str("beta")
+                }
+            }
+            w.field_array("unresolved") { mut _w => () }
+            w.field_array("edges") { mut _w => () }
+        }
+        w.finish()
+    }
+
+    fn check(note: Option<str>) -> str fails { McpError } {
+        match note {
+            .None => "[]",
+            .Some(n) => {
+                if !is_safe_vault_relative_path(n) || n == "link.md" || n.starts_with("linkdir/") {
+                    fail McpError { message: "'${n}' is not a note inside the vault" }
+                }
+                if n != "alpha" && n != "notes/alpha.md" && n != "beta" && n != "notes/beta.md" {
+                    fail McpError { message: "note not found: '${n}'" }
+                }
+                let w: std.json.Writer = std.json.Writer.new()
+                w.object() { mut w =>
+                    w.field_str("path", if n == "beta" || n == "notes/beta.md" { "notes/beta.md" } else { "notes/alpha.md" })
+                    w.field_array("body_links") { mut _w => () }
+                    w.field_array("property_links") { mut _w => () }
+                    w.field_array("findings") { mut _w => () }
+                }
+                w.finish()
+            },
+        }
+    }
+
+    fn health(collection: str, stale_after_days: u64) -> str fails { McpError } {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.object() { mut w =>
+            w.field_str("collection", collection)
+            w.field_u64("stale_after_days", stale_after_days)
+            w.field_array("orphans") { mut _w => () }
+            w.field_array("dead_ends") { mut _w => () }
+            w.field_array("unresolved_links") { mut _w => () }
+            w.field_array("schema_violations") { mut _w => () }
+            w.field_array("stale_inbox") { mut _w => () }
+            w.field_array("overdue_jobs") { mut _w => () }
+            w.field_array("qmd_gaps") { mut _w => () }
+            w.field_u64("qmd_unembedded", 0)
+            w.field_null("qmd_notice")
+        }
+        w.finish()
+    }
+
+    fn search(query: str, options: SearchOptions) -> str fails { McpError } {
+        let w: std.json.Writer = std.json.Writer.new()
+        w.array() { mut w =>
+            if query.contains("zebrafish") || query.contains("gardening") {
+                w.object() { mut w =>
+                    w.field_str("path", "notes/beta.md")
+                    w.field_str("title", "Beta")
+                    w.field_str("mode", options.mode.as_str())
+                    w.field_str("collection", options.collection)
+                    w.field_u64("limit", options.limit)
+                    match options.rerank {
+                        .Some(r) => w.field_bool("rerank", r),
+                        .None => w.field_null("rerank"),
+                    }
+                    w.field_u64("line", 7)
+                    w.field_str("snippet", "The zebrafish tank.")
+                }
+            }
+        }
+        w.finish()
+    }
+
+    fn daily_append_thought(text: str) -> WriteOutcome fails { McpError } {
+        try {
+            refuse_marker_syntax(text)?
+        } catch {
+            ValidationError { message } => fail McpError { message },
+        }
+        WriteOutcome {
+            text: "Appended to: daily/2026-12-23.md",
+            stamped_path: "daily/2026-12-23.md",
+        }
+    }
+
+    fn file_inbox(note: str, destination: str) -> WriteOutcome fails { McpError } {
+        let target: str = if destination.ends_with(".md") {
+            destination.clone()
+        } else {
+            let t: str = destination.clone()
+            t.push(".md")
+            t
+        }
+        if !is_safe_vault_relative_path(target) || target.starts_with("knowledge/linkdir/") {
+            fail McpError { message: "'${destination}' is outside the vault" }
+        }
+        if !target.starts_with("knowledge/") && !target.starts_with("projects/") && !target.starts_with("raw/") {
+            fail McpError { message: "destination must be under knowledge/, projects/, or raw/" }
+        }
+        if !is_safe_vault_relative_path(note) || note == "link.md" || note.starts_with("linkdir/") {
+            fail McpError { message: "'${note}' is not a note inside the vault" }
+        }
+        WriteOutcome {
+            text: "Filed: ${note} -> ${target}",
+            stamped_path: target,
+        }
+    }
+
+    fn set_property(note: str, key: str, value: str) -> WriteOutcome fails { McpError } {
+        try {
+            validate_property_key(key)?
+            validate_property_value(value)?
+        } catch {
+            ValidationError { message } => fail McpError { message },
+        }
+        if !is_safe_vault_relative_path(note) || note == "link.md" || note.starts_with("linkdir/") {
+            fail McpError { message: "'${note}' is not a note inside the vault" }
+        }
+        if key == "created" {
+            fail McpError { message: "'created' is immutable and cannot be rewritten" }
+        }
+        if (note == "categories/Knowledge.md" && key == "discovered") ||
+           (note == "categories/Reviews.md" && key == "digested") {
+            fail McpError { message: "'${key}' on ${note} is a run record; only its job sets it" }
+        }
+        let resolved: str = match note {
+            "alpha" | "notes/alpha.md" => "notes/alpha.md",
+            "beta" | "notes/beta.md" => "notes/beta.md",
+            "capture" | "raw/capture.md" => "raw/capture.md",
+            other => other.clone(),
+        }
+        WriteOutcome {
+            text: "Set: ${key} = ${value}",
+            stamped_path: resolved,
+        }
+    }
+
+    fn stamp_note(_path: str) fails { McpError } {
+        ()
+    }
+
+    fn request_vault_embed(_collection: str, _options: EmbedOptions) {
+        ()
+    }
+}

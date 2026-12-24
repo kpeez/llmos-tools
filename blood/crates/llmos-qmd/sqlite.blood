@@ -12,14 +12,16 @@ pub enum OpenMode {
     ReadOnly,
     ReadOnlyImmutable,
     ReadWrite,
+    LockFile,
 }
 
-/// Errors produced by SQLite, sqlite-vec, or libllama FFI calls.
+/// Errors produced by SQLite, sqlite-vec, libllama, or qmd query/index calls.
 pub enum QmdError {
     Sqlite { code: i32, message: str },
     CollectionMissing { name: str },
     NoVectorIndex { message: str },
     Llama { message: str },
+    EmbedLockBusy { message: str },
     InvalidInput { message: str },
 }
 
@@ -44,6 +46,7 @@ pub extern service SqliteRaw {
     fn bind_text(stmt: u64, idx: i32, data: [u8]) -> i32 = "llmos_sqlite_bind_text"
     fn bind_blob(stmt: u64, idx: i32, data: [u8]) -> i32 = "llmos_sqlite_bind_blob"
     fn bind_f32_blob(stmt: u64, idx: i32, data: [f32]) -> i32 = "llmos_sqlite_bind_f32_blob"
+    fn bind_null(stmt: u64, idx: i32) -> i32 = "llmos_sqlite_bind_null"
     fn step(stmt: u64) -> i32 = "llmos_sqlite_step"
     fn column_type(stmt: u64, col: i32) -> i32 = "llmos_sqlite_column_type"
     fn column_int64(stmt: u64, col: i32) -> i64 = "llmos_sqlite_column_int64"
@@ -110,6 +113,7 @@ pub fn QmdDb.open(path: str, mode: OpenMode) -> QmdDb needs { SqliteRaw } fails 
         .ReadOnly => 0,
         .ReadOnlyImmutable => 1,
         .ReadWrite => 2,
+        .LockFile => 3,
     }
     let init_rc = SqliteRaw.init()
     if init_rc != 0 {
@@ -126,7 +130,7 @@ pub fn QmdDb.open(path: str, mode: OpenMode) -> QmdDb needs { SqliteRaw } fails 
         fail sqlite_err_from_raw(open_rc)
     }
     let db = QmdDb { handle: db_handle, vec_loaded: false }
-    if mode != OpenMode.ReadWrite {
+    if mode == OpenMode.ReadOnly || mode == OpenMode.ReadOnlyImmutable {
         let res = try db.exec("PRAGMA query_only = ON;")
         match move res {
             .Ok(_) => ()
@@ -195,6 +199,16 @@ pub fn QmdDb.prepare(db: QmdDb, sql: str) -> Stmt needs { SqliteRaw } fails { Qm
     Stmt { handle: stmt_handle, db_handle: db.handle }
 }
 
+/// Returns rows modified by the most recent DML statement.
+pub fn QmdDb.changes(db: QmdDb) -> i32 needs { SqliteRaw } {
+    SqliteRaw.changes(db.handle)
+}
+
+/// Returns the rowid of the most recent INSERT statement.
+pub fn QmdDb.last_insert_rowid(db: QmdDb) -> i64 needs { SqliteRaw } {
+    SqliteRaw.last_insert_rowid(db.handle)
+}
+
 /// Finalizes and frees a prepared SQLite statement.
 pub fn Stmt.finalize(move stmt: Stmt) needs { SqliteRaw } {
     let Stmt { handle, db_handle: _ } = move stmt
@@ -245,6 +259,14 @@ pub fn Stmt.bind_blob(stmt: Stmt, idx: i32, data: [u8]) needs { SqliteRaw } fail
 /// Binds a Float32 slice directly as a little-endian SQLite BLOB for `sqlite-vec`.
 pub fn Stmt.bind_f32_vec(stmt: Stmt, idx: i32, vec: [f32]) needs { SqliteRaw } fails { QmdError } {
     let rc = SqliteRaw.bind_f32_blob(stmt.handle, idx, vec)
+    if rc != SQLITE_OK {
+        fail sqlite_err_from_db(stmt.db_handle, rc)
+    }
+}
+
+/// Binds SQL NULL to 1-based parameter `idx`.
+pub fn Stmt.bind_null(stmt: Stmt, idx: i32) needs { SqliteRaw } fails { QmdError } {
+    let rc = SqliteRaw.bind_null(stmt.handle, idx)
     if rc != SQLITE_OK {
         fail sqlite_err_from_db(stmt.db_handle, rc)
     }

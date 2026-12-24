@@ -433,9 +433,208 @@ priv fn cmd_probe(args: [str]) needs { SqliteRaw, LlamaRaw, std.sys.Stdio, std.s
     write_json_line(std.json.encode(report))?
 }
 
-priv fn dispatch(args: [str]) needs { SqliteRaw, LlamaRaw, std.sys.Stdio, std.sys.Clock } fails { QmdError, std.sys.IoError } {
+@derive(std.Json, Copy)
+priv struct RerankItem {
+    index: u64
+    score: f64
+}
+
+@derive(std.Json)
+priv struct RerankReport {
+    model_path: str
+    query: str
+    load_ms: f64
+    score_ms: f64
+    scores: Vec<RerankItem>
+}
+
+@derive(std.Json)
+priv struct ExpandReport {
+    model_path: str
+    query: str
+    load_ms: f64
+    expand_ms: f64
+    raw: str
+}
+
+priv fn cmd_rerank(args: [str]) needs { LlamaRaw, std.sys.Stdio, std.sys.Clock } fails { QmdError, std.sys.IoError } {
+    if args.len() < 4 {
+        fail QmdError.InvalidInput { message: "usage: llmos-qmd rerank <model_path> <query> <doc1> [doc2 ...]" }
+    }
+    let model_path = args[1]
+    let query = args[2]
+    let _ = llama_init("")?
+    defer llama_shutdown()
+
+    let t0 = std.sys.Clock.now()
+    let rr = LlamaReranker.load(model_path, 4096, 999)?
+    defer rr.close()
+    let t1 = std.sys.Clock.now()
+
+    let scores: Vec<RerankItem> = []
+    for i in 3u64..args.len() {
+        let s = rr.score(query, args[i])?
+        scores.push(RerankItem { index: i - 3, score: s })
+    }
+    let t2 = std.sys.Clock.now()
+    let report = RerankReport {
+        model_path: model_path.clone(),
+        query: query.clone(),
+        load_ms: elapsed_ms(t0, t1),
+        score_ms: elapsed_ms(t1, t2),
+        scores: move scores,
+    }
+    write_json_line(std.json.encode(report))?
+}
+
+priv fn cmd_expand(args: [str]) needs { LlamaRaw, std.sys.Stdio, std.sys.Clock } fails { QmdError, std.sys.IoError } {
+    if args.len() < 3 {
+        fail QmdError.InvalidInput { message: "usage: llmos-qmd expand <model_path> <query> [seed]" }
+    }
+    let model_path = args[1]
+    let query = args[2]
+    let seed_u64 = parse_u64_or(args, 3, 42)
+    let _ = llama_init("")?
+    defer llama_shutdown()
+
+    let t0 = std.sys.Clock.now()
+    let ex = LlamaExpander.load(model_path, 2048, 999)?
+    defer ex.close()
+    let t1 = std.sys.Clock.now()
+
+    let raw = ex.expand_raw(query, 600, seed_u64.to_u32())?
+    let t2 = std.sys.Clock.now()
+    let report = ExpandReport {
+        model_path: model_path.clone(),
+        query: query.clone(),
+        load_ms: elapsed_ms(t0, t1),
+        expand_ms: elapsed_ms(t1, t2),
+        raw,
+    }
+    write_json_line(std.json.encode(report))?
+}
+
+@derive(std.Json)
+priv struct SearchReport {
+    collection: str
+    mode: str
+    rerank: bool
+    needs_model: bool
+    loaded_models: LoadedModels
+    ms: f64
+    hits: Vec<SearchHit>
+}
+
+priv fn cmd_search(args: [str]) needs { SqliteRaw, LlamaRaw, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { QmdError, std.sys.IoError } {
+    if args.len() < 4 {
+        fail QmdError.InvalidInput { message: "usage: llmos-qmd search <db_path> <collection> <query> [--mode keyword|semantic|hybrid] [--limit N] [--no-rerank]" }
+    }
+    let db_path = args[1]
+    let collection = args[2]
+    let query = args[3]
+    if validate_search_query(query) is .Some(err) {
+        fail QmdError.InvalidInput { message: err }
+    }
+    let mode = SearchMode.Keyword
+    let limit: u64 = 10
+    let rerank = true
+    let i: u64 = 4
+    while i < args.len() {
+        let a = args[i]
+        if a == "--mode" && i + 1 < args.len() {
+            let .Some(m) = SearchMode.parse(args[i + 1]) else {
+                fail QmdError.InvalidInput { message: "unknown mode '${args[i + 1]}'" }
+            }
+            mode = m
+            i += 2
+        } else if a == "--limit" && i + 1 < args.len() {
+            limit = parse_u64_or(args, i + 1, 10)
+            i += 2
+        } else if a == "--no-rerank" {
+            rerank = false
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+
+    let env = read_host_qmd_env()
+    let loc = qmd_location(env)
+    let eff_loc = QmdLocation { db_path: db_path.clone(), config_path: loc.config_path }
+    let cache_dir = model_cache_dir(env)
+    let nm = needs_model(query, mode, rerank)?
+
+    let store = QmdStore.open(eff_loc, cache_dir, env, false)?
+    defer store.close()
+
+    let t0 = std.sys.Clock.now()
+    let hits = store.search(query, SearchOptions {
+        collection: collection.clone(),
+        limit,
+        mode,
+        rerank,
+    })?
+    let t1 = std.sys.Clock.now()
+
+    let report = SearchReport {
+        collection: collection.clone(),
+        mode: mode.as_str(),
+        rerank,
+        needs_model: nm,
+        loaded_models: store.loaded_models(),
+        ms: elapsed_ms(t0, t1),
+        hits: move hits,
+    }
+    write_json_line(std.json.encode(report))?
+}
+
+priv fn cmd_reindex(args: [str]) needs { SqliteRaw, LlamaRaw, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { QmdError, std.sys.IoError } {
+    if args.len() < 3 {
+        fail QmdError.InvalidInput { message: "usage: llmos-qmd reindex <db_path> <collection> [--no-embed] [--sync-config] [--warm]" }
+    }
+    let db_path = args[1]
+    let collection = args[2]
+    let do_embed = true
+    let sync_cfg = false
+    let do_warm = false
+    for i in 3u64..args.len() {
+        if args[i] == "--no-embed" {
+            do_embed = false
+        } else if args[i] == "--sync-config" {
+            sync_cfg = true
+        } else if args[i] == "--warm" {
+            do_warm = true
+        }
+    }
+    let env = read_host_qmd_env()
+    let loc = qmd_location(env)
+    let eff_loc = QmdLocation { db_path: db_path.clone(), config_path: loc.config_path }
+    let cache_dir = model_cache_dir(env)
+
+    let store = QmdStore.open(eff_loc, cache_dir, env, sync_cfg)?
+    defer store.close()
+    if do_warm {
+        let _ = store.warm_embedder()
+    }
+    let result = reindex_collection(mut store, collection, do_embed)?
+    write_json_line(std.json.encode(result))?
+}
+
+priv fn cmd_maintenance(args: [str]) needs { SqliteRaw, std.sys.Stdio } fails { QmdError, std.sys.IoError } {
+    if args.len() < 2 {
+        fail QmdError.InvalidInput { message: "usage: llmos-qmd maintenance <db_path>" }
+    }
+    let db = QmdDb.open(args[1], OpenMode.ReadWrite)?
+    defer db.close()
+    let vec_res = try db.load_vec("")
+    let _vec_loaded = vec_res.is_ok()
+    let summary = run_maintenance(db)?
+    write_json_line(std.json.encode(summary))?
+}
+
+priv fn dispatch(args: [str]) needs { SqliteRaw, LlamaRaw, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { QmdError, std.sys.IoError } {
     if args.is_empty() {
-        fail QmdError.InvalidInput { message: "usage: llmos-qmd <info|paths|lex|docvecs|embed|vec|probe> ..." }
+        fail QmdError.InvalidInput { message: "usage: llmos-qmd <info|paths|lex|docvecs|embed|vec|rerank|expand|search|reindex|maintenance|probe> ..." }
     }
     let cmd = args[0]
     if cmd == "info" {
@@ -450,6 +649,16 @@ priv fn dispatch(args: [str]) needs { SqliteRaw, LlamaRaw, std.sys.Stdio, std.sy
         cmd_embed(args)?
     } else if cmd == "vec" {
         cmd_vec(args)?
+    } else if cmd == "rerank" {
+        cmd_rerank(args)?
+    } else if cmd == "expand" {
+        cmd_expand(args)?
+    } else if cmd == "search" {
+        cmd_search(args)?
+    } else if cmd == "reindex" {
+        cmd_reindex(args)?
+    } else if cmd == "maintenance" {
+        cmd_maintenance(args)?
     } else if cmd == "probe" {
         cmd_probe(args)?
     } else {
@@ -457,7 +666,7 @@ priv fn dispatch(args: [str]) needs { SqliteRaw, LlamaRaw, std.sys.Stdio, std.sy
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
     let args = std.os.args()
     provide { SqliteRaw, LlamaRaw } {
         try {
@@ -478,6 +687,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
             }
             QmdError.Llama { message } => {
                 std.sys.Stdio.eprintln("llama error: $message")
+                1
+            }
+            QmdError.EmbedLockBusy { message } => {
+                std.sys.Stdio.eprintln("embed lock busy: $message")
                 1
             }
             QmdError.InvalidInput { message } => {

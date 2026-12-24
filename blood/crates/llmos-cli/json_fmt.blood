@@ -222,3 +222,90 @@ pub fn encode_health_report(h: llmos_vault.VaultHealth, qmd: llmos_vault.QmdSect
     w.end_object()
     w.finish()
 }
+
+/// Encode `SearchHit` matching `cli/src/qmd.ts` exact shape (`{ path, title, score, line, snippet }`).
+pub fn encode_search_hits(hits: [llmos_qmd.SearchHit]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for hit in hits {
+        w.begin_object()
+        w.field_str("path", hit.path)
+        w.field_str("title", hit.title)
+        w.field_f64("score", hit.score)
+        w.field_u64("line", hit.line)
+        w.field_str("snippet", hit.snippet)
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+/// Encode `ReindexResult` matching `cli/src/qmd.ts` exact camelCase shape.
+pub fn encode_reindex_result(res: llmos_qmd.ReindexResult) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("update")
+    w.begin_object()
+    w.field_u64("indexed", res.update.indexed)
+    w.field_u64("updated", res.update.updated)
+    w.field_u64("unchanged", res.update.unchanged)
+    w.field_u64("removed", res.update.removed)
+    w.field_u64("skipped", res.update.skipped)
+    w.end_object()
+    match res.embed {
+        .Some(e) => {
+            w.key("embed")
+            w.begin_object()
+            w.field_u64("docsProcessed", e.docs_processed)
+            w.field_u64("chunksEmbedded", e.chunks_embedded)
+            w.field_u64("errors", e.errors)
+            w.field_u64("durationMs", e.duration_ms)
+            w.end_object()
+        }
+        .None => w.field_null("embed")
+    }
+    match res.cleanup {
+        .Some(c) => {
+            w.key("cleanup")
+            w.begin_object()
+            w.field_u64("cacheCount", c.cache_count)
+            w.field_u64("orphanedVectors", c.orphaned_vectors)
+            w.field_u64("inactiveDocs", c.inactive_docs)
+            w.field_u64("orphanedContent", c.orphaned_content)
+            w.end_object()
+        }
+        .None => w.field_null("cleanup")
+    }
+    w.end_object()
+    w.finish()
+}
+
+/// Encode `service status` output matching `cli/src/commands.ts` (`running` + `socket` + fields).
+pub fn encode_service_status(status: Option<llmos_service.ServiceStatus>, socket: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    match status {
+        .None => {
+            w.field_bool("running", false)
+            w.field_str("socket", socket)
+        }
+        .Some(st) => {
+            w.field_bool("running", true)
+            w.field_str("socket", socket)
+            w.field_u64("pid", st.pid.to_u64())
+            w.field_str("started_at", st.started_at)
+            w.field_str("index", st.index)
+            w.field_u64("requests", st.requests)
+            w.field_u64("idle_stop_ms", st.idle_stop_ms)
+            w.key("models")
+            w.begin_object()
+            w.field_bool("embed", st.models.embed)
+            w.field_bool("rerank", st.models.rerank)
+            w.field_bool("generate", st.models.generate)
+            w.end_object()
+            w.field_bool("embedding", st.embedding)
+        }
+    }
+    w.end_object()
+    w.finish()
+}

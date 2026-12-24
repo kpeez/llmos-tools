@@ -1,0 +1,300 @@
+namespace llmos_mcp
+
+/// Exact `INSTRUCTIONS` string from `cli/src/mcp.ts` (1,066 chars <= Claude Code's 2,048-char limit).
+pub const INSTRUCTIONS: str = "Tools for the shared llmOS Obsidian vault (the vault in $$LLMOS_ROOT or ~/.config/llmos/config.json).\nPrefer them to the llmos command line: arguments need no shell quoting, and the vault model and search models stay loaded.\nRead: read (one note; section for one heading, properties_only for the frontmatter), list (the properties of every note under a folder), neighbors and subgraph (links), check (unlinked references and Markdown that renders wrongly), health (vault hygiene), search (qmd keyword by default; semantic: true for vector search; structured lex:/vec: lines to combine keyword and vector search without LLM query expansion; hybrid: true only when those miss).\nWrite: daily_append_thought (a paragraph under ## Thoughts in today's daily note), file_inbox (file an inbox note; needs the running Obsidian app), set_property (one frontmatter property). Write tools stamp updated themselves.\nBefore creating or materially editing a note, follow the vault's AGENTS.md and authoring.md. Paths are vault-relative; nothing outside the vault is read or written."
+
+/// Exact MCP `tools/list` annotations for one tool.
+@derive(Copy, std.Eq, std.Show)
+pub struct ToolAnnotations {
+    pub read_only_hint: bool,
+    pub destructive_hint: Option<bool>,
+    pub idempotent_hint: Option<bool>,
+    pub open_world_hint: bool,
+}
+
+/// Returns the annotations matching `cli/src/mcp.ts` for `name`.
+pub fn tool_annotations(name: str) -> Option<ToolAnnotations> {
+    match name {
+        "read" | "list" | "neighbors" | "subgraph" | "check" | "health" | "search" => .Some(
+            ToolAnnotations {
+                read_only_hint: true,
+                destructive_hint: .None,
+                idempotent_hint: .None,
+                open_world_hint: false,
+            }
+        ),
+        "daily_append_thought" | "file_inbox" => .Some(
+            ToolAnnotations {
+                read_only_hint: false,
+                destructive_hint: .Some(false),
+                idempotent_hint: .None,
+                open_world_hint: false,
+            }
+        ),
+        "set_property" => .Some(
+            ToolAnnotations {
+                read_only_hint: false,
+                destructive_hint: .Some(true),
+                idempotent_hint: .Some(true),
+                open_world_hint: false,
+            }
+        ),
+        _ => .None,
+    }
+}
+
+priv fn write_annotations(mut w: std.json.Writer, a: ToolAnnotations) {
+    w.field_object("annotations") { mut w =>
+        w.field_bool("readOnlyHint", a.read_only_hint)
+        if a.destructive_hint is .Some(d) {
+            w.field_bool("destructiveHint", d)
+        }
+        if a.idempotent_hint is .Some(idem) {
+            w.field_bool("idempotentHint", idem)
+        }
+        w.field_bool("openWorldHint", a.open_world_hint)
+    }
+}
+
+priv fn write_str_prop(mut w: std.json.Writer, name: str, min_len: u64, max_len: u64, desc: str) {
+    w.field_object(name) { mut w =>
+        w.field_str("type", "string")
+        if min_len > 0 {
+            w.field_u64("minLength", min_len)
+        }
+        w.field_u64("maxLength", max_len)
+        w.field_str("description", desc)
+    }
+}
+
+priv fn write_bool_prop(mut w: std.json.Writer, name: str, desc: str) {
+    w.field_object(name) { mut w =>
+        w.field_str("type", "boolean")
+        w.field_str("description", desc)
+    }
+}
+
+priv fn write_int_prop(mut w: std.json.Writer, name: str, min_v: u64, max_v: u64, desc: str) {
+    w.field_object(name) { mut w =>
+        w.field_str("type", "integer")
+        w.field_u64("minimum", min_v)
+        w.field_u64("maximum", max_v)
+        w.field_str("description", desc)
+    }
+}
+
+priv fn write_required(mut w: std.json.Writer, req: [str]) {
+    if req.is_empty() {
+        return
+    }
+    w.field_array("required") { mut w =>
+        for r in req {
+            w.str(r)
+        }
+    }
+}
+
+priv fn write_read_tool(mut w: std.json.Writer) {
+    w.object() { mut w =>
+        w.field_str("name", "read")
+        w.field_str("description", "Print one note's frontmatter and body as JSON.\n\nUse when an agent needs a note's current content or properties -- to\ninspect before editing, or to script a decision on a property value. Works\nwith Obsidian closed. --section prints only the text under one heading\n(its subsections included, the heading line left out) and adds a\n`section` key; a heading that is missing or named twice is an error that\nlists the note's headings. --properties-only leaves out the body.\nDo NOT use when you need every note in the vault -- use `list`, which walks\nthe vault once instead of resolving names one at a time.")
+        w.field_object("inputSchema") { mut w =>
+            w.field_str("type", "object")
+            w.field_object("properties") { mut w =>
+                write_str_prop(mut w, "note", 1, MAX_NOTE_LEN, "Note basename (wikilink-style) or vault-relative path.")
+                write_str_prop(mut w, "section", 1, MAX_SECTION_LEN, "Print only the body under this heading, matched as a [[note#heading]] link matches it.")
+                write_bool_prop(mut w, "properties_only", "Leave out the body: print only the name, path, and properties.")
+            }
+            write_required(mut w, ["note"])
+            w.field_bool("additionalProperties", false)
+        }
+        if tool_annotations("read") is .Some(a) {
+            write_annotations(mut w, a)
+        }
+    }
+}
+
+priv fn write_list_tool(mut w: std.json.Writer) {
+    w.object() { mut w =>
+        w.field_str("name", "list")
+        w.field_str("description", "Print every note in the vault with its frontmatter and body as JSON.\n\nUse when an agent needs to enumerate or scan notes -- e.g. finding\nevery note missing a property before scripting a bulk decision, or the\nstatus of every experiment in one project. --folder keeps the notes under\none vault-relative folder; --properties-only leaves out the bodies.\nDo NOT use when you already know which note you want -- use `read`.\n\nIn this server: folder is required and the bodies are left out unless properties_only is false, so one call reads the properties of a whole folder.")
+        w.field_object("inputSchema") { mut w =>
+            w.field_str("type", "object")
+            w.field_object("properties") { mut w =>
+                write_str_prop(mut w, "folder", 1, MAX_FOLDER_LEN, "Only the notes under this vault-relative folder, at any depth.")
+                write_bool_prop(mut w, "properties_only", "Leave out the body: print only the name, path, and properties. Default: true.")
+            }
+            write_required(mut w, ["folder"])
+            w.field_bool("additionalProperties", false)
+        }
+        if tool_annotations("list") is .Some(a) {
+            write_annotations(mut w, a)
+        }
+    }
+}
+
+priv fn write_neighbors_tool(mut w: std.json.Writer) {
+    w.object() { mut w =>
+        w.field_str("name", "neighbors")
+        w.field_str("description", "Print one note's outgoing links, backlinks, and shared-topic siblings.\n\nUse when an agent needs a note's local link neighborhood -- e.g. before\nediting a note, to see what already points at it or shares its topics.\nWorks with Obsidian closed; the graph is built fresh from disk.\nDo NOT use when you need more than one hop out -- use `subgraph`.")
+        w.field_object("inputSchema") { mut w =>
+            w.field_str("type", "object")
+            w.field_object("properties") { mut w =>
+                write_str_prop(mut w, "note", 1, MAX_NOTE_LEN, "Note basename (wikilink-style) or vault-relative path.")
+            }
+            write_required(mut w, ["note"])
+            w.field_bool("additionalProperties", false)
+        }
+        if tool_annotations("neighbors") is .Some(a) {
+            write_annotations(mut w, a)
+        }
+    }
+}
+
+priv fn write_subgraph_tool(mut w: std.json.Writer) {
+    w.object() { mut w =>
+        w.field_str("name", "subgraph")
+        w.field_str("description", "Print the transitive neighborhood of a note out to `depth` hops as JSON.\n\nUse when an agent needs the broader cluster around a note -- e.g. to\nscope a rename's blast radius, or to see a topic's full note cluster.\nUnresolved wikilinks are listed, never raised as errors.\nDo NOT use when you only need the immediate neighbors -- `neighbors` is\ncheaper and returns the same one-hop data without traversal.")
+        w.field_object("inputSchema") { mut w =>
+            w.field_str("type", "object")
+            w.field_object("properties") { mut w =>
+                write_str_prop(mut w, "note", 1, MAX_NOTE_LEN, "Note basename (wikilink-style) or vault-relative path.")
+                write_int_prop(mut w, "depth", 0, MAX_SUBGRAPH_DEPTH, "Number of hops to traverse outward from the note. Default: 1.")
+            }
+            write_required(mut w, ["note"])
+            w.field_bool("additionalProperties", false)
+        }
+        if tool_annotations("subgraph") is .Some(a) {
+            write_annotations(mut w, a)
+        }
+    }
+}
+
+priv fn write_check_tool(mut w: std.json.Writer) {
+    w.object() { mut w =>
+        w.field_str("name", "check")
+        w.field_str("description", "Review one note for unlinked references and Markdown that renders wrongly; with no note, list notes whose frontmatter does not parse.\n\nWith no note, lists every note whose frontmatter block is not valid YAML as\n[{\"path\", \"findings\"}] and exits 1 when there is one. The finding has code\ninvalid-frontmatter, the file line, the parser's line and column in the\nblock, and a fix hint. A static-site build such as Quartz stops on such a\nnote. The usual cause is a plain value that contains \": \", which needs\ndouble quotes. With a note, it reports the same finding for that note and\nalso body links separately from frontmatter links, plus the first\nunlinked .md reference to each known target (code unlinked-note). It also\nreports Markdown that makes Obsidian render the note wrongly: a table row\nwith the wrong number of cells (table-column-count), an empty link\n(empty-link), a reversed link (reversed-link), an unescaped alias pipe in\na table wikilink, which splits the cell (table-wikilink-pipe; write\n[[target\\|label]]), and a paragraph or list item split over several lines,\nwhich Obsidian shows as broken lines (hard-wrapped-paragraph; block quotes\nkeep their lines). Notes under raw/ and dot folders get no Markdown\nfindings. Exits 1 when findings need review, 0 otherwise. Never rewrites\ncontent; works with Obsidian closed. This is a conservative authoring aid,\nnot a style linter: code examples, missing files, and ambiguous filenames\nare ignored. A clean result does not certify useful connections, link\nresolution, Base formulas, or rendering. Use `neighbors` and Obsidian for\nthose checks.")
+        w.field_object("inputSchema") { mut w =>
+            w.field_str("type", "object")
+            w.field_object("properties") { mut w =>
+                write_str_prop(mut w, "note", 1, MAX_NOTE_LEN, "Note basename or vault-relative path. Leave out to check every note's frontmatter.")
+            }
+            w.field_bool("additionalProperties", false)
+        }
+        if tool_annotations("check") is .Some(a) {
+            write_annotations(mut w, a)
+        }
+    }
+}
+
+priv fn write_health_tool(mut w: std.json.Writer) {
+    w.object() { mut w =>
+        w.field_str("name", "health")
+        w.field_str("description", "Report vault hygiene: orphans, dead-ends, unresolved wikilinks, schema violations, stale inbox items, overdue jobs, and qmd index gaps.\n\nUse when starting a vault-maintenance pass -- e.g. after a vault change --\nto see every hygiene defect in one headless call. Each section degrades\nindependently: when qmd has no index or no such collection, the report\ncarries a notice instead of failing. Works with Obsidian closed. Exits 1 if\nany section has findings, 0 on a clean vault, so cron can branch on it.\nllmOS schema-violation checks and overdue_jobs run only for --vault llmos.\nA wikilink in a fenced code block or an inline code span is not a link. A link\nor embed that names an existing non-note file (an image, a .base file) is\nresolved by its path, then by its file name. An orphan is a note that no other\nnote links to and that has no valid category. In the llmos vault, a note has a\nvalid category when its `categories` names a hub note in categories/ (the\nhub's Base lists the note), so such a note is never an orphan. In the llmos\nvault the inbox is every note in raw/ except a captured source's\nraw/<slug>/source.md; in another vault it is inbox/. A note under\ncategories/templates/ is scaffolding in the llmos vault: it is never an orphan or a dead-end, its placeholder links (such as\n{{title}}) are not reported, and a link from it does not count as inbound. A\nlink to a template still resolves. In another vault (--vault NAME) only\nlinks count, and templates are checked like any note.\nOrphans, dead-ends, and the referrer of an unresolved link are vault-relative\nnote paths with .md, because many notes share a file name.\noverdue_jobs lists the jobs whose run record is missing, not a valid past\nYYYY-MM-DD date, or too old: `discover` (the `discovered` date on\ncategories/Knowledge.md, max 10 days) and `daily-activity`, the nightly\ndigest on the host that runs its timer (the `digested` date on\ncategories/Reviews.md, max 3 days). Run the job to clear it; for\n`daily-activity`, read its journal on that host first. qmd_unembedded\ncounts the documents in the whole qmd index that still need embedding (the\nplugin's Stop hook updates keyword search and triggers background embedding\nthrough the warm llmOS service); it is informational and does not change the\nexit code. Run `reindex` to embed synchronously.\nDo NOT use when you only need one relation on one note -- `neighbors` is\ncheaper and does not walk the whole vault.")
+        w.field_object("inputSchema") { mut w =>
+            w.field_str("type", "object")
+            w.field_object("properties") { mut _w => () }
+            w.field_bool("additionalProperties", false)
+        }
+        if tool_annotations("health") is .Some(a) {
+            write_annotations(mut w, a)
+        }
+    }
+}
+
+priv fn write_search_tool(mut w: std.json.Writer) {
+    w.object() { mut w =>
+        w.field_str("name", "search")
+        w.field_str("description", "Search a qmd collection for notes: keyword by default, --semantic for vector search, --hybrid or structured lex:/vec: queries.\n\nUse when an agent needs notes about a topic and does not know their names.\nSearches the qmd index through the qmd SDK, the same index the `qmd`\ncommand uses. Three modes plus structured queries:\n- keyword (default): BM25 on the query's words. No model, tens of\n  milliseconds. Best when you know words the note uses.\n- --semantic: vector similarity with the embedding model. Finds notes by\n  meaning when the words differ.\n- structured query (`lex:` and `vec:` lines, optional `hyde:` and `intent:`):\n  pass newline-separated typed lines such as\n  `lex: \"exact phrase\" -noise\\nvec: conceptual meaning`. Skips the slow 1.7B\n  query-expansion model, fuses BM25 and vector hits with RRF, and reranks\n  unless `--no-rerank` is passed.\n- --hybrid: qmd's full pipeline: LLM query expansion, keyword and vector\n  retrieval, and reranking, with three models. Slow; prefer structured\n  `lex:`/`vec:` queries first.\nModel-backed searches use the warm llmOS service and start it when down, so\nloaded models stay warm across calls. Semantic, structured `vec:`, and hybrid\nsearches see only embedded notes; the Stop hook embeds after vault writes and\n`health` counts any notes still waiting.\nDo NOT use when you know the note -- use `read` or `neighbors`.\n\nIn this server: pass newline-separated lex:/vec:/hyde:/intent: lines for structured search without LLM query expansion, or semantic: true / hybrid: true for plain queries (hybrid wins when both are set). Pass rerank: false to skip LLM reranking. Runs on the llmOS collection through the warm llmOS service, starting it when down.")
+        w.field_object("inputSchema") { mut w =>
+            w.field_str("type", "object")
+            w.field_object("properties") { mut w =>
+                write_str_prop(mut w, "query", 1, MAX_QUERY_LEN, "Plain search text, or newline-separated lex:/vec:/hyde:/intent: lines.")
+                write_bool_prop(mut w, "semantic", "Vector search with the embedding model.")
+                write_bool_prop(mut w, "hybrid", "qmd's full pipeline: query expansion, keyword and vector retrieval, reranking.")
+                write_bool_prop(mut w, "rerank", "Set false to skip LLM reranking on structured or hybrid queries (RRF only).")
+                write_int_prop(mut w, "limit", MIN_SEARCH_LIMIT, MAX_SEARCH_LIMIT, "Maximum number of results. Default: 10.")
+            }
+            write_required(mut w, ["query"])
+            w.field_bool("additionalProperties", false)
+        }
+        if tool_annotations("search") is .Some(a) {
+            write_annotations(mut w, a)
+        }
+    }
+}
+
+priv fn write_daily_append_thought_tool(mut w: std.json.Writer) {
+    w.object() { mut w =>
+        w.field_str("name", "daily_append_thought")
+        w.field_str("description", "Append `text` under today's daily note's `## Thoughts` heading.\n\nUse when an agent has a lesson, an open question, or a decision to record\nfor the day. Writes the file directly (atomically), so it works with\nObsidian closed; a missing note is first created from the daily template.\nDo NOT use when writing the `## Projects` block -- that section is\nmachine-owned; this command refuses (non-zero exit) rather than touch it,\nwhether `text` contains marker syntax or the note has no marker.")
+        w.field_object("inputSchema") { mut w =>
+            w.field_str("type", "object")
+            w.field_object("properties") { mut w =>
+                write_str_prop(mut w, "text", 1, MAX_THOUGHT_LEN, "Thought prose to append under `## Thoughts`.")
+            }
+            write_required(mut w, ["text"])
+            w.field_bool("additionalProperties", false)
+        }
+        if tool_annotations("daily_append_thought") is .Some(a) {
+            write_annotations(mut w, a)
+        }
+    }
+}
+
+priv fn write_file_inbox_tool(mut w: std.json.Writer) {
+    w.object() { mut w =>
+        w.field_str("name", "file_inbox")
+        w.field_str("description", "File an inbox note: move it via obsidian-cli and stamp its destination properties.\n\nUse when an inbox capture has a real home -- the sanctioned ritual so an\nagent never files a note half-way. The steps run in order, and a failed\nstep stops the rest: move the note (needs the running Obsidian app; exits 3\nwhen it is not running), then add the `categories`/`project` properties the\ndestination implies. Safe to re-run: a note already at `destination` is not moved\nagain, and existing properties are kept. Only the move needs Obsidian.\nDo NOT use when `destination`'s top-level folder is not `knowledge`,\n`projects`, or `raw` -- this exits with an error before any move is\nattempted.")
+        w.field_object("inputSchema") { mut w =>
+            w.field_str("type", "object")
+            w.field_object("properties") { mut w =>
+                write_str_prop(mut w, "note", 1, MAX_NOTE_LEN, "Note name (wikilink-style resolution) or vault-relative path of the inbox item.")
+                write_str_prop(mut w, "destination", 1, MAX_DESTINATION_LEN, "Vault-relative destination path (\".md\" appended if missing).")
+            }
+            write_required(mut w, ["note", "destination"])
+            w.field_bool("additionalProperties", false)
+        }
+        if tool_annotations("file_inbox") is .Some(a) {
+            write_annotations(mut w, a)
+        }
+    }
+}
+
+priv fn write_set_property_tool(mut w: std.json.Writer) {
+    w.object() { mut w =>
+        w.field_str("name", "set_property")
+        w.field_str("description", "Set a property on a note.\n\nUse when an agent needs to set or update a single frontmatter property\nwithout hand-editing YAML -- e.g. flipping a status flag. The value is\nwritten as a string, except for the list properties below. Writes the file\ndirectly (atomically), so it works\nwith Obsidian closed. A note whose frontmatter cannot be read is left\nuntouched (exit 1).\n`categories`, `project`, and `topics` are lists and append-only: setting\none adds `value` (one item, such as one wikilink) to the existing list\ninstead of overwriting it. To replace a list, remove the property first.\nDo NOT use when rewriting `created` -- it is immutable and this call\nexits with an error. In the llmos vault, `discovered` on\ncategories/Knowledge.md and `digested` on categories/Reviews.md are the\nrun records of `discover` and the nightly digest: this call refuses them,\nalso through a link to those notes.")
+        w.field_object("inputSchema") { mut w =>
+            w.field_str("type", "object")
+            w.field_object("properties") { mut w =>
+                write_str_prop(mut w, "note", 1, MAX_NOTE_LEN, "Note name (wikilink-style resolution) or vault-relative path.")
+                write_str_prop(mut w, "key", 1, MAX_KEY_LEN, "Property name.")
+                write_str_prop(mut w, "value", 0, MAX_VALUE_LEN, "Property value to set, or one item to add to a list property.")
+            }
+            write_required(mut w, ["note", "key", "value"])
+            w.field_bool("additionalProperties", false)
+        }
+        if tool_annotations("set_property") is .Some(a) {
+            write_annotations(mut w, a)
+        }
+    }
+}
+
+/// Writes the full MCP `tools/list` result object `{ "tools": [...] }` to `w`.
+pub fn write_tools_list_result(mut w: std.json.Writer) {
+    w.object() { mut w =>
+        w.field_array("tools") { mut w =>
+            write_read_tool(mut w)
+            write_list_tool(mut w)
+            write_neighbors_tool(mut w)
+            write_subgraph_tool(mut w)
+            write_check_tool(mut w)
+            write_health_tool(mut w)
+            write_search_tool(mut w)
+            write_daily_append_thought_tool(mut w)
+            write_file_inbox_tool(mut w)
+            write_set_property_tool(mut w)
+        }
+    }
+}

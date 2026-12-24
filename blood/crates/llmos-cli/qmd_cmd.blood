@@ -1,0 +1,253 @@
+namespace llmos_cli
+
+// Real qmd + warm background service command handlers (`search`, `reindex`, `service serve`, `service status`)
+// and shared helpers used by `health` and `mcp`.
+
+priv fn map_qmd_cli_error(e: llmos_qmd.QmdError) -> CliError {
+    match e {
+        .CollectionMissing { name } => CliError.Expected { message: "qmd collection '$name' not found" }
+        .Sqlite { message, .. } => CliError.Expected { message: message.clone() }
+        .NoVectorIndex { message } => CliError.Expected { message: message.clone() }
+        .Llama { message } => CliError.Expected { message: message.clone() }
+        .EmbedLockBusy { message } => CliError.Expected { message: message.clone() }
+        .InvalidInput { message } => CliError.Usage { message: message.clone() }
+    }
+}
+
+/// Total active distinct hashes across the whole qmd index needing embedding (`cli/src/qmd.ts:unembeddedCount`).
+pub fn qmd_unembedded_all(db: llmos_qmd.QmdDb) -> u64 needs { llmos_qmd.SqliteRaw } fails { llmos_qmd.QmdError } {
+    let sql = """
+SELECT COUNT(DISTINCT d.hash) AS count FROM documents d
+WHERE d.active = 1
+  AND NOT EXISTS (SELECT 1 FROM content_vectors cv WHERE cv.hash = d.hash)
+"""
+    let stmt = db.prepare(sql)?
+    defer stmt.finalize()
+    if stmt.step()? {
+        let c = stmt.col_i64(0)
+        if c > 0 { c.to_u64() } else { 0 }
+    } else {
+        0
+    }
+}
+
+/// Collection's indexed paths and index-wide unembedded count; `(.None, .None)` when qmd index is missing or unreadable.
+pub fn qmd_index_state(
+    env: Map<str, str>,
+    collection: str,
+) -> (Option<Set<str>>, Option<u64>) needs { std.sys.Fs, llmos_qmd.SqliteRaw } {
+    let loc = llmos_qmd.qmd_location(env)
+    let exists = try { std.sys.Fs.exists(loc.db_path)? } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        return (.None, .None)
+    }
+    let open_r = try llmos_qmd.QmdDb.open(loc.db_path, llmos_qmd.OpenMode.ReadOnly)
+    let db = match move open_r {
+        .Ok(d) => move d
+        .Err(_) => return (.None, .None)
+    }
+    defer db.close()
+    let paths_opt: Option<Set<str>> = match (try llmos_qmd.indexed_paths(db, collection)) {
+        .Ok(.Some(list)) => {
+            let s: Set<str> = Set.new()
+            for p in list {
+                let _ = s.insert(p.clone())
+            }
+            .Some(s)
+        }
+        _ => .None
+    }
+    let unemb: Option<u64> = match (try qmd_unembedded_all(db)) {
+        .Ok(n) => .Some(n)
+        .Err(_) => .None
+    }
+    (paths_opt, unemb)
+}
+
+/// Execute a qmd search through the warm service when available (optionally auto-starting it),
+/// falling back to a direct local `QmdStore` query when the service is down or disabled.
+pub fn run_qmd_search(
+    env: Map<str, str>,
+    query: str,
+    opts: llmos_qmd.SearchOptions,
+    start_service: bool,
+) -> Vec<llmos_qmd.SearchHit> needs {
+    std.sys.Fs,
+    std.sys.Clock,
+    std.os.Libc,
+    llmos_qmd.SqliteRaw,
+    llmos_qmd.LlamaRaw,
+    llmos_service.SvcSys,
+} fails { CliError } {
+    if llmos_qmd.validate_search_query(query) is .Some(err) {
+        fail CliError.Usage { message: err }
+    }
+    let loc = llmos_qmd.qmd_location(env)
+    let exists = try { std.sys.Fs.exists(loc.db_path)? } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        fail CliError.Expected {
+            message: "no qmd index at ${loc.db_path}; add the collection with qmd first"
+        }
+    }
+    let via = llmos_service.try_via_service_search(env, query, opts, start_service, .None) catch {
+        e => fail map_qmd_cli_error(e)
+    }
+    match move via {
+        .Answered { hits } => move hits
+        .Fallback => {
+            let cache_dir = llmos_qmd.model_cache_dir(env)
+            let store = llmos_qmd.QmdStore.open(loc, cache_dir, env, false) catch {
+                e => fail map_qmd_cli_error(e)
+            }
+            defer store.close()
+            store.search(query, opts) catch {
+                e => fail map_qmd_cli_error(e)
+            }
+        }
+    }
+}
+
+pub fn cmd_search(values: Values) -> Outcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.os.Libc,
+    llmos_qmd.SqliteRaw,
+    llmos_qmd.LlamaRaw,
+    llmos_service.SvcSys,
+} fails { CliError } {
+    let query = values.get_str("query") ?? ""
+    if llmos_qmd.validate_search_query(query) is .Some(err) {
+        fail CliError.Usage { message: err }
+    }
+    let mode: llmos_qmd.SearchMode = if values.get_bool("hybrid") {
+        .Hybrid
+    } else if values.get_bool("semantic") {
+        .Semantic
+    } else {
+        .Keyword
+    }
+    let rerank = !values.get_bool("no-rerank")
+    let collection = values.get_str("collection") ?? "llmos"
+    let limit_i = values.get_int("limit") ?? 10
+    if limit_i < 1 {
+        fail CliError.Usage { message: "limit must be a whole number of at least 1" }
+    }
+    let start = llmos_qmd.needs_model(query, mode, rerank) catch {
+        e => fail map_qmd_cli_error(e)
+    }
+    let env = host_env_map()
+    let opts = llmos_qmd.SearchOptions {
+        collection
+        limit: limit_i.to_u64()
+        mode
+        rerank
+    }
+    let hits = run_qmd_search(env, query, opts, start)?
+    Outcome.json(encode_search_hits(hits.view_of()))
+}
+
+pub fn cmd_reindex(values: Values) -> Outcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    llmos_qmd.SqliteRaw,
+    llmos_qmd.LlamaRaw,
+} fails { CliError } {
+    let collection = values.get_str("collection") ?? "llmos"
+    let embed = !values.get_bool("no-embed")
+    let env = host_env_map()
+    let loc = llmos_qmd.qmd_location(env)
+    let cache_dir = llmos_qmd.model_cache_dir(env)
+    let store = llmos_qmd.QmdStore.open(loc, cache_dir, env, true) catch {
+        e => fail map_qmd_cli_error(e)
+    }
+    defer store.close()
+    let res = llmos_qmd.reindex_collection(mut store, collection, embed) catch {
+        e => fail map_qmd_cli_error(e)
+    }
+    Outcome.json(encode_reindex_result(res))
+}
+
+pub fn cmd_service_serve(values: Values) -> Outcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.os.Libc,
+    llmos_qmd.SqliteRaw,
+    llmos_qmd.LlamaRaw,
+    llmos_service.SvcSys,
+} fails { CliError } {
+    let env = host_env_map()
+    let embed_cols: Vec<str> = []
+    if values.get_str("embed") is .Some(col) {
+        embed_cols.push(col)
+    }
+    let res = try llmos_service.serve_qmd_service(env, .None, 5000, embed_cols)
+    match res {
+        .Ok(_) => Outcome.text("the llmOS service stopped")
+        .Err(.InUse { message }) => Outcome.text(message)
+        .Err(.Refused { message, .. }) => fail CliError.Expected { message }
+        .Err(.Internal { message }) => fail CliError.Expected { message }
+    }
+}
+
+/// Entry point when `llmos_service.start_service` spawns `<exe> serve [--embed COL]` detached.
+pub fn run_detached_serve_args(args: [str]) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.os.Libc,
+    llmos_qmd.SqliteRaw,
+    llmos_qmd.LlamaRaw,
+    llmos_service.SvcSys,
+} {
+    let env = host_env_map()
+    let embed_cols: Vec<str> = []
+    let idle_override: Option<u64> = .None
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--embed" && i + 1 < args.len() {
+            embed_cols.push(args[i + 1].clone())
+            i += 2
+        } else if a == "--idle-ms" && i + 1 < args.len() {
+            let parsed_ms: Option<u64> = try std.num.parse_u64(args[i + 1])
+            if parsed_ms is .Some(v) {
+                idle_override = .Some(v)
+            }
+            i += 2
+        } else {
+            i += 1
+        }
+    }
+    let res = try llmos_service.serve_qmd_service(env, idle_override, 5000, embed_cols)
+    match res {
+        .Ok(_) => 0
+        .Err(.InUse { .. }) => 0
+        .Err(.Refused { message, .. }) => {
+            std.sys.Stdio.eprintln(message)
+            1
+        }
+        .Err(.Internal { message }) => {
+            std.sys.Stdio.eprintln(message)
+            1
+        }
+    }
+}
+
+pub fn cmd_service_status() -> Outcome needs {
+    std.sys.Env,
+    std.os.Libc,
+    std.sys.Clock,
+} {
+    let env = host_env_map()
+    let socket = llmos_service.service_paths(env).socket
+    let st = llmos_service.service_status(env)
+    Outcome.json(encode_service_status(st, socket))
+}

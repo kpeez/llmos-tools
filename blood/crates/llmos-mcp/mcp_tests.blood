@@ -1,0 +1,523 @@
+namespace llmos_mcp
+
+/// Records `McpWriter` frames via `std.sys.Stdio.eprintln` under `Stdio.Capture`
+/// so tests can assert exact JSON-RPC frames without capturing `mut` borrows in a layer.
+priv layer CaptureWriter: McpWriter needs { std.sys.Stdio } {
+    fn write_line(line: str) fails { McpError } {
+        std.sys.Stdio.eprintln(line)
+    }
+}
+
+/// Recording backend that logs `stamp_note` and `request_vault_embed` calls to stderr
+/// (under `Stdio.Capture`) so tests verify exact post-write side effects.
+priv layer RecordingBackend: McpBackend needs { std.sys.Stdio } {
+    fn is_inside_vault(path: str) -> bool {
+        is_safe_vault_relative_path(path) && path != "link.md" && !path.starts_with("linkdir/") && !path.starts_with("knowledge/linkdir/")
+    }
+
+    fn read_note(note: str, section: Option<str>, properties_only: bool) -> str fails { McpError } {
+        provide { FixtureBackend } { McpBackend.read_note(note, section, properties_only)? }
+    }
+
+    fn list_notes(folder: str, properties_only: bool) -> Vec<ListEntry> fails { McpError } {
+        provide { FixtureBackend } { McpBackend.list_notes(folder, properties_only)? }
+    }
+
+    fn neighbors(note: str) -> str fails { McpError } {
+        provide { FixtureBackend } { McpBackend.neighbors(note)? }
+    }
+
+    fn subgraph(note: str, depth: u64) -> str fails { McpError } {
+        provide { FixtureBackend } { McpBackend.subgraph(note, depth)? }
+    }
+
+    fn check(note: Option<str>) -> str fails { McpError } {
+        provide { FixtureBackend } { McpBackend.check(note)? }
+    }
+
+    fn health(collection: str, stale_after_days: u64) -> str fails { McpError } {
+        provide { FixtureBackend } { McpBackend.health(collection, stale_after_days)? }
+    }
+
+    fn search(query: str, options: SearchOptions) -> str fails { McpError } {
+        provide { FixtureBackend } { McpBackend.search(query, options)? }
+    }
+
+    fn daily_append_thought(text: str) -> WriteOutcome fails { McpError } {
+        let out: WriteOutcome = provide { FixtureBackend } { McpBackend.daily_append_thought(text)? }
+        std.sys.Stdio.eprintln("WRITE:daily_append_thought")
+        out
+    }
+
+    fn file_inbox(note: str, destination: str) -> WriteOutcome fails { McpError } {
+        let out: WriteOutcome = provide { FixtureBackend } { McpBackend.file_inbox(note, destination)? }
+        std.sys.Stdio.eprintln("WRITE:file_inbox")
+        out
+    }
+
+    fn set_property(note: str, key: str, value: str) -> WriteOutcome fails { McpError } {
+        let out: WriteOutcome = provide { FixtureBackend } { McpBackend.set_property(note, key, value)? }
+        std.sys.Stdio.eprintln("WRITE:set_property")
+        out
+    }
+
+    fn stamp_note(path: str) fails { McpError } {
+        std.sys.Stdio.eprintln("STAMP:${path}")
+    }
+
+    fn request_vault_embed(collection: str, options: EmbedOptions) {
+        std.sys.Stdio.eprintln("EMBED:${collection}:start=${options.start}:update=${options.update}")
+    }
+}
+
+priv fn call_raw_str(name: str, args_json: str) -> (str, bool) {
+    provide { FixtureBackend } {
+        dispatch_tool(name, args_json)
+    }
+}
+
+priv fn assert_valid_jsonrpc_response(resp: str) fails { std.json.Bad } {
+    let cur: std.json.Cursor = std.json.Cursor.new(resp)
+    let kind: std.json.Kind = cur.kind()?
+    if kind is .Object {
+        let ver: str = cur.field("jsonrpc")?.as_str()?
+        assert ver == "2.0"
+        let has_result: bool = cur.opt_field("result")?.is_some()
+        let has_error: bool = cur.opt_field("error")?.is_some()
+        assert has_result != has_error
+    } else if kind is .Array {
+        let count: u64 = 0
+        loop {
+            let .Some(elem) = cur.next_elem()? else { break }
+            let ver: str = elem.field("jsonrpc")?.as_str()?
+            assert ver == "2.0"
+            let has_result: bool = elem.opt_field("result")?.is_some()
+            let has_error: bool = elem.opt_field("error")?.is_some()
+            assert has_result != has_error
+            count += 1
+        }
+        assert count > 0
+    } else {
+        assert false
+    }
+}
+
+priv fn repeat_char(ch: str, n: u64) -> str fails { std.Malformed } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n * ch.len())
+    for _i in 0u64..n {
+        b.push_str(ch)
+    }
+    b.into_str()?
+}
+
+test "mcp_names constants and harness matching match cli/src/mcp-names.ts" {
+    assert SERVER_NAME == "llmos"
+    assert SERVER_VERSION == "1"
+    assert read_tools().len() == 7
+    assert write_tools().len() == 3
+    assert all_tools().len() == 10
+    assert all_tools() == [
+        "read", "list", "neighbors", "subgraph", "check", "health", "search",
+        "daily_append_thought", "file_inbox", "set_property",
+    ]
+    assert is_read_tool_name("read")
+    assert is_read_tool_name("search")
+    assert !is_read_tool_name("set_property")
+    assert is_write_tool_name("daily_append_thought")
+    assert is_write_tool_name("file_inbox")
+    assert is_write_tool_name("set_property")
+    assert !is_write_tool_name("read")
+
+    // Claude Code, Codex, and Antigravity write tool names.
+    assert is_mcp_write_tool("mcp__plugin_llmos_llmos__set_property", .None, .None)
+    assert is_mcp_write_tool("mcp__llmos__daily_append_thought", .None, .None)
+    assert is_mcp_write_tool("mcp_llmos_file_inbox", .None, .None)
+    assert is_mcp_write_tool("mcp_llmos_llmos_set_property", .None, .None)
+    assert !is_mcp_write_tool("mcp__llmos__read", .None, .None)
+    assert !is_mcp_write_tool("mcp__other__set_property", .None, .None)
+    assert !is_mcp_write_tool("mcp__llmos__set_property_extra", .None, .None)
+    assert is_mcp_write_tool("call_mcp_tool", .Some("llmos"), .Some("set_property"))
+    assert is_mcp_write_tool("call_mcp_tool", .Some("llmos_llmos"), .Some("file_inbox"))
+    assert !is_mcp_write_tool("call_mcp_tool", .Some("llmos"), .Some("read"))
+    assert !is_mcp_write_tool("call_mcp_tool", .Some("other"), .Some("set_property"))
+    assert !is_mcp_write_tool("other_tool", .Some("llmos"), .Some("set_property"))
+}
+
+test "instructions fit Claude Code 2048-char limit and match exact byte length" {
+    assert utf16_len(INSTRUCTIONS) == 1066
+    assert utf16_len(INSTRUCTIONS) <= 2048
+    assert INSTRUCTIONS.starts_with("Tools for the shared llmOS Obsidian vault")
+    assert INSTRUCTIONS.ends_with("Paths are vault-relative; nothing outside the vault is read or written.")
+}
+
+test "protocol handshake initialize, notifications/initialized, ping, batch, and tools/list" {
+    provide { FixtureBackend } {
+        // initialize
+        let init_req: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"0\"}}}"
+        let .Some(init_resp) = handle_frame_str(init_req)? else { assert false; return }
+        let cur: std.json.Cursor = std.json.Cursor.new(init_resp)
+        assert cur.field("jsonrpc")?.as_str()? == "2.0"
+        assert cur.field("id")?.as_i64()? == 1
+        let res: std.json.Cursor = cur.field("result")?
+        assert res.field("protocolVersion")?.as_str()? == "2025-06-18"
+        assert res.field("capabilities")?.field("tools")?.kind()? is .Object
+        let info: std.json.Cursor = res.field("serverInfo")?
+        assert info.field("name")?.as_str()? == "llmos"
+        assert info.field("version")?.as_str()? == "1"
+        assert res.field("instructions")?.as_str()? == INSTRUCTIONS
+
+        // notifications/initialized produces NO response
+        let notif: Option<str> = handle_frame_str("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")?
+        assert notif is .None
+
+        // ping
+        let .Some(ping_resp) = handle_frame_str("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}")? else { assert false; return }
+        let pcur: std.json.Cursor = std.json.Cursor.new(ping_resp)
+        assert pcur.field("id")?.as_i64()? == 2
+        assert pcur.field("result")?.kind()? is .Object
+
+        // tools/list
+        let .Some(list_resp) = handle_frame_str("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\",\"params\":{}}")? else { assert false; return }
+        let lcur: std.json.Cursor = std.json.Cursor.new(list_resp)
+        let tools_cur: std.json.Cursor = lcur.field("result")?.field("tools")?
+        let names: Vec<str> = []
+        loop {
+            let .Some(t) = tools_cur.next_elem()? else { break }
+            let name: str = t.field("name")?.as_str()?
+            names.push(name.clone())
+            let schema: std.json.Cursor = t.field("inputSchema")?
+            assert schema.field("type")?.as_str()? == "object"
+            assert !schema.field("additionalProperties")?.as_bool()?
+            let ann: std.json.Cursor = t.field("annotations")?
+            assert ann.field("readOnlyHint")?.as_bool()? == is_read_tool_name(name)
+            assert !ann.field("openWorldHint")?.as_bool()?
+            if name == "set_property" {
+                assert ann.field("destructiveHint")?.as_bool()?
+                assert ann.field("idempotentHint")?.as_bool()?
+            } else if name == "daily_append_thought" || name == "file_inbox" {
+                assert !ann.field("destructiveHint")?.as_bool()?
+            }
+            assert !t.field("description")?.as_str()?.is_empty()
+        }
+        assert names == all_tools()
+
+        // Batch containing notification + ping + tool call
+        let batch_req: str = "[{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"},{\"jsonrpc\":\"2.0\",\"id\":\"p\",\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"note\":\"alpha\"}}}]"
+        let .Some(batch_resp) = handle_frame_str(batch_req)? else { assert false; return }
+        assert_valid_jsonrpc_response(batch_resp)?
+        assert batch_resp.contains("# Alpha")
+        assert batch_resp.contains("\"id\":\"p\"")
+
+        // Notification-only batch returns NO response
+        let notif_batch: Option<str> = handle_frame_str("[{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}]")?
+        assert notif_batch is .None
+
+        // Unknown method -> -32601
+        let .Some(err_resp) = handle_frame_str("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"no/such\"}")? else { assert false; return }
+        assert std.json.Cursor.new(err_resp).field("error")?.field("code")?.as_i64()? == -32601
+
+        // Malformed JSON -> -32700
+        let .Some(parse_resp) = handle_frame_str("{broken")? else { assert false; return }
+        assert std.json.Cursor.new(parse_resp).field("error")?.field("code")?.as_i64()? == -32700
+    }
+}
+
+test "output channel discipline: serve_lines writes only via McpWriter, never stdout" {
+    provide { std.sys.Stdio.Capture, FixtureBackend, CaptureWriter } {
+        let lines: Vec<str> = [
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}",
+            "   ",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}",
+        ]
+        serve_lines(lines)?
+        assert std.sys.Stdio.Capture.stdout_text()? == ""
+        let out: str = std.sys.Stdio.Capture.stderr_text()?
+        let out_lines: Vec<str> = out.trim().split("\n")
+        assert out_lines.len() == 2
+        assert_valid_jsonrpc_response(out_lines[0])?
+        assert_valid_jsonrpc_response(out_lines[1])?
+    }
+}
+
+test "read tools return expected payloads, defaults, and filter escaping symlinks" {
+    // read plain + section + missing section + properties_only
+    let r1: (str, bool) = call_raw_str("read", "{\"note\":\"alpha\"}")
+    assert !r1.1
+    assert r1.0.contains("# Alpha")
+    let r2: (str, bool) = call_raw_str("read", "{\"note\":\"alpha\",\"section\":\"Results\"}")
+    assert !r2.1
+    assert std.json.Cursor.new(r2.0).field("section")?.as_str()? == "Results"
+    let r3: (str, bool) = call_raw_str("read", "{\"note\":\"alpha\",\"section\":\"Methods\"}")
+    assert r3.1
+    assert r3.0.contains("Methods")
+    let r4: (str, bool) = call_raw_str("read", "{\"note\":\"alpha\",\"properties_only\":true}")
+    assert !r4.1
+    assert std.json.Cursor.new(r4.0).opt_field("body")?.is_none()
+
+    // list defaults properties_only to true, and filters out escaping symlinks
+    let l1: (str, bool) = call_raw_str("list", "{\"folder\":\"notes/\"}")
+    assert !l1.1
+    let first: std.json.Cursor = std.json.Cursor.new(l1.0).index(0)?
+    assert first.opt_field("body")?.is_none()
+
+    let l2: (str, bool) = call_raw_str("list", "{\"folder\":\"raw\",\"properties_only\":false}")
+    assert !l2.1
+    assert l2.0.contains("A loose idea.")
+
+    let l3: (str, bool) = call_raw_str("list", "{\"folder\":\"knowledge\",\"properties_only\":false}")
+    assert !l3.1
+    assert !l3.0.contains("TOPSECRET")
+    assert l3.0.contains("existing")
+
+    let l4: (str, bool) = call_raw_str("list", "{\"folder\":\"linkdir\",\"properties_only\":false}")
+    assert !l4.1
+    assert l4.0 == "[]"
+
+    // neighbors & subgraph default depth = 1
+    let nb: (str, bool) = call_raw_str("neighbors", "{\"note\":\"alpha\"}")
+    assert !nb.1
+    assert nb.0.contains("beta")
+
+    let sg1: (str, bool) = call_raw_str("subgraph", "{\"note\":\"alpha\"}")
+    assert !sg1.1
+    assert std.json.Cursor.new(sg1.0).field("depth")?.as_u64()? == 1
+
+    let sg0: (str, bool) = call_raw_str("subgraph", "{\"note\":\"alpha\",\"depth\":0}")
+    assert !sg0.1
+    assert std.json.Cursor.new(sg0.0).field("depth")?.as_u64()? == 0
+
+    // check with and without note
+    let ch1: (str, bool) = call_raw_str("check", "{}")
+    assert !ch1.1 && ch1.0 == "[]"
+    let ch2: (str, bool) = call_raw_str("check", "{\"note\":\"notes/alpha.md\"}")
+    assert !ch2.1 && ch2.0.contains("findings")
+
+    // health
+    let h: (str, bool) = call_raw_str("health", "{}")
+    assert !h.1 && h.0.contains("orphans")
+
+    // search default limit = 10, hybrid wins over semantic, rerank forwarded
+    let s1: (str, bool) = call_raw_str("search", "{\"query\":\"zebrafish\"}")
+    assert !s1.1
+    let s1_hit: std.json.Cursor = std.json.Cursor.new(s1.0).index(0)?
+    assert s1_hit.field("limit")?.as_u64()? == 10
+    assert s1_hit.field("mode")?.as_str()? == "keyword"
+
+    let s2: (str, bool) = call_raw_str("search", "{\"query\":\"zebrafish\",\"semantic\":true,\"hybrid\":true,\"rerank\":false,\"limit\":5}")
+    assert !s2.1
+    let s2_hit: std.json.Cursor = std.json.Cursor.new(s2.0).index(0)?
+    assert s2_hit.field("limit")?.as_u64()? == 5
+    assert s2_hit.field("mode")?.as_str()? == "hybrid"
+    assert !s2_hit.field("rerank")?.as_bool()?
+
+    let s3: (str, bool) = call_raw_str("search", "{\"query\":\"lex: zebrafish\\nvec: tank\\nintent: aquatic\",\"rerank\":false}")
+    assert !s3.1
+    assert s3.0.contains("notes/beta.md")
+}
+
+test "write tools stamp updated and trigger request_vault_embed(start=false, update=true)" {
+    provide { std.sys.Stdio.Capture, RecordingBackend } {
+        let r1: (str, bool) = dispatch_tool("daily_append_thought", "{\"text\":\"Line 1\\nLine 2\"}")
+        assert !r1.1
+        assert r1.0 == "Appended to: daily/2026-12-23.md"
+        assert std.sys.Stdio.Capture.stderr_text()? == "WRITE:daily_append_thought\nSTAMP:daily/2026-12-23.md\nEMBED:llmos:start=false:update=true\n"
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let r2: (str, bool) = dispatch_tool("file_inbox", "{\"note\":\"capture\",\"destination\":\"knowledge/capture\"}")
+        assert !r2.1
+        assert r2.0 == "Filed: capture -> knowledge/capture.md"
+        assert std.sys.Stdio.Capture.stderr_text()? == "WRITE:file_inbox\nSTAMP:knowledge/capture.md\nEMBED:llmos:start=false:update=true\n"
+
+        std.sys.Stdio.Capture.clear_stderr()
+        let r3: (str, bool) = dispatch_tool("set_property", "{\"note\":\"alpha\",\"key\":\"status\",\"value\":\"active\"}")
+        assert !r3.1
+        assert r3.0 == "Set: status = active"
+        assert std.sys.Stdio.Capture.stderr_text()? == "WRITE:set_property\nSTAMP:notes/alpha.md\nEMBED:llmos:start=false:update=true\n"
+
+        // Failed write must NOT stamp or trigger embed.
+        std.sys.Stdio.Capture.clear_stderr()
+        let bad: (str, bool) = dispatch_tool("set_property", "{\"note\":\"alpha\",\"key\":\"created\",\"value\":\"2020-01-01\"}")
+        assert bad.1
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "hostile arguments and schema violations are rejected before dispatch" {
+    let over_1024: str = repeat_char("a", 1025)?
+    let over_20000: str = repeat_char("x", 20001)?
+    let cases: Vec<(str, str)> = [
+        ("read", "{}"),
+        ("read", "{\"note\":42}"),
+        ("read", "{\"note\":\"alpha\",\"vault\":\"notebook\"}"),
+        ("read", "{\"note\":\"al\\npha\"}"),
+        ("read", "{\"note\":\"${over_1024}\"}"),
+        ("read", "null"),
+        ("read", "{\"note\":\"alpha\",\"properties_only\":\"yes\"}"),
+        ("read", "{\"note\":\"alpha\",\"note\":\"beta\"}"),
+        ("read", "{\"note\":\"\\uD800\"}"),
+        ("read", "{\"note\":\"../../etc/passwd\"}"),
+        ("read", "{\"note\":\"link.md\"}"),
+        ("list", "{}"),
+        ("list", "{\"folder\":\"../notes\"}"),
+        ("list", "{\"folder\":\"/abs\"}"),
+        ("subgraph", "{\"note\":\"alpha\",\"depth\":11}"),
+        ("subgraph", "{\"note\":\"alpha\",\"depth\":-1}"),
+        ("subgraph", "{\"note\":\"alpha\",\"depth\":1.5}"),
+        ("subgraph", "{\"note\":\"alpha\",\"depth\":1.0}"),
+        ("subgraph", "{\"note\":\"alpha\",\"depth\":1e1}"),
+        ("health", "{\"qmd-collection\":\"other\"}"),
+        ("search", "{\"query\":\"x\",\"collection\":\"other\"}"),
+        ("search", "{\"query\":\"x\",\"limit\":51}"),
+        ("search", "{\"query\":\"x\",\"limit\":0}"),
+        ("search", "{\"query\":\"x\\ny\"}"),
+        ("search", "{\"query\":\"   \"}"),
+        ("search", "{\"query\":\"intent: only\"}"),
+        ("search", "{\"query\":\"lex: a\\nexpand: b\"}"),
+        ("search", "{\"query\":\"lex: \"}"),
+        ("search", "{\"query\":\"intent: a\\nintent: b\\nlex: c\"}"),
+        ("search", "{\"query\":\"a\\u0007b\"}"),
+        ("daily_append_thought", "{\"text\":\"\"}"),
+        ("daily_append_thought", "{\"text\":\"${over_20000}\"}"),
+        ("daily_append_thought", "{\"text\":\"bell\\u0007\"}"),
+        ("daily_append_thought", "{\"text\":\"<!-- llmos-activity:end -->\"}"),
+        ("set_property", "{\"note\":\"alpha\",\"key\":\"status\",\"value\":\"two\\nlines\"}"),
+        ("set_property", "{\"note\":\"alpha\",\"key\":\"created\",\"value\":\"2020-01-01\"}"),
+        ("set_property", "{\"note\":\"alpha\",\"key\":\"status\"}"),
+        ("set_property", "{\"note\":\"link.md\",\"key\":\"status\",\"value\":\"x\"}"),
+        ("set_property", "{\"note\":\"categories/Knowledge.md\",\"key\":\"discovered\",\"value\":\"2026-12-23\"}"),
+        ("file_inbox", "{\"note\":\"capture\",\"destination\":\"elsewhere/capture.md\"}"),
+        ("file_inbox", "{\"note\":\"capture\",\"destination\":\"../escape.md\"}"),
+        ("file_inbox", "{\"note\":\"capture\",\"destination\":\"knowledge/linkdir/new.md\"}"),
+        ("file_inbox", "{\"note\":\"link.md\",\"destination\":\"knowledge/filed.md\"}"),
+        ("nonexistent_tool", "{}"),
+    ]
+    for i in 0u64..cases.len() {
+        let name: str = cases[i].0
+        let args: str = cases[i].1
+        let out: (str, bool) = call_raw_str(name, args)
+        assert out.1
+        assert !out.0.is_empty()
+        assert !out.0.contains("TOPSECRET")
+    }
+}
+
+test "serve_stdio handles piped frames and shuts down cleanly on EOF" {
+    provide { std.sys.Stdio.Capture, FixtureBackend, StdioWriter } {
+        let input: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"read\",\"arguments\":{\"note\":\"alpha\"}}}\n"
+        std.sys.Stdio.Capture.feed_text(input)
+        serve_stdio()?
+        let out: str = std.sys.Stdio.Capture.stdout_text()?
+        let lines: Vec<str> = out.trim().split("\n")
+        assert lines.len() == 3
+        assert_valid_jsonrpc_response(lines[0])?
+        assert_valid_jsonrpc_response(lines[1])?
+        assert_valid_jsonrpc_response(lines[2])?
+        assert lines[1].contains("daily_append_thought")
+        assert lines[2].contains("# Alpha")
+    }
+}
+
+test "mcp_check helpers build doctor handshake and evaluate tool list" {
+    let init_line: str = build_doctor_initialize_request(1)
+    let notif_line: str = build_doctor_initialized_notification()
+    let list_line: str = build_doctor_tools_list_request(2)
+    assert std.json.Cursor.new(init_line).field("params")?.field("protocolVersion")?.as_str()? == "2025-06-18"
+    assert std.json.Cursor.new(notif_line).field("method")?.as_str()? == "notifications/initialized"
+    assert std.json.Cursor.new(list_line).field("method")?.as_str()? == "tools/list"
+
+    let tools_resp: str = provide { FixtureBackend } {
+        let .Some(r) = handle_frame_str(list_line)? else { assert false; return }
+        r
+    }
+    let ok_res: McpCheckResult = evaluate_doctor_output("/bin/llmos", [tools_resp], "")
+    assert ok_res.ok
+    assert ok_res.detail == "/bin/llmos mcp lists 10 tools"
+
+    let missing_res: McpCheckResult = evaluate_tool_list("/bin/llmos", ["read", "list"])
+    assert !missing_res.ok
+    assert missing_res.detail.contains("lacks")
+    assert missing_res.detail.contains("set_property")
+
+    let early_res: McpCheckResult = evaluate_doctor_output("/bin/llmos", [], "boom")
+    assert !early_res.ok
+    assert early_res.detail.contains("boom")
+
+    let bad_json_res: McpCheckResult = evaluate_doctor_output("/bin/llmos", ["{not-json"], "")
+    assert !bad_json_res.ok
+    assert bad_json_res.detail.contains("invalid JSON-RPC")
+}
+
+test "fuzz raw jsonrpc frames never trap and emit valid json" (_seed: u64, mut t: std.Tape) {
+    let frame: str = if t.bool() {
+        t.utf8(256)
+    } else {
+        let prefix: str = match t.pick(5) {
+            0 => "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"",
+            1 => "{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"tools/call\",\"params\":",
+            2 => "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"},",
+            3 => "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":",
+            _ => "",
+        }
+        let body: str = t.utf8(192)
+        let s: str = prefix
+        s.push(body)
+        s
+    }
+    provide { FixtureBackend } {
+        let resp_opt: Option<str> = handle_frame_str(frame)?
+        if resp_opt is .Some(resp) {
+            assert_valid_jsonrpc_response(resp)?
+        }
+    }
+}
+
+test "fuzz malformed tools call payloads strictly validated" (_seed: u64, mut t: std.Tape) {
+    let tools: Vec<str> = all_tools()
+    let tool_name: str = if t.pick(4) == 0 {
+        t.ascii(24)
+    } else {
+        tools[t.pick(tools.len())].clone()
+    }
+    let choice: u64 = t.pick(8)
+    let args_json: str = match choice {
+        0 => "null",
+        1 => "[]",
+        2 => "42",
+        3 => "{\"note\":\"alpha\",\"extra\":\"x\"}",
+        4 => "{\"note\":\"al\\u0007pha\",\"depth\":1.5}",
+        5 => "{\"query\":\"lex: ok\\n${t.ascii(32)}\"}",
+        6 => "{\"folder\":\"../${t.ascii(16)}\"}",
+        _ => t.utf8(160),
+    }
+    let w: std.json.Writer = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("jsonrpc", "2.0")
+        w.field_u64("id", 7)
+        w.field_str("method", "tools/call")
+        w.field_object("params") { mut w =>
+            w.field_str("name", tool_name)
+            let raw_ok: bool = try {
+                w.field_raw("arguments", args_json)?
+                true
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+            if !raw_ok {
+                w.field_str("arguments", args_json)
+            }
+        }
+    }
+    let req: str = w.finish()
+    provide { FixtureBackend } {
+        let .Some(resp) = handle_frame_str(req)? else { assert false; return }
+        assert_valid_jsonrpc_response(resp)?
+        // Must never leak secret note content on any fuzzed input.
+        assert !resp.contains("TOPSECRET")
+        // Known-malformed shapes (0..=4) must ALWAYS return isError: true.
+        if choice <= 4 {
+            let cur: std.json.Cursor = std.json.Cursor.new(resp)
+            assert cur.field("result")?.field("isError")?.as_bool()?
+        }
+    }
+}

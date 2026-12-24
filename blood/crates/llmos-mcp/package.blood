@@ -4,5 +4,6 @@ Package {
     caps: [.Env, .Fs, .Stdio, .Clock]
     deps: [
         Dep { name: "llmos_core" }
+        Dep { name: "jsonrpc", source: .Blood }
     ]
 }
