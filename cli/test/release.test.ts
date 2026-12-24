@@ -1,5 +1,7 @@
 import { expect, test } from "bun:test";
-import { join } from "node:path";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
 import {
   bumpVersion,
   failures,
@@ -49,4 +51,32 @@ test("the check fails when the base ref is missing", () => {
   const result = Bun.spawnSync([process.execPath, script, "check", "--base", "no-such-ref"]);
   expect(result.exitCode).toBe(1);
   expect(result.stderr.toString()).toContain('no plugin version at the base ref "no-such-ref"');
+});
+
+test("bump updates all manifest JSON files and blood/crates/llmos-core/lib.blood together", () => {
+  expect(VERSION_FILES).toContain("blood/crates/llmos-core/lib.blood");
+  const dir = mkdtempSync(join(tmpdir(), "llmos-release-test-"));
+  try {
+    for (const rel of VERSION_FILES) {
+      const p = join(dir, rel);
+      mkdirSync(dirname(p), { recursive: true });
+      writeFileSync(
+        p,
+        rel.endsWith(".blood")
+          ? 'namespace llmos_core\n\npub fn version() -> str {\n    "2.16.1"\n}\n'
+          : '{\n  "name": "llmos",\n  "version": "2.16.1"\n}\n',
+      );
+    }
+    writeFileSync(join(dir, "CHANGELOG.md"), changelog);
+    const script = join(import.meta.dir, "../scripts/release.ts");
+    const res = Bun.spawnSync([process.execPath, script, "bump", "minor", "--root", dir]);
+    expect(res.exitCode).toBe(0);
+    expect(res.stdout.toString().trim()).toBe("2.16.1 -> 2.17.0");
+    expect(readFileSync(join(dir, "blood/crates/llmos-core/lib.blood"), "utf8")).toContain(
+      '"2.17.0"',
+    );
+    expect(readFileSync(join(dir, ".claude-plugin/plugin.json"), "utf8")).toContain('"2.17.0"');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

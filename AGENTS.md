@@ -34,5 +34,5 @@ Before calling a change complete, run each matching recipe from `cli/`:
 - `hooks/hooks.json` must remain unchanged unless a Codex hook re-approval is intended.
 - `hooks/run-hook.sh` and `hooks/run-mcp.sh` are pure POSIX `sh` wrappers invoking the native `llmos` binary with zero Bun dependency. `.mcp.json`, `.codex-mcp.json`, and `mcp_config.json` all route through `hooks/run-mcp.sh` (`cli/test/hooks/manifest.test.ts` pins all three).
 - `blood/.blood-version` pins Blood (`0.0.22`); `just blood-version` enforces it.
-- Ask the owner for the release level (`major`, `minor`, or `patch`), then run `just release <level>` from `cli/`. That recipe is the sole writer of `version` across `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`, `.antigravity-plugin/plugin.json`, and `cli/package.json`, and it dates `CHANGELOG.md`.
+- Ask the owner for the release level (`major`, `minor`, or `patch`), then run `just release <level>` from `cli/`. That recipe is the sole writer of `version` across `.claude-plugin/plugin.json`, `.codex-plugin/plugin.json`, `.antigravity-plugin/plugin.json`, `cli/package.json`, and `blood/crates/llmos-core/lib.blood`, and it dates `CHANGELOG.md`.
 - `just gen` regenerates `.claude-plugin/marketplace.json` and `.agents/plugins/marketplace.json`, and `just check` fails on drift.
