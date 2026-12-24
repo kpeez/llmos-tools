@@ -1,0 +1,429 @@
+namespace llmos_shell;
+
+priv fn is_word_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95
+}
+
+/// Match `\b(?:obsidian-cli|mv|rm|find)\b` (exact JS RegExp `\b`).
+priv fn matches_fast_reject(s: str) -> bool {
+    let n = s.len()
+    for i in 0..n {
+        if i > 0 && is_word_byte(s.byte(i - 1)) {
+            continue
+        }
+        let b = s.byte(i)
+        if b == 109 && i + 2 <= n && s.byte(i + 1) == 118 {
+            // mv
+            if i + 2 == n || !is_word_byte(s.byte(i + 2)) {
+                return true
+            }
+        } else if b == 114 && i + 2 <= n && s.byte(i + 1) == 109 {
+            // rm
+            if i + 2 == n || !is_word_byte(s.byte(i + 2)) {
+                return true
+            }
+        } else if b == 102 && i + 4 <= n && std.text.matches_at(s, i, "find") {
+            if i + 4 == n || !is_word_byte(s.byte(i + 4)) {
+                return true
+            }
+        } else if b == 111 && i + 12 <= n && std.text.matches_at(s, i, "obsidian-cli") {
+            if i + 12 == n || !is_word_byte(s.byte(i + 12)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn strip_quotes_and_escapes(s: str, drop_cont: bool) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let ch = s.byte(i)
+        if drop_cont && ch == 92 && i + 1 < n && s.byte(i + 1) == 10 {
+            i += 2
+            continue
+        }
+        if ch != 34 && ch != 39 && ch != 92 {
+            b.push_byte(ch)
+        }
+        i += 1
+    }
+    b.to_str() ?? ""
+}
+
+pub fn may_name_guarded_command(command: str) -> bool {
+    if matches_fast_reject(command) {
+        return true
+    }
+    if matches_fast_reject(strip_quotes_and_escapes(command, false)) {
+        return true
+    }
+    matches_fast_reject(strip_quotes_and_escapes(command, true))
+}
+
+priv fn is_operator_token(tok: str) -> bool {
+    tok == "&&" || tok == "||" || tok == ";" || tok == "|"
+}
+
+priv fn is_redirect_operator(tok: str) -> bool {
+    tok == ">" || tok == ">>" || tok == "<" || tok == "<<"
+        || tok == "&>" || tok == "&>>" || tok == ">&" || tok == "<&"
+}
+
+priv fn is_shell_operator_run(tok: str) -> bool {
+    if tok.is_empty() {
+        return false
+    }
+    for i in 0..tok.len() {
+        let b = tok.byte(i)
+        if !(b == 40 || b == 41 || b == 59 || b == 124 || b == 38 || b == 60 || b == 62 || b == 10) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn normalize_clobber(tok: str) -> str {
+    if !is_shell_operator_run(tok) {
+        return tok.clone()
+    }
+    let n = tok.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if tok.byte(i) == 62 && i + 1 < n && tok.byte(i + 1) == 124 {
+            b.push_byte(62)
+            i += 2
+        } else {
+            b.push_byte(tok.byte(i))
+            i += 1
+        }
+    }
+    b.to_str() ?? ""
+}
+
+/// Match `SEPARATES.test(token.replace(REDIRECT_AMPERSAND, ""))` where
+/// `REDIRECT_AMPERSAND = /&(?=>)|(?<=[<>])&/g` and `SEPARATES = /[();|&\n]/`.
+priv fn operator_separates(tok: str) -> bool {
+    let n = tok.len()
+    for i in 0..n {
+        let b = tok.byte(i)
+        if b == 38 {
+            let before_gt = i + 1 < n && tok.byte(i + 1) == 62
+            let after_redir = i > 0 && (tok.byte(i - 1) == 60 || tok.byte(i - 1) == 62)
+            if !before_gt && !after_redir {
+                return true
+            }
+        } else if b == 40 || b == 41 || b == 59 || b == 124 || b == 10 {
+            return true
+        }
+    }
+    false
+}
+
+/// Match `REDIRECTS = /[<>]&?$/`.
+priv fn token_redirects(tok: str) -> bool {
+    let n = tok.len()
+    if n == 0 {
+        return false
+    }
+    let last = tok.byte(n - 1)
+    if last == 60 || last == 62 {
+        return true
+    }
+    last == 38 && n >= 2 && (tok.byte(n - 2) == 60 || tok.byte(n - 2) == 62)
+}
+
+priv fn is_fd_number(tok: str) -> bool {
+    if tok.is_empty() {
+        return false
+    }
+    for i in 0..tok.len() {
+        let b = tok.byte(i)
+        if b < 48 || b > 57 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn python_subcommands(tokens: [str]) -> Vec<Vec<str>> {
+    let subcommands: Vec<Vec<str>> = []
+    let current: Vec<str> = []
+    let skip_next = false
+    for tok in tokens {
+        if is_operator_token(tok) {
+            if !current.is_empty() {
+                subcommands.push(std.mem.take(mut current))
+            }
+            skip_next = false
+        } else if skip_next {
+            skip_next = false
+        } else if is_redirect_operator(tok) {
+            skip_next = true
+        } else {
+            current.push(tok.clone())
+        }
+    }
+    if !current.is_empty() {
+        subcommands.push(move current)
+    }
+    subcommands
+}
+
+pub fn shell_subcommands(raw_tokens: [str]) -> Vec<Vec<str>> {
+    let tokens: Vec<str> = Vec.with_capacity(raw_tokens.len())
+    for raw in raw_tokens {
+        tokens.push(normalize_clobber(raw))
+    }
+    let subcommands: Vec<Vec<str>> = []
+    let current: Vec<str> = []
+    let skip_operand = false
+    let n = tokens.len()
+    for index in 0..n {
+        let tok = tokens[index]
+        if is_shell_operator_run(tok) {
+            if operator_separates(tok) && !current.is_empty() {
+                subcommands.push(std.mem.take(mut current))
+            }
+            skip_operand = token_redirects(tok)
+        } else if skip_operand {
+            skip_operand = false
+        } else {
+            let next = if index + 1 < n { tokens[index + 1] } else { "" }
+            if !(is_fd_number(tok) && token_redirects(next)) {
+                current.push(tok.clone())
+            }
+        }
+    }
+    if !current.is_empty() {
+        subcommands.push(move current)
+    }
+    subcommands
+}
+
+priv fn is_note_targeting_verb(verb: str) -> bool {
+    verb == "read"
+        || verb == "append"
+        || verb == "prepend"
+        || verb == "delete"
+        || verb == "move"
+        || verb == "rename"
+        || verb == "backlinks"
+        || verb == "links"
+        || verb == "outline"
+        || verb == "file"
+        || verb == "wordcount"
+        || verb == "property:read"
+        || verb == "property:set"
+        || verb == "property:remove"
+        || verb == "diff"
+        || verb == "history"
+        || verb == "history:read"
+        || verb == "history:restore"
+        || verb == "sync:read"
+        || verb == "sync:restore"
+        || verb == "sync:history"
+}
+
+priv fn obsidian_cli_verb(tokens: [str]) -> Option<str> {
+    if tokens.is_empty() || path_basename(tokens[0]) != "obsidian-cli" {
+        return .None
+    }
+    for i in 1..tokens.len() {
+        let tok = tokens[i]
+        if tok.starts_with("vault=") || tok.starts_with("-") {
+            continue
+        }
+        return .Some(tok.clone())
+    }
+    .None
+}
+
+pub fn check_obsidian_cli(tokens: [str]) -> Option<str> {
+    let .Some(verb) = obsidian_cli_verb(tokens) else {
+        return .None
+    }
+    if !is_note_targeting_verb(verb) {
+        return .None
+    }
+    for tok in tokens {
+        if tok.starts_with("file=") || tok.starts_with("path=") {
+            return .None
+        }
+    }
+    .Some("obsidian-cli '$verb' names no file= or path=: it will silently act on whatever note is currently focused in the Obsidian app. Pass file=<name> (resolves like a wikilink) or path=<exact/path.md> to target the note explicitly.")
+}
+
+priv fn mv_rm_args(tokens: [str]) -> Option<Vec<str>> {
+    if tokens.is_empty() {
+        return .None
+    }
+    let name = path_basename(tokens[0])
+    let start: u64 = 0
+    if name == "mv" || name == "rm" {
+        start = 1
+    } else if name == "git" && tokens.len() >= 2 && (tokens[1] == "mv" || tokens[1] == "rm") {
+        start = 2
+    } else {
+        return .None
+    }
+    let out: Vec<str> = []
+    for i in start..tokens.len() {
+        if !tokens[i].starts_with("-") {
+            out.push(tokens[i].clone())
+        }
+    }
+    .Some(move out)
+}
+
+priv fn check_vault_mv_rm(
+    tokens: [str],
+    args: [str],
+    cwd: Option<str>,
+    roots: [str],
+    raw_command: str,
+) -> Option<str> needs { ShellFs } {
+    let name = path_basename(tokens[0])
+    let program = if name == "git" && tokens.len() >= 2 {
+        "git ${tokens[1]}"
+    } else {
+        name
+    }
+    for arg in args {
+        if !arg.starts_with("/") && cwd is .None {
+            continue
+        }
+        let joined = if arg.starts_with("/") {
+            arg.clone()
+        } else {
+            let c = cwd ?? "/"
+            let rel = if arg.is_empty() { "." } else { arg }
+            join_path(c, rel)
+        }
+        let path = realpath(joined)
+        if path_suffix(path) != ".md" {
+            continue
+        }
+        for root in roots {
+            if is_under(path, root) {
+                return .Some("'$raw_command' touches a vault note ($path) with raw $program: this orphans any wikilinks pointing at it. Use `obsidian-cli move file=<name> to=<dest>` (or `obsidian-cli rename`) so backlinks get rewritten.")
+            }
+        }
+    }
+    .None
+}
+
+priv fn resolve_roots(raw_roots: [str]) -> Vec<str> needs { ShellFs } {
+    let out: Vec<str> = []
+    for r in raw_roots {
+        if !r.starts_with("/") {
+            continue
+        }
+        let resolved = realpath(r)
+        let dup = for existing in out {
+            if existing == resolved {
+                break true
+            }
+        } else {
+            false
+        }
+        if !dup {
+            out.push(move resolved)
+        }
+    }
+    out
+}
+
+priv fn token_check(
+    command: str,
+    cwd: Option<str>,
+    resolved_roots: [str],
+) -> Option<str> needs { ShellFs } {
+    let subcommands: Vec<Vec<str>> = []
+    if (try shlex_split_with_operators(command)).ok() is .Some(py_toks) {
+        let subs = python_subcommands(py_toks.view_of())
+        subcommands.append_move(move subs)
+    }
+    if (try shlex_split_shell_lines(command)).ok() is .Some(sh_toks) {
+        let subs = shell_subcommands(sh_toks.view_of())
+        subcommands.append_move(move subs)
+    }
+    if subcommands.is_empty() {
+        return .None
+    }
+    for sub in subcommands {
+        if check_obsidian_cli(sub.view_of()) is .Some(msg) {
+            return .Some(move msg)
+        }
+    }
+    let has_mv_rm = for sub in subcommands {
+        if mv_rm_args(sub.view_of()) is .Some(_) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_mv_rm || resolved_roots.is_empty() {
+        return .None
+    }
+    let resolved_cwd: Option<str> = if cwd is .Some(c) {
+        .Some(realpath(c))
+    } else {
+        .None
+    }
+    for sub in subcommands {
+        if mv_rm_args(sub.view_of()) is .Some(args) {
+            if check_vault_mv_rm(sub.view_of(), args.view_of(), resolved_cwd, resolved_roots, command) is .Some(msg) {
+                return .Some(move msg)
+            }
+        }
+    }
+    .None
+}
+
+priv fn grammar_check(
+    command: str,
+    cwd: Option<str>,
+    resolved_roots: [str],
+) -> Option<str> needs { ShellFs } {
+    let found = invocations(command)
+    for inv in found {
+        if check_obsidian_cli(inv.words.view_of()) is .Some(msg) {
+            return .Some(move msg)
+        }
+    }
+    if resolved_roots.is_empty() {
+        return .None
+    }
+    let resolved_cwd: Option<str> = if cwd is .Some(c) {
+        .Some(realpath(c))
+    } else {
+        .None
+    }
+    for inv in found {
+        if vault_denial(inv, resolved_cwd, resolved_roots, command) is .Some(msg) {
+            return .Some(move msg)
+        }
+    }
+    .None
+}
+
+/// The deny message for `command`, or `None` to approve.
+/// Matches `cli/src/hooks/guard.ts:checkCommand`.
+pub fn check_command(
+    command: str,
+    cwd: Option<str>,
+    roots: [str],
+) -> Option<str> needs { ShellFs } {
+    if !may_name_guarded_command(command) {
+        return .None
+    }
+    let resolved_roots = resolve_roots(roots)
+    if token_check(command, cwd, resolved_roots.view_of()) is .Some(msg) {
+        return .Some(move msg)
+    }
+    grammar_check(command, cwd, resolved_roots.view_of())
+}

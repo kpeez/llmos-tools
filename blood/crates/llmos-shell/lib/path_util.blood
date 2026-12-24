@@ -1,0 +1,389 @@
+namespace llmos_shell;
+
+@derive(std.Eq, std.Show)
+pub struct FsEntry {
+    pub name: str,
+    pub is_dir: bool,
+    pub is_file: bool,
+}
+
+/// Pure filesystem abstraction so `llmos_shell` carries `caps: []`.
+pub service ShellFs {
+    fn is_symlink(path: str) -> bool;
+    fn read_link(path: str) -> Option<str>;
+    fn is_dir(path: str) -> bool;
+    fn read_dir(path: str) -> Option<Vec<FsEntry>>;
+    fn read_file_bounded(path: str, max_bytes: u64) -> Option<str>;
+    fn home_dir() -> str;
+}
+
+pub const MAX_SYMLINKS: u64 = 40
+
+pub fn path_basename(token: str) -> str {
+    let n = token.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if token.byte(i) == 47 {
+            let sub: view str = token[i + 1..n]
+            return sub.to_owned()
+        }
+    }
+    token.clone()
+}
+
+pub fn path_dirname(path: str) -> str {
+    let n = path.len()
+    let i = n
+    while i > 0 {
+        i -= 1
+        if path.byte(i) == 47 {
+            if i == 0 {
+                return "/"
+            }
+            let sub: view str = path[0..i]
+            return sub.to_owned()
+        }
+    }
+    "/"
+}
+
+pub fn join_path(base: str, name: str) -> str {
+    if name.starts_with("/") {
+        return name.clone()
+    }
+    if base.ends_with("/") {
+        return "$base$name"
+    }
+    "$base/$name"
+}
+
+pub fn expand_user(path: str) -> str needs { ShellFs } {
+    let raw_home = ShellFs.home_dir()
+    let end = raw_home.len()
+    while end > 0 && raw_home.byte(end - 1) == 47 {
+        end -= 1
+    }
+    let home: view str = raw_home[0..end]
+    if path == "~" {
+        if home.is_empty() {
+            return "/"
+        }
+        return home.to_owned()
+    }
+    if path.starts_with("~/") {
+        let rest: view str = path[1..path.len()]
+        return "$home$rest"
+    }
+    path.clone()
+}
+
+/// POSIX `path.extname(path).toLowerCase()` matching Node/Bun `common.ts:suffix`.
+pub fn path_suffix(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) == 47 {
+        end -= 1
+    }
+    if end == 0 {
+        return ""
+    }
+    let start_part: u64 = 0
+    let k = end
+    while k > 0 {
+        k -= 1
+        if path.byte(k) == 47 {
+            start_part = k + 1
+            break
+        }
+    }
+    let last_dot: Option<u64> = .None
+    let j = end
+    while j > start_part {
+        j -= 1
+        if path.byte(j) == 46 {
+            last_dot = .Some(j)
+            break
+        }
+    }
+    let .Some(dot) = last_dot else {
+        return ""
+    }
+    if dot == start_part {
+        return ""
+    }
+    if dot + 1 == end && dot == start_part + 1 && path.byte(start_part) == 46 {
+        return ""
+    }
+    let b = std.bytes.Bytes.with_capacity(end - dot)
+    for idx in dot..end {
+        let ch = path.byte(idx)
+        if ch >= 65 && ch <= 90 {
+            b.push_byte(ch + 32)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.to_str() ?? ""
+}
+
+pub fn is_under(path: str, root: str) -> bool {
+    if path == root {
+        return true
+    }
+    if root.ends_with("/") {
+        return path.starts_with(root)
+    }
+    path.len() > root.len() && path.starts_with(root) && path.byte(root.len()) == 47
+}
+
+/// Component-by-component symlink & `..` resolution matching `cli/src/hooks/common.ts:realpath`.
+pub fn realpath(path: str) -> str needs { ShellFs } {
+    if !path.starts_with("/") {
+        return path.clone()
+    }
+    // Use a stack of pending path components (reversed for O(1) pop/push).
+    let pending: Vec<str> = []
+    push_split_rev(mut pending, path)
+    let resolved = std.bytes.Bytes.new()
+    let links: u64 = 0
+
+    while !pending.is_empty() {
+        let name = pending.pop() ?? ""
+        if name.is_empty() || name == "." {
+            continue
+        }
+        if name == ".." {
+            let rlen = resolved.len()
+            let cut = rlen
+            while cut > 0 {
+                cut -= 1
+                if resolved.view_of()[cut] == 47 {
+                    break
+                }
+            }
+            resolved.truncate(cut)
+            continue
+        }
+        let saved = resolved.len()
+        resolved.push_byte(47)
+        resolved.push_str(name)
+        let next = resolved.to_str() ?? ""
+        let target: Option<str> = if links < MAX_SYMLINKS && ShellFs.is_symlink(next) {
+            ShellFs.read_link(next)
+        } else {
+            .None
+        }
+        if target is .Some(t) {
+            links += 1
+            if t.starts_with("/") {
+                resolved.clear()
+            } else {
+                resolved.truncate(saved)
+            }
+            push_split_rev(mut pending, t)
+        }
+    }
+
+    if resolved.is_empty() {
+        return "/"
+    }
+    resolved.to_str() ?? "/"
+}
+
+priv fn push_split_rev(mut pending: Vec<str>, s: str) {
+    let parts = s.split("/")
+    let i = parts.len()
+    while i > 0 {
+        i -= 1
+        pending.push(parts[i].clone())
+    }
+}
+
+priv enum GlobTok {
+    AnyMany,
+    AnyOne,
+    Lit(std.text.Char),
+    Class {
+        negated: bool,
+        chars: Vec<std.text.Char>,
+        ranges: Vec<(std.text.Char, std.text.Char)>,
+    },
+}
+
+priv fn to_chars(s: str) -> Vec<std.text.Char> {
+    let cps: Vec<std.text.Char> = []
+    let pos: u64 = 0
+    let n = s.len()
+    while pos < n {
+        let d = std.text.decode_char(s, pos)
+        cps.push(d.c)
+        pos += d.len
+    }
+    cps
+}
+
+/// Compile `globToRegExp(pattern, ignoreCase)` from `shell-grammar.ts`.
+/// Stores raw codepoints and validates raw range order (`lo <= hi`), matching JS RegExp.
+/// Returns `None` when the JS RegExp constructor would throw (unclosed `[` or `lo > hi`),
+/// in which case `shell-grammar.ts` falls back to `/^/` (matches everything).
+priv fn compile_glob(pattern: str) -> Option<Vec<GlobTok>> {
+    let cps = to_chars(pattern)
+    let out: Vec<GlobTok> = []
+    let i: u64 = 0
+    let n = cps.len()
+    while i < n {
+        let c = cps[i]
+        if c == 42 {
+            // *
+            out.push(GlobTok.AnyMany)
+            i += 1
+        } else if c == 63 {
+            // ?
+            out.push(GlobTok.AnyOne)
+            i += 1
+        } else if c == 91 {
+            // [
+            i += 1
+            if i >= n {
+                return .None
+            }
+            let negated = false
+            if cps[i] == 94 {
+                negated = true
+                i += 1
+            }
+            let chars: Vec<std.text.Char> = []
+            let ranges: Vec<(std.text.Char, std.text.Char)> = []
+            let closed = false
+            while i < n {
+                let ch = cps[i]
+                if ch == 93 {
+                    closed = true
+                    i += 1
+                    break
+                }
+                let elem = ch
+                if ch == 92 && i + 1 < n {
+                    i += 1
+                    elem = cps[i]
+                }
+                i += 1
+                // Check for a-z range using raw codepoints before any case folding.
+                if i + 1 < n && cps[i] == 45 && cps[i + 1] != 93 {
+                    i += 1
+                    let hi = cps[i]
+                    if hi == 92 && i + 1 < n {
+                        i += 1
+                        hi = cps[i]
+                    }
+                    i += 1
+                    if elem > hi {
+                        return .None
+                    }
+                    ranges.push((elem, hi))
+                } else {
+                    chars.push(elem)
+                }
+            }
+            if !closed {
+                return .None
+            }
+            out.push(GlobTok.Class { negated, chars, ranges })
+        } else {
+            out.push(GlobTok.Lit(c))
+            i += 1
+        }
+    }
+    .Some(move out)
+}
+
+priv fn glob_char_eq(a: std.text.Char, b: std.text.Char, ignore_case: bool) -> bool {
+    if a == b {
+        return true
+    }
+    if !ignore_case {
+        return false
+    }
+    std.text.fold_char(a) == std.text.fold_char(b)
+        || std.text.upper_char(a) == std.text.upper_char(b)
+        || std.text.lower_char(a) == std.text.lower_char(b)
+}
+
+priv fn glob_in_range(ch: std.text.Char, lo: std.text.Char, hi: std.text.Char, ignore_case: bool) -> bool {
+    if ch >= lo && ch <= hi {
+        return true
+    }
+    if !ignore_case {
+        return false
+    }
+    let lc = std.text.lower_char(ch)
+    if lc >= lo && lc <= hi {
+        return true
+    }
+    let uc = std.text.upper_char(ch)
+    if uc >= lo && uc <= hi {
+        return true
+    }
+    let fc = std.text.fold_char(ch)
+    fc >= lo && fc <= hi
+}
+
+priv fn glob_tok_matches(tok: GlobTok, ch: std.text.Char, ignore_case: bool) -> bool {
+    match tok {
+        .AnyMany => ch != 47,
+        .AnyOne => ch != 47,
+        .Lit(expected) => glob_char_eq(ch, expected, ignore_case),
+        .Class { negated, chars, ranges } => {
+            let hit = for x in chars {
+                if glob_char_eq(ch, x, ignore_case) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !hit {
+                hit = for r in ranges {
+                    let (lo, hi) = r
+                    if glob_in_range(ch, lo, hi, ignore_case) {
+                        break true
+                    }
+                } else {
+                    false
+                }
+            }
+            if negated { !hit } else { hit }
+        },
+    }
+}
+
+/// Linear-time glob matcher matching `globToRegExp(pattern, ignoreCase)` in `shell-grammar.ts`.
+pub fn glob_match(pattern: str, text: str, ignore_case: bool) -> bool {
+    let .Some(toks) = compile_glob(pattern) else {
+        // JS RegExp threw -> fallback `/^/` matches everything.
+        return true
+    }
+    let cps = to_chars(text)
+    let pn = toks.len()
+    let tn = cps.len()
+    // DP row: prev[j] = toks[0..i] matches cps[0..j]
+    let prev: Vec<bool> = Vec.with_capacity(tn + 1)
+    prev.push(true)
+    for _ in 0..tn {
+        prev.push(false)
+    }
+    for i in 0..pn {
+        let cur: Vec<bool> = Vec.with_capacity(tn + 1)
+        let is_star = toks[i] is .AnyMany
+        cur.push(is_star && prev[0])
+        for j in 0..tn {
+            let ok = if is_star {
+                prev[j + 1] || (cur[j] && cps[j] != 47)
+            } else {
+                prev[j] && glob_tok_matches(toks[i], cps[j], ignore_case)
+            }
+            cur.push(ok)
+        }
+        prev = move cur
+    }
+    prev[tn]
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "shell_oracle"
+    entry: "shell_oracle.main"
+    caps: [.Fs, .Env, .Stdio]
+    deps: [
+        Dep { name: "llmos_shell", source: .Path { path: "../lib" }, caps: [] }
+    ]
+}

@@ -1,0 +1,226 @@
+namespace llmos_shell;
+
+@derive(std.Eq, std.Show, Copy)
+pub enum ShlexError {
+    UnterminatedQuote,
+    TrailingEscape,
+}
+
+@derive(std.Eq, Copy)
+priv enum LexState {
+    Done,
+    Space,
+    Word,
+    Punct,
+    SingleQuote,
+    DoubleQuote,
+    Escape,
+}
+
+@derive(Copy)
+priv struct ShlexOptions {
+    punctuation: bool,
+    has_hash_comment: bool,
+    shell_lines: bool,
+}
+
+priv fn is_ws(c: u32, shell_lines: bool) -> bool {
+    if shell_lines {
+        c == 32 || c == 9 || c == 13
+    } else {
+        c == 32 || c == 9 || c == 13 || c == 10
+    }
+}
+
+priv fn is_punct(c: u32, punctuation: bool, shell_lines: bool) -> bool {
+    if !punctuation {
+        return false
+    }
+    if c == 40 || c == 41 || c == 59 || c == 60 || c == 62 || c == 124 || c == 38 {
+        return true
+    }
+    shell_lines && c == 10
+}
+
+priv fn is_quote_state(s: LexState) -> bool {
+    s == LexState.SingleQuote || s == LexState.DoubleQuote
+}
+
+priv fn quote_char(s: LexState) -> u32 {
+    if s == LexState.SingleQuote {
+        39
+    } else {
+        34
+    }
+}
+
+priv fn shlex_tokens(input: str, opts: ShlexOptions) -> Vec<str> fails { ShlexError } {
+    let shell_lines = opts.punctuation && opts.shell_lines
+    let n = input.len()
+    let pos: u64 = 0
+    let pushback: Vec<u32> = []
+    let found: Vec<str> = []
+    let state = LexState.Space
+
+    loop {
+        let quoted = false
+        let escaped_state = LexState.Space
+        let tok = std.text.Builder.new()
+        let has_token = false
+
+        loop {
+            if state == LexState.Done {
+                has_token = false
+                break
+            }
+
+            let has_ch = false
+            let ch: u32 = 0
+            if opts.punctuation && !pushback.is_empty() {
+                ch = pushback.pop() ?? 0
+                has_ch = true
+            } else if pos < n {
+                ch = std.text.scalar_at(input, pos)
+                let step = std.text.scalar_len(input.byte(pos))
+                pos += if step == 0 { 1 } else { step }
+                has_ch = true
+            }
+
+            if state == LexState.Space {
+                if !has_ch {
+                    state = LexState.Done
+                    break
+                } else if is_ws(ch, shell_lines) {
+                    if has_token || quoted {
+                        break
+                    }
+                } else if opts.has_hash_comment && ch == 35 {
+                    while pos < n && input.byte(pos) != 10 {
+                        pos += 1
+                    }
+                    if !shell_lines && pos < n {
+                        pos += 1
+                    }
+                } else if ch == 92 {
+                    escaped_state = LexState.Word
+                    state = LexState.Escape
+                } else if is_punct(ch, opts.punctuation, shell_lines) {
+                    let _ = tok.push_scalar(ch)
+                    has_token = true
+                    state = LexState.Punct
+                } else if ch == 39 {
+                    state = LexState.SingleQuote
+                } else if ch == 34 {
+                    state = LexState.DoubleQuote
+                } else {
+                    let _ = tok.push_scalar(ch)
+                    has_token = true
+                    state = LexState.Word
+                }
+            } else if is_quote_state(state) {
+                quoted = true
+                if !has_ch {
+                    fail ShlexError.UnterminatedQuote
+                }
+                if ch == quote_char(state) {
+                    state = LexState.Word
+                } else if ch == 92 && state == LexState.DoubleQuote {
+                    escaped_state = state
+                    state = LexState.Escape
+                } else {
+                    let _ = tok.push_scalar(ch)
+                    has_token = true
+                }
+            } else if state == LexState.Escape {
+                if !has_ch {
+                    fail ShlexError.TrailingEscape
+                }
+                if shell_lines && ch == 10 {
+                    if is_quote_state(escaped_state) {
+                        state = escaped_state
+                    } else if has_token || quoted {
+                        state = LexState.Word
+                    } else {
+                        state = LexState.Space
+                    }
+                    continue
+                }
+                if is_quote_state(escaped_state) && ch != 92 && ch != quote_char(escaped_state) {
+                    let _ = tok.push_scalar(92)
+                    has_token = true
+                }
+                let _ = tok.push_scalar(ch)
+                has_token = true
+                state = escaped_state
+            } else {
+                // Word or Punct
+                if !has_ch {
+                    state = LexState.Done
+                    break
+                } else if is_ws(ch, shell_lines) {
+                    state = LexState.Space
+                    if has_token || quoted {
+                        break
+                    }
+                } else if opts.has_hash_comment && ch == 35 {
+                    while pos < n && input.byte(pos) != 10 {
+                        pos += 1
+                    }
+                    if !shell_lines && pos < n {
+                        pos += 1
+                    }
+                    state = LexState.Space
+                    if has_token || quoted {
+                        break
+                    }
+                } else if state == LexState.Punct {
+                    if is_punct(ch, opts.punctuation, shell_lines) {
+                        let _ = tok.push_scalar(ch)
+                        has_token = true
+                    } else {
+                        if !is_ws(ch, shell_lines) {
+                            pushback.push(ch)
+                        }
+                        state = LexState.Space
+                        break
+                    }
+                } else if ch == 39 {
+                    state = LexState.SingleQuote
+                } else if ch == 34 {
+                    state = LexState.DoubleQuote
+                } else if ch == 92 {
+                    escaped_state = LexState.Word
+                    state = LexState.Escape
+                } else if !is_punct(ch, opts.punctuation, shell_lines) {
+                    let _ = tok.push_scalar(ch)
+                    has_token = true
+                } else {
+                    pushback.push(ch)
+                    state = LexState.Space
+                    break
+                }
+            }
+        }
+
+        let s = tok.finish()
+        if s.is_empty() && !quoted {
+            return found
+        }
+        found.push(move s)
+    }
+}
+
+/// Python's `shlex.split(command)`.
+pub fn shlex_split(command: str) -> Vec<str> fails { ShlexError } {
+    shlex_tokens(command, ShlexOptions { punctuation: false, has_hash_comment: false, shell_lines: false })?
+}
+
+/// Python's `list(shlex.shlex(command, posix=True, punctuation_chars=True))` with `whitespace_split = True`.
+pub fn shlex_split_with_operators(command: str) -> Vec<str> fails { ShlexError } {
+    shlex_tokens(command, ShlexOptions { punctuation: true, has_hash_comment: true, shell_lines: false })?
+}
+
+/// `shlex_split_with_operators` with shell-style newlines and line continuations.
+pub fn shlex_split_shell_lines(command: str) -> Vec<str> fails { ShlexError } {
+    shlex_tokens(command, ShlexOptions { punctuation: true, has_hash_comment: true, shell_lines: true })?
+}

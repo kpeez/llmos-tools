@@ -1,0 +1,956 @@
+namespace llmos_shell;
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Invocation {
+    pub words: Vec<str>,
+    pub feeders: Vec<Vec<str>>,
+    pub stdin_file: Option<str>,
+    pub via_xargs: bool,
+}
+
+pub const MAX_INVOCATION_DEPTH: u64 = 4
+pub const MAX_ENTRIES: u64 = 20000
+pub const MAX_LIST_BYTES: u64 = 1000000
+
+priv fn is_shell_name(name: str) -> bool {
+    name == "sh" || name == "bash" || name == "zsh" || name == "dash" || name == "ksh"
+}
+
+priv fn is_shell_command_flag(token: str) -> bool {
+    let n = token.len()
+    if n < 2 || token.byte(0) != 45 {
+        return false
+    }
+    let has_c = false
+    for i in 1..n {
+        let b = token.byte(i)
+        if b < 97 || b > 122 {
+            return false
+        }
+        if b == 99 {
+            has_c = true
+        }
+    }
+    has_c
+}
+
+priv fn is_env_assignment(token: str) -> bool {
+    let n = token.len()
+    if n < 2 {
+        return false
+    }
+    let b0 = token.byte(0)
+    if !((b0 >= 65 && b0 <= 90) || (b0 >= 97 && b0 <= 122) || b0 == 95) {
+        return false
+    }
+    let i: u64 = 1
+    while i < n {
+        let b = token.byte(i)
+        if b == 61 {
+            return true
+        }
+        if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95) {
+            return false
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn is_wrapper_name(name: str) -> bool {
+    name == "sudo"
+        || name == "doas"
+        || name == "env"
+        || name == "timeout"
+        || name == "nice"
+        || name == "ionice"
+        || name == "nohup"
+        || name == "time"
+        || name == "command"
+        || name == "builtin"
+        || name == "exec"
+        || name == "stdbuf"
+        || name == "setsid"
+        || name == "xargs"
+}
+
+priv fn wrapper_flag_takes_arg(name: str, flag: str) -> bool {
+    if name == "sudo" {
+        return flag == "-u" || flag == "-g" || flag == "-h" || flag == "-p"
+            || flag == "-C" || flag == "-D" || flag == "-R" || flag == "-T"
+            || flag == "-U" || flag == "-r" || flag == "-t"
+    }
+    if name == "doas" {
+        return flag == "-u" || flag == "-C"
+    }
+    if name == "env" {
+        return flag == "-u" || flag == "-C" || flag == "-S"
+    }
+    if name == "timeout" {
+        return flag == "-s" || flag == "-k"
+    }
+    if name == "nice" {
+        return flag == "-n"
+    }
+    if name == "ionice" {
+        return flag == "-c" || flag == "-n" || flag == "-p" || flag == "-P" || flag == "-u"
+    }
+    if name == "exec" {
+        return flag == "-a"
+    }
+    if name == "stdbuf" {
+        return flag == "-i" || flag == "-o" || flag == "-e"
+    }
+    if name == "xargs" {
+        return flag == "-I" || flag == "-n" || flag == "-P" || flag == "-L"
+            || flag == "-d" || flag == "-s" || flag == "-E" || flag == "-a"
+            || flag == "-J" || flag == "-R" || flag == "-S"
+    }
+    false
+}
+
+priv fn skip_wrapper(words: [str], name: str) -> Vec<str> {
+    let index: u64 = 1
+    let duration_seen = false
+    let n = words.len()
+    while index < n {
+        let token = words[index]
+        if token == "--" {
+            index += 1
+            break
+        }
+        if token.starts_with("-") && token.len() > 1 {
+            if wrapper_flag_takes_arg(name, token) {
+                index += 2
+            } else {
+                index += 1
+            }
+        } else if name == "env" && is_env_assignment(token) {
+            index += 1
+        } else if name == "timeout" && !duration_seen && !token.is_empty()
+            && token.byte(0) >= 48 && token.byte(0) <= 57 {
+            duration_seen = true
+            index += 1
+        } else {
+            break
+        }
+    }
+    let rest: Vec<str> = []
+    while index < n {
+        rest.push(words[index].clone())
+        index += 1
+    }
+    rest
+}
+
+priv fn words_of_simple(s: ShellSimple) -> Vec<str> {
+    let words: Vec<str> = []
+    if s.name is .Some(w) {
+        words.push(w.value.clone())
+    }
+    for w in s.suffix_words {
+        words.push(w.value.clone())
+    }
+    words
+}
+
+priv fn heredoc_text_of(s: ShellSimple) -> Option<str> {
+    for r in s.suffix_redirects {
+        if r.op == "<<" || r.op == "<<-" {
+            if r.heredoc_body is .Some(txt) {
+                return .Some(txt.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn stdin_file_of(s: ShellSimple) -> Option<str> {
+    for r in s.suffix_redirects {
+        if r.op == "<" {
+            if r.target is .Some(t) {
+                return .Some(t.value.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn shell_script_of(words: [str], move here: Option<str>) -> Option<str> {
+    for i in 1..words.len() {
+        if is_shell_command_flag(words[i]) {
+            if i + 1 < words.len() {
+                return .Some(words[i + 1].clone())
+            }
+            return .None
+        }
+    }
+    here
+}
+
+priv fn clone_feeders(feeders: [Vec<str>]) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = Vec.with_capacity(feeders.len())
+    for f in feeders {
+        let row: Vec<str> = Vec.with_capacity(f.len())
+        for w in f {
+            row.push(w.clone())
+        }
+        out.push(move row)
+    }
+    out
+}
+
+priv fn add_invocation(
+    s: ShellSimple,
+    feeders: [Vec<str>],
+    mut out: Vec<Invocation>,
+    depth: u64,
+) {
+    let words = words_of_simple(s)
+    let via_xargs = false
+    for _ in 0..8 {
+        if words.is_empty() {
+            break
+        }
+        let name = path_basename(words[0])
+        if is_shell_name(name) || name == "eval" {
+            let script_opt: Option<str> = if name == "eval" {
+                let tail: Vec<str> = []
+                for j in 1..words.len() {
+                    tail.push(words[j].clone())
+                }
+                .Some(std.text.join(tail, " "))
+            } else {
+                shell_script_of(words.view_of(), move heredoc_text_of(s))
+            }
+            if script_opt is .Some(script) {
+                if depth < MAX_INVOCATION_DEPTH {
+                    let parsed = parse_script(script)
+                    let empty_feeders: Vec<Vec<str>> = []
+                    collect_script(parsed, empty_feeders.view_of(), mut out, depth + 1)
+                }
+            }
+            return
+        }
+        if !is_wrapper_name(name) {
+            break
+        }
+        if name == "xargs" {
+            via_xargs = true
+        }
+        words = skip_wrapper(words.view_of(), name)
+    }
+    if !words.is_empty() {
+        out.push(Invocation {
+            words,
+            feeders: clone_feeders(feeders),
+            stdin_file: stdin_file_of(s),
+            via_xargs,
+        })
+    }
+}
+
+priv fn collect_word_scripts(w: ShellWord, mut out: Vec<Invocation>, depth: u64) {
+    let empty_feeders: Vec<Vec<str>> = []
+    for sc in w.scripts {
+        collect_script(sc, empty_feeders.view_of(), mut out, depth)
+    }
+}
+
+priv fn collect_redirect_scripts(r: ShellRedirect, mut out: Vec<Invocation>, depth: u64) {
+    if r.target is .Some(t) {
+        collect_word_scripts(t, mut out, depth)
+    }
+    let empty_feeders: Vec<Vec<str>> = []
+    for sc in r.heredoc_scripts {
+        collect_script(sc, empty_feeders.view_of(), mut out, depth)
+    }
+}
+
+priv fn collect_stmts(
+    stmts: [ShellStatement],
+    feeders: [Vec<str>],
+    mut out: Vec<Invocation>,
+    depth: u64,
+) {
+    for stmt in stmts {
+        for pipe in stmt.and_or {
+            if pipe.commands.len() > 1 {
+                let earlier: Vec<Vec<str>> = []
+                for cmd in pipe.commands {
+                    collect_cmd(cmd, earlier.view_of(), mut out, depth)
+                    if cmd is .Simple(s) {
+                        earlier.push(words_of_simple(s))
+                    }
+                }
+            } else {
+                for cmd in pipe.commands {
+                    collect_cmd(cmd, feeders, mut out, depth)
+                }
+            }
+        }
+    }
+}
+
+priv fn collect_cmd(
+    cmd: ShellCommand,
+    feeders: [Vec<str>],
+    mut out: Vec<Invocation>,
+    depth: u64,
+) {
+    match cmd {
+        .Simple(s) => {
+            add_invocation(s, feeders, mut out, depth)
+            if s.name is .Some(w) {
+                collect_word_scripts(w, mut out, depth)
+            }
+            for w in s.prefix_words {
+                collect_word_scripts(w, mut out, depth)
+            }
+            for r in s.prefix_redirects {
+                collect_redirect_scripts(r, mut out, depth)
+            }
+            for w in s.suffix_words {
+                collect_word_scripts(w, mut out, depth)
+            }
+            for w in s.suffix_assigns {
+                collect_word_scripts(w, mut out, depth)
+            }
+            for r in s.suffix_redirects {
+                collect_redirect_scripts(r, mut out, depth)
+            }
+        },
+        .Group { body, redirects } => {
+            collect_stmts(body.view_of(), feeders, mut out, depth)
+            for r in redirects {
+                collect_redirect_scripts(r, mut out, depth)
+            }
+        },
+        .If { clauses, bodies, else_body, redirects } => {
+            let n = clauses.len()
+            for i in 0..n {
+                collect_stmts(clauses[i].view_of(), feeders, mut out, depth)
+                if i < bodies.len() {
+                    collect_stmts(bodies[i].view_of(), feeders, mut out, depth)
+                }
+            }
+            collect_stmts(else_body.view_of(), feeders, mut out, depth)
+            for r in redirects {
+                collect_redirect_scripts(r, mut out, depth)
+            }
+        },
+        .While { clause, body, redirects } => {
+            collect_stmts(clause.view_of(), feeders, mut out, depth)
+            collect_stmts(body.view_of(), feeders, mut out, depth)
+            for r in redirects {
+                collect_redirect_scripts(r, mut out, depth)
+            }
+        },
+        .For { wordlist, body, redirects } => {
+            for w in wordlist {
+                collect_word_scripts(w, mut out, depth)
+            }
+            collect_stmts(body.view_of(), feeders, mut out, depth)
+            for r in redirects {
+                collect_redirect_scripts(r, mut out, depth)
+            }
+        },
+        .Case { word, patterns, bodies, redirects } => {
+            collect_word_scripts(word, mut out, depth)
+            for p in patterns {
+                collect_word_scripts(p, mut out, depth)
+            }
+            for b in bodies {
+                collect_stmts(b.view_of(), feeders, mut out, depth)
+            }
+            for r in redirects {
+                collect_redirect_scripts(r, mut out, depth)
+            }
+        },
+        .Test { words, redirects } => {
+            for w in words {
+                collect_word_scripts(w, mut out, depth)
+            }
+            for r in redirects {
+                collect_redirect_scripts(r, mut out, depth)
+            }
+        },
+        .Arith { redirects } => {
+            for r in redirects {
+                collect_redirect_scripts(r, mut out, depth)
+            }
+        },
+    }
+}
+
+priv fn collect_script(
+    script: ShellScript,
+    feeders: [Vec<str>],
+    mut out: Vec<Invocation>,
+    depth: u64,
+) {
+    collect_stmts(script.statements.view_of(), feeders, mut out, depth)
+}
+
+/// Every simple command of `command`, wrappers removed.
+pub fn invocations(command: str) -> Vec<Invocation> {
+    let out: Vec<Invocation> = []
+    let parsed = parse_script(command)
+    let empty_feeders: Vec<Vec<str>> = []
+    collect_script(parsed, empty_feeders.view_of(), mut out, 0)
+    out
+}
+
+// --- Vault denial analysis (`shell-grammar.ts`) ---
+
+priv struct FindPattern {
+    pattern: str,
+    ignore_case: bool,
+}
+
+priv fn matches_patterns(patterns: [FindPattern], name: str) -> bool {
+    if patterns.is_empty() {
+        return true
+    }
+    for p in patterns {
+        if glob_match(p.pattern, name, p.ignore_case) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_hidden_name(name: str) -> bool {
+    name.starts_with(".") || name == "node_modules"
+}
+
+priv fn has_glob_meta(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 42 || b == 63 || b == 91 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_note(folder: str, patterns: [FindPattern]) -> bool needs { ShellFs } {
+    let pending: Vec<str> = [folder.clone()]
+    let seen: u64 = 0
+    while !pending.is_empty() {
+        let next = pending.pop() ?? ""
+        let .Some(entries) = ShellFs.read_dir(next) else {
+            continue
+        }
+        for entry in entries {
+            if is_hidden_name(entry.name) {
+                continue
+            }
+            seen += 1
+            if seen > MAX_ENTRIES {
+                return true
+            }
+            if entry.is_dir {
+                pending.push(join_path(next, entry.name))
+            } else if entry.is_file && path_suffix(entry.name) == ".md" && matches_patterns(patterns, entry.name) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn names_link(typed: str) -> bool needs { ShellFs } {
+    if typed.ends_with("/") {
+        return false
+    }
+    let dir = realpath(path_dirname(typed))
+    ShellFs.is_symlink(join_path(dir, path_basename(typed)))
+}
+
+priv fn glob_hit(
+    path: str,
+    roots: [str],
+    folders: bool,
+    patterns: [FindPattern],
+) -> Option<str> needs { ShellFs } {
+    let folder = path_dirname(path)
+    let near_root = for root in roots {
+        if is_under(folder, root) || is_under(root, folder) {
+            break true
+        }
+    } else {
+        false
+    }
+    if !near_root {
+        return .None
+    }
+    let base_pat = path_basename(path)
+    let .Some(entries) = ShellFs.read_dir(folder) else {
+        return .None
+    }
+    for entry in entries {
+        if is_hidden_name(entry.name) || !glob_match(base_pat, entry.name, false) {
+            continue
+        }
+        let full = join_path(folder, entry.name)
+        if entry.is_file && path_suffix(entry.name) == ".md" && matches_patterns(patterns, entry.name) {
+            return .Some(move full)
+        }
+        if folders && entry.is_dir && contains_note(full, patterns) {
+            return .Some(move full)
+        }
+    }
+    .None
+}
+
+priv fn path_hit(
+    path: str,
+    roots: [str],
+    folders: bool,
+    patterns: [FindPattern],
+) -> Option<str> needs { ShellFs } {
+    let name = path_basename(path)
+    if has_glob_meta(name) {
+        return glob_hit(path, roots, folders, patterns)
+    }
+    if path_suffix(path) == ".md" {
+        for root in roots {
+            if is_under(path, root) {
+                if matches_patterns(patterns, name) {
+                    return .Some(path.clone())
+                }
+                return .None
+            }
+        }
+    }
+    if !folders || !ShellFs.is_dir(path) {
+        return .None
+    }
+    for root in roots {
+        let inside = is_under(path, root)
+        if inside {
+            let tail: view str = path[root.len()..path.len()]
+            let segs = tail.to_owned().split("/")
+            let has_hidden = for seg in segs {
+                if is_hidden_name(seg) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if has_hidden {
+                continue
+            }
+        }
+        let walk_opt: Option<str> = if inside {
+            .Some(path.clone())
+        } else if is_under(root, path) {
+            .Some(root.clone())
+        } else {
+            .None
+        }
+        if walk_opt is .Some(walk) {
+            if contains_note(walk, patterns) {
+                return .Some(path.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn arg_hit(
+    arg: str,
+    base: Option<str>,
+    roots: [str],
+    folders: bool,
+    patterns: [FindPattern],
+    follows_link: bool,
+) -> Option<str> needs { ShellFs } {
+    let candidates: Vec<str> = if arg.starts_with("~") {
+        [arg.clone(), expand_user(arg)]
+    } else {
+        [arg.clone()]
+    }
+    for candidate in candidates {
+        if !candidate.starts_with("/") && base is .None {
+            continue
+        }
+        let typed = if candidate.starts_with("/") {
+            candidate.clone()
+        } else {
+            let b = base ?? "/"
+            let rel = if candidate.is_empty() { "." } else { candidate }
+            join_path(b, rel)
+        }
+        let path = realpath(typed)
+        let check_folders = folders && !(!follows_link && names_link(typed))
+        let hit = path_hit(path, roots, check_folders, patterns)
+        if hit is .Some(h) {
+            return .Some(move h)
+        }
+    }
+    .None
+}
+
+priv fn non_options(words: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let after_dd = false
+    for w in words {
+        if !after_dd && w == "--" {
+            after_dd = true
+            continue
+        }
+        if after_dd || !w.starts_with("-") {
+            out.push(w.clone())
+        }
+    }
+    out
+}
+
+priv fn is_recursive_flag(a: str) -> bool {
+    if a == "--recursive" {
+        return true
+    }
+    let n = a.len()
+    if n < 2 || a.byte(0) != 45 {
+        return false
+    }
+    for i in 1..n {
+        let b = a.byte(i)
+        if b == 114 || b == 82 {
+            return true
+        }
+        if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122)) {
+            return false
+        }
+    }
+    false
+}
+
+priv struct MvRm {
+    program: str,
+    args: Vec<str>,
+    git_folder: Option<str>,
+}
+
+priv fn mv_rm_of(words: [str]) -> Option<MvRm> {
+    if words.is_empty() {
+        return .None
+    }
+    let name = path_basename(words[0])
+    if name == "mv" || name == "rm" {
+        let args: Vec<str> = []
+        for i in 1..words.len() {
+            args.push(words[i].clone())
+        }
+        return .Some(MvRm { program: name, args, git_folder: .None })
+    }
+    if name != "git" {
+        return .None
+    }
+    let git_folder: Option<str> = .None
+    let index: u64 = 1
+    let n = words.len()
+    while index < n {
+        let token = words[index]
+        if token == "-C" {
+            index += 1
+            if index < n {
+                git_folder = .Some(words[index].clone())
+            } else {
+                git_folder = .None
+            }
+        } else if token == "-c" || token == "--exec-path" || token == "--namespace" {
+            index += 1
+        } else if token == "mv" || token == "rm" {
+            let args: Vec<str> = []
+            for j in (index + 1)..n {
+                args.push(words[j].clone())
+            }
+            return .Some(MvRm { program: "git $token", args, git_folder })
+        } else if !token.starts_with("-") {
+            return .None
+        }
+        index += 1
+    }
+    .None
+}
+
+priv fn is_find_leading_flag(w: str) -> bool {
+    if w == "-H" || w == "-L" || w == "-P" {
+        return true
+    }
+    w.len() == 3 && w.byte(0) == 45 && w.byte(1) == 79 && w.byte(2) >= 48 && w.byte(2) <= 57
+}
+
+priv fn is_find_predicate_start(w: str) -> bool {
+    w == "(" || w == ")" || w == "!" || w == ","
+}
+
+priv fn is_find_exec(w: str) -> bool {
+    w == "-exec" || w == "-execdir" || w == "-ok" || w == "-okdir"
+}
+
+priv struct FindCall {
+    starts: Vec<str>,
+    patterns: Vec<FindPattern>,
+    deletes: bool,
+}
+
+priv fn find_of(words: [str]) -> Option<FindCall> {
+    if words.is_empty() || path_basename(words[0]) != "find" {
+        return .None
+    }
+    let n = words.len()
+    let index: u64 = 1
+    while index < n {
+        let tok = words[index]
+        if tok == "-D" {
+            index += 2
+        } else if is_find_leading_flag(tok) {
+            index += 1
+        } else {
+            break
+        }
+    }
+    let starts: Vec<str> = []
+    while index < n {
+        let tok = words[index]
+        if tok.starts_with("-") || is_find_predicate_start(tok) {
+            break
+        }
+        starts.push(tok.clone())
+        index += 1
+    }
+    if starts.is_empty() {
+        starts.push(".")
+    }
+    let patterns: Vec<FindPattern> = []
+    let types: Vec<str> = []
+    let deletes = false
+    let rest_len = if index < n { n - index } else { 0 }
+    for at in 0..rest_len {
+        let tok = words[index + at]
+        if tok == "-delete" {
+            deletes = true
+        } else if tok == "-name" || tok == "-iname" {
+            let next = if index + at + 1 < n { words[index + at + 1] } else { "" }
+            patterns.push(FindPattern { pattern: next.clone(), ignore_case: tok == "-iname" })
+        } else if tok == "-type" {
+            let next = if index + at + 1 < n { words[index + at + 1] } else { "" }
+            types.push(next.clone())
+        } else if is_find_exec(tok) {
+            if index + at + 1 < n && !words[index + at + 1].is_empty() {
+                let inner_words: Vec<str> = []
+                for k in (index + at + 1)..n {
+                    inner_words.push(words[k].clone())
+                }
+                if mv_rm_of(inner_words.view_of()) is .Some(_) {
+                    deletes = true
+                }
+            }
+        }
+    }
+    if !types.is_empty() {
+        let all_d = for t in types {
+            if t != "d" {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_d {
+            deletes = false
+        }
+    }
+    .Some(FindCall { starts, patterns, deletes })
+}
+
+priv fn list_entries(path: str, base: Option<str>) -> Vec<str> needs { ShellFs } {
+    let joined = if path.starts_with("/") {
+        path.clone()
+    } else {
+        join_path(base ?? "/", path)
+    }
+    let resolved = realpath(joined)
+    let .Some(content) = ShellFs.read_file_bounded(resolved, MAX_LIST_BYTES) else {
+        return []
+    }
+    let out: Vec<str> = []
+    let n = content.len()
+    let start: u64 = 0
+    for i in 0..n {
+        let b = content.byte(i)
+        if b == 10 || b == 0 {
+            if i > start {
+                let seg: view str = content[start..i]
+                out.push(seg.to_owned())
+            }
+            start = i + 1
+        }
+    }
+    if start < n {
+        let seg: view str = content[start..n]
+        out.push(seg.to_owned())
+    }
+    out
+}
+
+priv fn feeder_hit(words: [str], base: Option<str>, roots: [str]) -> Option<str> needs { ShellFs } {
+    if words.is_empty() {
+        return .None
+    }
+    let name = path_basename(words[0])
+    if find_of(words) is .Some(find) {
+        for start in find.starts {
+            let hit = arg_hit(start, base, roots, true, find.patterns.view_of(), true)
+            if hit is .Some(h) {
+                return .Some(move h)
+            }
+        }
+        return .None
+    }
+    let tail: Vec<str> = []
+    for i in 1..words.len() {
+        tail.push(words[i].clone())
+    }
+    let paths = non_options(tail.view_of())
+    let empty_pats: Vec<FindPattern> = []
+    if name == "cat" {
+        for file in paths {
+            let entries = list_entries(file, base)
+            for entry in entries {
+                let hit = arg_hit(entry, base, roots, false, empty_pats.view_of(), true)
+                if hit is .Some(h) {
+                    return .Some(move h)
+                }
+            }
+        }
+        return .None
+    }
+    let check_paths: Vec<str> = if paths.is_empty() && (name == "ls" || name == "fd") {
+        ["."]
+    } else {
+        move paths
+    }
+    for p in check_paths {
+        let hit = arg_hit(p, base, roots, true, empty_pats.view_of(), true)
+        if hit is .Some(h) {
+            return .Some(move h)
+        }
+    }
+    .None
+}
+
+priv fn hex_digit_lower(n: u8) -> u8 {
+    if n < 10 {
+        48 + n
+    } else {
+        87 + n
+    }
+}
+
+priv fn json_quote_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 2)
+    b.push_byte(34)
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch == 34 {
+            b.push_str("\\\"")
+        } else if ch == 92 {
+            b.push_str("\\\\")
+        } else if ch == 8 {
+            b.push_str("\\b")
+        } else if ch == 12 {
+            b.push_str("\\f")
+        } else if ch == 10 {
+            b.push_str("\\n")
+        } else if ch == 13 {
+            b.push_str("\\r")
+        } else if ch == 9 {
+            b.push_str("\\t")
+        } else if ch < 32 {
+            b.push_str("\\u00")
+            b.push_byte(hex_digit_lower((ch >> 4) & 15))
+            b.push_byte(hex_digit_lower(ch & 15))
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.push_byte(34)
+    b.to_str() ?? "\"\""
+}
+
+priv fn denial_message(command: str, subject: str, program: str) -> str {
+    let quoted_subject = json_quote_str(subject)
+    "'$command' touches a vault note or a folder of notes ($quoted_subject) with raw $program: this orphans any wikilinks pointing at it. Use `obsidian-cli move file=<name> to=<dest>` (or `obsidian-cli rename`) so backlinks get rewritten."
+}
+
+/// The deny message for one simple command that moves or deletes vault notes, else None.
+pub fn vault_denial(
+    invocation: Invocation,
+    cwd: Option<str>,
+    roots: [str],
+    command: str,
+) -> Option<str> needs { ShellFs } {
+    let words = invocation.words.view_of()
+    if find_of(words) is .Some(find) {
+        if !find.deletes {
+            return .None
+        }
+        for start in find.starts {
+            if arg_hit(start, cwd, roots, true, find.patterns.view_of(), true) is .Some(_) {
+                return .Some(denial_message(command, start, "find -delete"))
+            }
+        }
+        return .None
+    }
+    let .Some(call) = mv_rm_of(words) else {
+        return .None
+    }
+    let base: Option<str> = if call.git_folder is .Some(gf) {
+        if gf.starts_with("/") {
+            .Some(gf.clone())
+        } else if cwd is .Some(c) {
+            .Some(join_path(c, gf))
+        } else {
+            .None
+        }
+    } else {
+        cwd
+    }
+    let folders = call.program == "mv" || call.program == "git mv"
+    if !folders {
+        for a in call.args {
+            if is_recursive_flag(a) {
+                folders = true
+                break
+            }
+        }
+    }
+    let empty_pats: Vec<FindPattern> = []
+    let pos_args = non_options(call.args.view_of())
+    for arg in pos_args {
+        if arg_hit(arg, base, roots, folders, empty_pats.view_of(), false) is .Some(_) {
+            return .Some(denial_message(command, arg, call.program))
+        }
+    }
+    if !invocation.via_xargs {
+        return .None
+    }
+    if invocation.stdin_file is .Some(sf) {
+        let entries = list_entries(sf, base)
+        for e in entries {
+            if arg_hit(e, base, roots, false, empty_pats.view_of(), true) is .Some(_) {
+                return .Some(denial_message(command, "< $sf", "xargs ${call.program}"))
+            }
+        }
+    }
+    for feeder in invocation.feeders {
+        if !feeder.is_empty() && feeder_hit(feeder.view_of(), base, roots) is .Some(_) {
+            return .Some(denial_message(command, std.text.join(feeder, " "), "xargs ${call.program}"))
+        }
+    }
+    .None
+}
