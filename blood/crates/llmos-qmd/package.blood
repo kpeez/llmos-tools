@@ -32,9 +32,8 @@ Package {
                 "dl",
                 "m",
             ]
-            ld_flags: [
-                r"-Wl,-rpath,$ORIGIN",
-            ]
+            // Blood 0.0.22 rejects `-Wl,-rpath,$ORIGIN` in `ld_flags`;
+            // `csrc/llmos_llama.c` locates sibling `libllama.so` via `realpath()` + `dlopen()`.
         }
     }
 }

@@ -127,12 +127,16 @@ pr-check:
         exit 1
     fi
 
+# Fail unless `blood` matches the version in ../blood/.blood-version.
+blood-version:
+    @test "$(blood --version | awk '{print $2}')" = "$(tr -d '[:space:]' < ../blood/.blood-version)" || { echo "blood $(blood --version | awk '{print $2}') is not the pinned $(tr -d '[:space:]' < ../blood/.blood-version) in blood/.blood-version" >&2; exit 1; }
+
 # Check and lint the Blood workspace (../blood/).
-blood-check:
+blood-check: blood-version
     cd ../blood && blood check && blood lint
 
 # Run tests across the Blood workspace (../blood/).
-blood-test:
+blood-test: blood-version
     cd ../blood && blood test
 
 # Measure cold-start p50/p95/p99 latency and peak RSS for CLI, hooks, and MCP.
