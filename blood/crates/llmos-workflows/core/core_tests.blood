@@ -1,0 +1,189 @@
+namespace llmos_workflows_core;
+
+test "code_spans matches CommonMark and cli/src/code-spans.ts" {
+    let s1 = code_spans("a `b` c ``d ` e`` f")
+    assert s1.len() == 2
+    assert s1[0].content == "b"
+    assert s1[1].content == "d ` e"
+    assert blank_code_spans("x `[[a|b]]` y") == "x           y"
+    assert blank_code_spans("\\`not code\\`") == "\\`not code\\`"
+    assert blank_code_spans("`unclosed\n\n`closed`") == "`unclosed\n\n        "
+}
+
+test "markdown_findings matches cli/test/markdown-lint.test.ts" {
+    let table = "| a | b |\n|---|---|\n"
+    let f1 = markdown_findings("# T\n\n$table| 1 | 2 | 3 |\n")
+    assert f1.len() == 1
+    assert f1[0].code == "table-column-count"
+    assert f1[0].line == 5
+
+    let f2 = markdown_findings("# T\n\nSee [the paper]() now.\n")
+    assert f2.len() == 1
+    assert f2[0].code == "empty-link"
+    assert f2[0].line == 3
+
+    let f3 = markdown_findings("# T\n\nSee (the paper)[https://example.com] now.\n")
+    assert f3.len() == 1
+    assert f3[0].code == "reversed-link"
+    assert f3[0].line == 3
+
+    let f4 = markdown_findings("# T\n\n$table| [[x|label]] | 2 |\n| ![[i.png|100]] | 2 |\n")
+    assert f4.len() == 2
+    assert f4[0].code == "table-wikilink-pipe"
+    assert f4[0].line == 5
+    assert f4[1].code == "table-wikilink-pipe"
+    assert f4[1].line == 6
+    assert f4[0].message.contains("\\|")
+
+    // Matches cli/test/markdown-lint.test.ts:44-47 (3 header cols; `[[y|z]]` splits into 2 GFM cells)
+    let clean = "# T\n\n| a | b | c |\n|---|---|---|\n| [[x\\|label]] | `[[y|z]]` |\n\nProse [[x|label]] is fine.\n\n```\n| [[x|label]] |\n```\n"
+    assert markdown_findings(clean).is_empty()
+
+    // Real-vault edge cases: mathFlow blocks (standalone and interrupting list items), blockquote tables, GFM footnotes, and even trailing `\\`
+    let math_and_bq = "# T\n\n$$$$\nx = 1\ny = 2\n$$$$\n\n> | a | b |\n> |---|---|\n> | 1 | 2 |\n\n**Refs**\n[^a]: first\n[^b]: second\n"
+    assert markdown_findings(math_and_bq).is_empty()
+
+    assert markdown_findings("1. Scale:\n\t$$$$\n\tx = 1\n\t$$$$\n\twhere x > 0.\n").is_empty()
+    assert markdown_findings("- Task 1:\n\t$$$$\n\tx = 1\n\t$$$$\n").is_empty()
+    assert markdown_findings("3. Text\n$$$$\nx = 1\n$$$$\n").is_empty()
+    assert markdown_findings("1. $$$$\n\tx = 1\n\t$$$$\n").is_empty()
+
+    // Even trailing backslashes (`\\`) are a literal `\` + soft break, NOT a CommonMark hard break
+    let even_bs = markdown_findings(" $$M=\\begin{aligned} a,\\\\\nb\\end{aligned}$$\n")
+    assert even_bs.len() == 1
+    assert even_bs[0].code == "hard-wrapped-paragraph" && even_bs[0].line == 1
+
+    let wrapped = "# T\n\nOne line\nwrapped here.\n\n- item one\n  continues\n- [[a|b]] alone\n\n1. **Bold\n   wrap.** Rest.\n\nWhole line.\n"
+    let fw = markdown_findings(wrapped)
+    assert fw.len() == 3
+    assert fw[0].code == "hard-wrapped-paragraph" && fw[0].line == 3
+    assert fw[1].code == "hard-wrapped-paragraph" && fw[1].line == 6
+    assert fw[2].code == "hard-wrapped-paragraph" && fw[2].line == 10
+
+    let daily = "---\nstatus: active\n---\n\n## Projects\n\n<!-- llmos-activity:start hash=abc -->\n- digest line\n  wrapped\n<!-- llmos-activity:end -->\n\nThought\nwrapped.\n"
+    let fd = markdown_findings(daily)
+    assert fd.len() == 1
+    assert fd[0].code == "hard-wrapped-paragraph" && fd[0].line == 12
+
+    let hard = "# T\n\nHard  \nbreak and\\\nescape.\n\n> quoted\n> source\n\n$table| 1 | 2 |\n\n```\ncode\nlines\n```\n"
+    assert markdown_findings(hard).is_empty()
+
+    let fm = "---\nstatus: active\ntopics:\n  - a\n---\n\n[x]()\n"
+    let ffm = markdown_findings(fm)
+    assert ffm.len() == 1
+    assert ffm[0].code == "empty-link" && ffm[0].line == 7
+}
+
+test "expand_template matches cli/test/template.test.ts" {
+    let dt = CivilDateTime {
+        year: 2026,
+        month: 3,
+        day: 5,
+        hour: 7,
+        minute: 9,
+        second: 0,
+        millisecond: 0,
+        offset_secs: 0,
+    }
+    let ctx = TemplateContext {
+        title: "My note",
+        now: dt,
+        date_format: DEFAULT_DATE_FORMAT,
+        time_format: DEFAULT_TIME_FORMAT,
+    }
+    assert expand_template("{{title}}", ctx) == "My note"
+    assert expand_template("{{date}} {{time}}", ctx) == "2026-03-05 07:09"
+    assert expand_template("{{date:dddd, MMM D}}", ctx) == "Thursday, Mar 5"
+    assert expand_template("{{time:h:mm a}}", ctx) == "7:09 am"
+    assert expand_template("{{date:[Year] YYYY}}", ctx) == "Year 2026"
+    assert expand_template("{{date:}}", ctx) == "2026-03-05"
+    assert expand_template("{{Title}} {{foo}} {{date:YYYY", ctx) == "{{Title}} {{foo}} {{date:YYYY"
+    assert expand_template("{{title}} and {{title}}", ctx) == "My note and My note"
+
+    let custom = TemplateContext {
+        title: "My note",
+        now: dt,
+        date_format: "DD/MM/YY",
+        time_format: "HH:mm:ss",
+    }
+    assert expand_template("{{date}} {{time}}", custom) == "05/03/26 07:09:00"
+}
+
+test "daily body_with_thought matches cli/test/daily.test.ts" {
+    let block = "<!-- llmos-activity:start hash=abc -->\n\n- did things  \n\n<!-- llmos-activity:end -->\n"
+    let body = "# 2026-10-07\n\n## Thoughts\n\nFirst.\n\n\n## Projects\n\n$block"
+    let got = body_with_thought(body, "  Second.  ")?
+    assert got == "# 2026-10-07\n\n## Thoughts\n\nFirst.\n\nSecond.\n\n## Projects\n\n$block"
+
+    assert (try body_with_thought("## Thoughts\n\n## Projects\n\n$block", "<!-- llmos-activity:end -->")).is_err()
+    assert (try body_with_thought("## Thoughts\n", "x")).is_err()
+    assert parse_day("2026-02-29") is .None
+    assert parse_day("2024-02-29") is .Some(_)
+    let d = parse_day("2026-07-16") ?? 0
+    assert iso_date(d) == "2026-07-16"
+}
+
+test "parse_gh_json safe integer and canonical_json lone surrogate parity" {
+    let ok_val = parse_gh_json("[{\"number\": 7, \"id\": -0}]")?
+    assert canonical_json(ok_val) == "[{\"id\": 0, \"number\": 7}]"
+    assert (try parse_gh_json("{\"n\": 1.0}")).is_err()
+    assert (try parse_gh_json("{\"n\": 1e3}")).is_err()
+    assert (try parse_gh_json("{\"n\": 9007199254740993}")).is_err()
+
+    // Lone surrogate + astral emoji + U+2028 + sorted non-ASCII keys
+    let tricky = parse_gh_json("{\"\\u043a\": 1, \"a\": \"hi \\ud800 \\ud83d\\ude00 \\u2028\"}")?
+    assert canonical_json(tricky) == "{\"a\": \"hi \\ud800 \\ud83d\\ude00 \\u2028\", \"\\u043a\": 1}"
+}
+
+test "fuzz markdown_findings and code_spans never panic" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let mode = t.pick(3)
+    let input = if mode == 0 {
+        t.ascii(160)
+    } else if mode == 1 {
+        t.utf8(120)
+    } else {
+        let pieces: [str; 16] = [
+            "---\n", "\n", "| a | b |\n|---|---|\n", "| [[x|y]] | `z` |\n",
+            "[x]()", "[x](#)", "(a)[b]", "`code`", "``a``",
+            "> quote\n", "```\n", "$$$$\n", "<!-- llmos-activity:start -->\n",
+            "<!-- llmos-activity:end -->\n", "line\nwrap\n", "\\\n",
+        ]
+        let b = std.bytes.Bytes.new()
+        let count = t.uint_span(1, 24)
+        for _ in 0..count {
+            b.push_str(pieces[t.pick(16)])
+        }
+        b.to_str() ?? ""
+    }
+    let _ = blank_code_spans(input)
+    let findings = markdown_findings(input)
+    assert findings.len() <= 512
+}
+
+test "fuzz parse_gh_json canonical_json and expand_template never panic" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw = t.utf8(120)
+    if (try parse_gh_json(raw)).ok() is .Some(v) {
+        let c = canonical_json(v)
+        assert !c.is_empty()
+    }
+    let dt = CivilDateTime {
+        year: 2026,
+        month: 7,
+        day: 16,
+        hour: 14,
+        minute: 30,
+        second: 5,
+        millisecond: 123,
+        offset_secs: -25200,
+    }
+    let ctx = TemplateContext {
+        title: "T",
+        now: dt,
+        date_format: DEFAULT_DATE_FORMAT,
+        time_format: DEFAULT_TIME_FORMAT,
+    }
+    let out = expand_template(raw, ctx)
+    assert out.len() <= 4096
+}

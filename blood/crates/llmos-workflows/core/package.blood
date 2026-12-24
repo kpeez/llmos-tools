@@ -1,0 +1,7 @@
+Package {
+    name: "llmos_workflows_core"
+    caps: []
+    deps: [
+        Dep { name: "md", source: .Blood }
+    ]
+}

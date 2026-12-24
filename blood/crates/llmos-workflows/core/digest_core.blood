@@ -1,0 +1,1171 @@
+namespace llmos_workflows_core;
+
+pub const MAX_SAFE_INTEGER: i64 = 9007199254740991
+pub const MIN_SAFE_INTEGER: i64 = -9007199254740991
+
+pub const TRANSFORM_INSTRUCTIONS: str = "You are a deterministic text transformer inside a script. You receive JSON of one day's GitHub activity grouped by project and emit only GitHub-flavored markdown. No preamble, no code fences around the whole output, and no tool use. Do not access the filesystem or network, and do no work beyond transforming the supplied JSON."
+pub const OPENCODE_AGENT: str = "llmos-digest"
+pub const DIGEST_MODEL: str = "github-copilot/claude-haiku-5.5"
+pub const OPENCODE_CONFIG_JSON: str = "{\"agent\":{\"llmos-digest\":{\"mode\":\"primary\",\"description\":\"Transforms the activity digest JSON into markdown. No tools.\",\"permission\":{\"*\":\"deny\"}}}}"
+
+@derive(std.Eq, std.Show)
+pub struct DigestError {
+    pub message: str,
+}
+
+pub fn digest_err(msg: str) -> DigestError {
+    DigestError { message: msg.clone() }
+}
+
+/// JSON value preserving exact UTF-16 code units (including lone surrogates) and
+/// strictly safe integer numbers, matching `cli/src/digest.ts:parseGhJson` and `canonicalJson`.
+@derive(std.Eq, std.Show)
+pub enum GhValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Str(Vec<u16>),
+    Arr(Vec<GhValue>),
+    Obj(Vec<(Vec<u16>, GhValue)>),
+}
+
+pub fn str_to_u16(s: str) -> Vec<u16> {
+    let out: Vec<u16> = Vec.with_capacity(s.len())
+    let pos: u64 = 0
+    let n = s.len()
+    while pos < n {
+        let cp = std.text.scalar_at(s, pos)
+        let step = std.text.scalar_len(s.byte(pos))
+        pos += if step == 0 { 1 } else { step }
+        if cp <= 65535 {
+            out.push(cp.to_u16())
+        } else {
+            let v = cp - 65536
+            out.push((55296 + (v >> 10)).to_u16())
+            out.push((56320 + (v & 1023)).to_u16())
+        }
+    }
+    out
+}
+
+/// Convert UTF-16 code units to a valid UTF-8 `str` (replacing lone surrogates with U+FFFD).
+pub fn u16_to_str_lossy(units: [u16]) -> str {
+    let b = std.bytes.Bytes.with_capacity(units.len())
+    let i: u64 = 0
+    let n = units.len()
+    while i < n {
+        let u = units[i].to_u32()
+        let cp: u32 = if u >= 55296 && u <= 56319 && i + 1 < n {
+            let lo = units[i + 1].to_u32()
+            if lo >= 56320 && lo <= 57343 {
+                i += 2
+                65536 + ((u - 55296) << 10) + (lo - 56320)
+            } else {
+                i += 1
+                65533
+            }
+        } else if u >= 55296 && u <= 57343 {
+            i += 1
+            65533
+        } else {
+            i += 1
+            u
+        }
+        if cp < 128 {
+            b.push_byte(cp.to_u8())
+        } else if cp < 2048 {
+            b.push_byte((192 | (cp >> 6)).to_u8())
+            b.push_byte((128 | (cp & 63)).to_u8())
+        } else if cp < 65536 {
+            b.push_byte((224 | (cp >> 12)).to_u8())
+            b.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+            b.push_byte((128 | (cp & 63)).to_u8())
+        } else {
+            b.push_byte((240 | (cp >> 18)).to_u8())
+            b.push_byte((128 | ((cp >> 12) & 63)).to_u8())
+            b.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+            b.push_byte((128 | (cp & 63)).to_u8())
+        }
+    }
+    b.to_str() ?? ""
+}
+
+/// Compare two UTF-16 strings by Unicode code point (matching JS `byCodePoint`).
+pub fn cmp_u16_by_codepoint(a: [u16], b: [u16]) -> Ordering {
+    let ia: u64 = 0
+    let ib: u64 = 0
+    let na = a.len()
+    let nb = b.len()
+    while ia < na && ib < nb {
+        let ca: u32 = if a[ia] >= 55296 && a[ia] <= 56319 && ia + 1 < na && a[ia + 1] >= 56320 && a[ia + 1] <= 57343 {
+            let v = 65536 + ((a[ia].to_u32() - 55296) << 10) + (a[ia + 1].to_u32() - 56320)
+            ia += 2
+            v
+        } else {
+            let v = a[ia].to_u32()
+            ia += 1
+            v
+        }
+        let cb: u32 = if b[ib] >= 55296 && b[ib] <= 56319 && ib + 1 < nb && b[ib + 1] >= 56320 && b[ib + 1] <= 57343 {
+            let v = 65536 + ((b[ib].to_u32() - 55296) << 10) + (b[ib + 1].to_u32() - 56320)
+            ib += 2
+            v
+        } else {
+            let v = b[ib].to_u32()
+            ib += 1
+            v
+        }
+        if ca < cb {
+            return Ordering.Less
+        }
+        if ca > cb {
+            return Ordering.Greater
+        }
+    }
+    if ia < na {
+        Ordering.Greater
+    } else if ib < nb {
+        Ordering.Less
+    } else {
+        Ordering.Equal
+    }
+}
+
+pub fn cmp_str_by_codepoint(a: str, b: str) -> Ordering {
+    let ia: u64 = 0
+    let ib: u64 = 0
+    let na = a.len()
+    let nb = b.len()
+    while ia < na && ib < nb {
+        let ca = std.text.scalar_at(a, ia)
+        let cb = std.text.scalar_at(b, ib)
+        if ca < cb {
+            return Ordering.Less
+        }
+        if ca > cb {
+            return Ordering.Greater
+        }
+        let sa = std.text.scalar_len(a.byte(ia))
+        let sb = std.text.scalar_len(b.byte(ib))
+        ia += if sa == 0 { 1 } else { sa }
+        ib += if sb == 0 { 1 } else { sb }
+    }
+    if ia < na {
+        Ordering.Greater
+    } else if ib < nb {
+        Ordering.Less
+    } else {
+        Ordering.Equal
+    }
+}
+
+priv struct JsonParser {
+    src: str,
+    pos: u64,
+    depth: u64,
+}
+
+priv fn jp_skip_ws(mut p: JsonParser) {
+    let n = p.src.len()
+    while p.pos < n {
+        let b = p.src.byte(p.pos)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            p.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn hex4(src: str, at: u64) -> Option<u16> {
+    if at + 4 > src.len() {
+        return .None
+    }
+    let acc: u16 = 0
+    for i in at..(at + 4) {
+        let b = src.byte(i)
+        let d: u16 = if b >= 48 && b <= 57 {
+            (b - 48).to_u16()
+        } else if b >= 65 && b <= 70 {
+            (b - 55).to_u16()
+        } else if b >= 97 && b <= 102 {
+            (b - 87).to_u16()
+        } else {
+            return .None
+        }
+        acc = (acc << 4) | d
+    }
+    .Some(acc)
+}
+
+priv fn jp_parse_string(mut p: JsonParser) -> Vec<u16> fails { DigestError } {
+    let n = p.src.len()
+    if p.pos >= n || p.src.byte(p.pos) != 34 {
+        fail digest_err("expected JSON string")
+    }
+    p.pos += 1
+    let out: Vec<u16> = []
+    while p.pos < n {
+        let b = p.src.byte(p.pos)
+        if b == 34 {
+            p.pos += 1
+            return out
+        }
+        if b < 32 {
+            fail digest_err("unescaped control character in JSON string")
+        }
+        if b == 92 {
+            p.pos += 1
+            if p.pos >= n {
+                fail digest_err("unterminated escape in JSON string")
+            }
+            let e = p.src.byte(p.pos)
+            p.pos += 1
+            if e == 34 { out.push(34) }
+            else if e == 92 { out.push(92) }
+            else if e == 47 { out.push(47) }
+            else if e == 98 { out.push(8) }
+            else if e == 102 { out.push(12) }
+            else if e == 110 { out.push(10) }
+            else if e == 114 { out.push(13) }
+            else if e == 116 { out.push(9) }
+            else if e == 117 {
+                let .Some(u) = hex4(p.src, p.pos) else {
+                    fail digest_err("invalid \\uXXXX escape in JSON string")
+                }
+                p.pos += 4
+                out.push(u)
+            } else {
+                fail digest_err("invalid escape in JSON string")
+            }
+            continue
+        }
+        if b < 128 {
+            out.push(b.to_u16())
+            p.pos += 1
+        } else {
+            let cp = std.text.scalar_at(p.src, p.pos)
+            let step = std.text.scalar_len(b)
+            p.pos += if step == 0 { 1 } else { step }
+            if cp <= 65535 {
+                out.push(cp.to_u16())
+            } else {
+                let v = cp - 65536
+                out.push((55296 + (v >> 10)).to_u16())
+                out.push((56320 + (v & 1023)).to_u16())
+            }
+        }
+    }
+    fail digest_err("unterminated JSON string")
+}
+
+priv fn jp_parse_number(mut p: JsonParser) -> i64 fails { DigestError } {
+    let n = p.src.len()
+    let start = p.pos
+    if p.pos < n && p.src.byte(p.pos) == 45 {
+        p.pos += 1
+    }
+    while p.pos < n {
+        let b = p.src.byte(p.pos)
+        if (b >= 48 && b <= 57) || b == 46 || b == 101 || b == 69 || b == 43 || b == 45 {
+            p.pos += 1
+        } else {
+            break
+        }
+    }
+    let raw: view str = p.src[start..p.pos]
+    let raw_s = raw.to_owned()
+    // Strict check matching `/^-?(0|[1-9][0-9]*)$/` and safe integer range
+    let rn = raw_s.len()
+    if rn == 0 {
+        fail digest_err("gh output has an empty number")
+    }
+    let neg = raw_s.byte(0) == 45
+    let dstart: u64 = if neg { 1 } else { 0 }
+    if dstart >= rn {
+        fail digest_err("gh output has a number that is not a safe integer: $raw_s")
+    }
+    let first = raw_s.byte(dstart)
+    if first < 48 || first > 57 {
+        fail digest_err("gh output has a number that is not a safe integer: $raw_s")
+    }
+    if first == 48 && dstart + 1 != rn {
+        fail digest_err("gh output has a number that is not a safe integer: $raw_s")
+    }
+    let mag: i64 = 0
+    for i in dstart..rn {
+        let ch = raw_s.byte(i)
+        if ch < 48 || ch > 57 {
+            fail digest_err("gh output has a number that is not a safe integer: $raw_s")
+        }
+        let d = (ch - 48).to_i64()
+        if mag > (MAX_SAFE_INTEGER - d) / 10 {
+            fail digest_err("gh output has a number that is not a safe integer: $raw_s")
+        }
+        mag = mag * 10 + d
+    }
+    if neg { 0 - mag } else { mag }
+}
+
+priv fn jp_parse_value(mut p: JsonParser) -> GhValue fails { DigestError } {
+    if p.depth > 64 {
+        fail digest_err("JSON nesting depth exceeded")
+    }
+    jp_skip_ws(mut p)
+    let n = p.src.len()
+    if p.pos >= n {
+        fail digest_err("unexpected end of JSON")
+    }
+    let b = p.src.byte(p.pos)
+    if b == 110 && std.text.matches_at(p.src, p.pos, "null") {
+        p.pos += 4
+        return GhValue.Null
+    }
+    if b == 116 && std.text.matches_at(p.src, p.pos, "true") {
+        p.pos += 4
+        return GhValue.Bool(true)
+    }
+    if b == 102 && std.text.matches_at(p.src, p.pos, "false") {
+        p.pos += 5
+        return GhValue.Bool(false)
+    }
+    if b == 34 {
+        return GhValue.Str(jp_parse_string(mut p)?)
+    }
+    if b == 45 || (b >= 48 && b <= 57) {
+        return GhValue.Int(jp_parse_number(mut p)?)
+    }
+    if b == 91 {
+        p.pos += 1
+        p.depth += 1
+        let elems: Vec<GhValue> = []
+        jp_skip_ws(mut p)
+        if p.pos < n && p.src.byte(p.pos) == 93 {
+            p.pos += 1
+            p.depth -= 1
+            return GhValue.Arr(elems)
+        }
+        loop {
+            elems.push(jp_parse_value(mut p)?)
+            jp_skip_ws(mut p)
+            if p.pos < n && p.src.byte(p.pos) == 44 {
+                p.pos += 1
+                continue
+            }
+            if p.pos < n && p.src.byte(p.pos) == 93 {
+                p.pos += 1
+                break
+            }
+            fail digest_err("expected ',' or ']' in JSON array")
+        }
+        p.depth -= 1
+        return GhValue.Arr(elems)
+    }
+    if b == 123 {
+        p.pos += 1
+        p.depth += 1
+        let entries: Vec<(Vec<u16>, GhValue)> = []
+        jp_skip_ws(mut p)
+        if p.pos < n && p.src.byte(p.pos) == 125 {
+            p.pos += 1
+            p.depth -= 1
+            return GhValue.Obj(entries)
+        }
+        loop {
+            jp_skip_ws(mut p)
+            let key = jp_parse_string(mut p)?
+            jp_skip_ws(mut p)
+            if p.pos >= n || p.src.byte(p.pos) != 58 {
+                fail digest_err("expected ':' after JSON object key")
+            }
+            p.pos += 1
+            let val = jp_parse_value(mut p)?
+            // Match JS JSON.parse last-key-wins semantics on duplicate keys
+            let dup_idx: Option<u64> = for idx in 0..entries.len() {
+                let (ek, _) = entries[idx]
+                if ek == key {
+                    break .Some(idx)
+                }
+            } else {
+                .None
+            }
+            if dup_idx is .Some(idx) {
+                let _ = std.mem.replace(mut entries[idx], (move key, move val))
+            } else {
+                entries.push((move key, move val))
+            }
+            jp_skip_ws(mut p)
+            if p.pos < n && p.src.byte(p.pos) == 44 {
+                p.pos += 1
+                continue
+            }
+            if p.pos < n && p.src.byte(p.pos) == 125 {
+                p.pos += 1
+                break
+            }
+            fail digest_err("expected ',' or '}' in JSON object")
+        }
+        p.depth -= 1
+        return GhValue.Obj(entries)
+    }
+    fail digest_err("unexpected character in JSON")
+}
+
+/// Parse `gh` JSON output with strict safe-integer validation (`cli/src/digest.ts:parseGhJson`).
+pub fn parse_gh_json(text: str) -> GhValue fails { DigestError } {
+    let p = JsonParser { src: text.clone(), pos: 0, depth: 0 }
+    let val = jp_parse_value(mut p)?
+    jp_skip_ws(mut p)
+    if p.pos != p.src.len() {
+        fail digest_err("trailing characters after JSON value")
+    }
+    val
+}
+
+priv fn hex_lower(n: u32) -> u8 {
+    if n < 10 { (48 + n).to_u8() } else { (87 + n).to_u8() }
+}
+
+priv fn push_hash_string(mut b: std.bytes.Bytes, units: [u16]) {
+    b.push_byte(34)
+    for u in units {
+        if u == 34 { b.push_str("\\\"") }
+        else if u == 92 { b.push_str("\\\\") }
+        else if u == 10 { b.push_str("\\n") }
+        else if u == 13 { b.push_str("\\r") }
+        else if u == 9 { b.push_str("\\t") }
+        else if u == 8 { b.push_str("\\b") }
+        else if u == 12 { b.push_str("\\f") }
+        else if u >= 32 && u <= 126 { b.push_byte(u.to_u8()) }
+        else {
+            let v = u.to_u32()
+            b.push_str("\\u")
+            b.push_byte(hex_lower((v >> 12) & 15))
+            b.push_byte(hex_lower((v >> 8) & 15))
+            b.push_byte(hex_lower((v >> 4) & 15))
+            b.push_byte(hex_lower(v & 15))
+        }
+    }
+    b.push_byte(34)
+}
+
+priv fn write_canonical_json(mut b: std.bytes.Bytes, val: GhValue) {
+    match val {
+        .Null => b.push_str("null"),
+        .Bool(flag) => b.push_str(if flag { "true" } else { "false" }),
+        .Int(n) => b.push_i64(n),
+        .Str(units) => push_hash_string(mut b, units.view_of()),
+        .Arr(elems) => {
+            b.push_byte(91)
+            for i in 0..elems.len() {
+                if i > 0 {
+                    b.push_str(", ")
+                }
+                write_canonical_json(mut b, elems[i])
+            }
+            b.push_byte(93)
+        },
+        .Obj(entries) => {
+            // Sort indices by key code point order without cloning values!
+            let order: Vec<u64> = Vec.with_capacity(entries.len())
+            for i in 0..entries.len() {
+                order.push(i)
+            }
+            let n = order.len()
+            for i in 1..n {
+                let j = i
+                while j > 0 {
+                    let (ka, _) = entries[order[j - 1]]
+                    let (kb, _) = entries[order[j]]
+                    if cmp_u16_by_codepoint(ka.view_of(), kb.view_of()) == Ordering.Greater {
+                        let tmp = order[j - 1]
+                        order[j - 1] = order[j]
+                        order[j] = tmp
+                        j -= 1
+                    } else {
+                        break
+                    }
+                }
+            }
+            b.push_byte(123)
+            for i in 0..n {
+                if i > 0 {
+                    b.push_str(", ")
+                }
+                let (k, v) = entries[order[i]]
+                push_hash_string(mut b, k.view_of())
+                b.push_str(": ")
+                write_canonical_json(mut b, v)
+            }
+            b.push_byte(125)
+        },
+    }
+}
+
+/// Exact Python `json.dumps(value, sort_keys=True, ensure_ascii=True)` canonical JSON.
+pub fn canonical_json(val: GhValue) -> str {
+    let b = std.bytes.Bytes.new()
+    write_canonical_json(mut b, val)
+    b.to_str() ?? ""
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    let b = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let byte = digest[i].to_u32()
+        b.push_byte(hex_lower((byte >> 4) & 15))
+        b.push_byte(hex_lower(byte & 15))
+    }
+    b.to_str() ?? ""
+}
+
+// --- Pretty JSON for `summaryPrompt` (`JSON.stringify(plain(grouped), null, 1)`) ---
+
+priv fn push_prompt_string(mut b: std.bytes.Bytes, units: [u16]) {
+    b.push_byte(34)
+    let i: u64 = 0
+    let n = units.len()
+    while i < n {
+        let u = units[i]
+        if u == 34 { b.push_str("\\\""); i += 1 }
+        else if u == 92 { b.push_str("\\\\"); i += 1 }
+        else if u == 10 { b.push_str("\\n"); i += 1 }
+        else if u == 13 { b.push_str("\\r"); i += 1 }
+        else if u == 9 { b.push_str("\\t"); i += 1 }
+        else if u == 8 { b.push_str("\\b"); i += 1 }
+        else if u == 12 { b.push_str("\\f"); i += 1 }
+        else if u < 32 {
+            let v = u.to_u32()
+            b.push_str("\\u00")
+            b.push_byte(hex_lower((v >> 4) & 15))
+            b.push_byte(hex_lower(v & 15))
+            i += 1
+        } else if u >= 55296 && u <= 56319 && i + 1 < n && units[i + 1] >= 56320 && units[i + 1] <= 57343 {
+            let cp = 65536 + ((u.to_u32() - 55296) << 10) + (units[i + 1].to_u32() - 56320)
+            b.push_byte((240 | (cp >> 18)).to_u8())
+            b.push_byte((128 | ((cp >> 12) & 63)).to_u8())
+            b.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+            b.push_byte((128 | (cp & 63)).to_u8())
+            i += 2
+        } else if u >= 55296 && u <= 57343 {
+            let v = u.to_u32()
+            b.push_str("\\u")
+            b.push_byte(hex_lower((v >> 12) & 15))
+            b.push_byte(hex_lower((v >> 8) & 15))
+            b.push_byte(hex_lower((v >> 4) & 15))
+            b.push_byte(hex_lower(v & 15))
+            i += 1
+        } else if u < 128 {
+            b.push_byte(u.to_u8())
+            i += 1
+        } else if u < 2048 {
+            let cp = u.to_u32()
+            b.push_byte((192 | (cp >> 6)).to_u8())
+            b.push_byte((128 | (cp & 63)).to_u8())
+            i += 1
+        } else {
+            let cp = u.to_u32()
+            b.push_byte((224 | (cp >> 12)).to_u8())
+            b.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+            b.push_byte((128 | (cp & 63)).to_u8())
+            i += 1
+        }
+    }
+    b.push_byte(34)
+}
+
+priv fn push_indent(mut b: std.bytes.Bytes, depth: u64) {
+    for _ in 0..depth {
+        b.push_byte(32)
+    }
+}
+
+priv fn write_pretty_json(mut b: std.bytes.Bytes, val: GhValue, depth: u64) {
+    match val {
+        .Null => b.push_str("null"),
+        .Bool(flag) => b.push_str(if flag { "true" } else { "false" }),
+        .Int(n) => b.push_i64(n),
+        .Str(units) => push_prompt_string(mut b, units.view_of()),
+        .Arr(elems) => {
+            if elems.is_empty() {
+                b.push_str("[]")
+                return
+            }
+            b.push_str("[\n")
+            for i in 0..elems.len() {
+                if i > 0 {
+                    b.push_str(",\n")
+                }
+                push_indent(mut b, depth + 1)
+                write_pretty_json(mut b, elems[i], depth + 1)
+            }
+            b.push_byte(10)
+            push_indent(mut b, depth)
+            b.push_byte(93)
+        },
+        .Obj(entries) => {
+            if entries.is_empty() {
+                b.push_str("{}")
+                return
+            }
+            b.push_str("{\n")
+            for i in 0..entries.len() {
+                if i > 0 {
+                    b.push_str(",\n")
+                }
+                push_indent(mut b, depth + 1)
+                let (k, v) = entries[i]
+                push_prompt_string(mut b, k.view_of())
+                b.push_str(": ")
+                write_pretty_json(mut b, v, depth + 1)
+            }
+            b.push_byte(10)
+            push_indent(mut b, depth)
+            b.push_byte(125)
+        },
+    }
+}
+
+pub fn pretty_json_1(val: GhValue) -> str {
+    let b = std.bytes.Bytes.new()
+    write_pretty_json(mut b, val, 0)
+    b.to_str() ?? ""
+}
+
+// --- GhValue object helpers ---
+
+pub fn obj_get_view(val: GhValue, key: str) -> Option<GhValue> {
+    let target = str_to_u16(key)
+    match val {
+        .Obj(entries) => {
+            for i in 0..entries.len() {
+                let (k, v) = entries[i]
+                if k == target {
+                    return .Some(gh_clone(v))
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn obj_str_field(val: GhValue, key: str) -> Option<str> {
+    if obj_get_view(val, key) is .Some(v) {
+        if v is .Str(units) {
+            return .Some(u16_to_str_lossy(units.view_of()))
+        }
+    }
+    .None
+}
+
+pub fn obj_int_field(val: GhValue, key: str) -> Option<i64> {
+    if obj_get_view(val, key) is .Some(v) {
+        if v is .Int(n) {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+pub fn obj_field_to_str(val: GhValue, key: str) -> str fails { DigestError } {
+    let .Some(v) = obj_get_view(val, key) else {
+        fail digest_err("gh item has no \"$key\" field")
+    }
+    match v {
+        .Str(u) => u16_to_str_lossy(u.view_of()),
+        .Int(n) => std.text.show(n),
+        .Bool(flag) => if flag { "true" } else { "false" },
+        .Null => "null",
+        _ => "",
+    }
+}
+
+pub fn gh_clone(val: GhValue) -> GhValue {
+    match val {
+        .Null => GhValue.Null,
+        .Bool(flag) => GhValue.Bool(flag),
+        .Int(n) => GhValue.Int(n),
+        .Str(u) => {
+            let out: Vec<u16> = Vec.with_capacity(u.len())
+            for x in u {
+                out.push(x)
+            }
+            GhValue.Str(out)
+        },
+        .Arr(elems) => {
+            let out: Vec<GhValue> = Vec.with_capacity(elems.len())
+            for e in elems {
+                out.push(gh_clone(e))
+            }
+            GhValue.Arr(out)
+        },
+        .Obj(entries) => {
+            let out: Vec<(Vec<u16>, GhValue)> = Vec.with_capacity(entries.len())
+            for entry in entries {
+                let (k, v) = entry
+                let kc: Vec<u16> = Vec.with_capacity(k.len())
+                for x in k {
+                    kc.push(x)
+                }
+                out.push((move kc, gh_clone(v)))
+            }
+            GhValue.Obj(out)
+        },
+    }
+}
+
+// --- Digest domain structures & core functions ---
+
+@derive(std.Eq, std.Show)
+pub struct Project {
+    pub slug: str,
+    pub title: str,
+    pub repos: Vec<str>,
+}
+
+pub struct Activity {
+    pub merged_prs: Vec<GhValue>,
+    pub opened_prs: Vec<GhValue>,
+    pub issues_created: Vec<GhValue>,
+    pub issues_closed: Vec<GhValue>,
+    pub commits: Vec<GhValue>,
+}
+
+pub struct RepoActivity {
+    pub repo: str,
+    pub kinds: Vec<(str, Vec<GhValue>)>,
+}
+
+pub struct ProjectBucket {
+    pub slug: str,
+    pub title: str,
+    pub repos: Vec<RepoActivity>,
+}
+
+@derive(std.Eq, std.Show)
+pub struct Reference {
+    pub name: str,
+    pub repo: str,
+    pub number: str,
+    pub url: str,
+}
+
+priv fn push_kind_items(
+    mut grouped: Vec<ProjectBucket>,
+    kind: str,
+    list: [GhValue],
+    projects: [Project],
+) fails { DigestError } {
+    for item in list {
+        let repo_opt: Option<str> = if obj_get_view(item, "repository") is .Some(r) {
+            if obj_str_field(r, "nameWithOwner") is .Some(nwo) {
+                if !nwo.is_empty() {
+                    .Some(move nwo)
+                } else {
+                    obj_str_field(r, "fullName")
+                }
+            } else {
+                obj_str_field(r, "fullName")
+            }
+        } else {
+            .None
+        }
+        let .Some(repo) = repo_opt else {
+            fail digest_err("activity in unmapped repo null")
+        }
+        let proj_idx: Option<u64> = for pi in 0..projects.len() {
+            let found_r = for pr in projects[pi].repos {
+                if pr == repo {
+                    break true
+                }
+            } else {
+                false
+            }
+            if found_r {
+                break .Some(pi)
+            }
+        } else {
+            .None
+        }
+        let .Some(pi) = proj_idx else {
+            fail digest_err("activity in unmapped repo \"$repo\"")
+        }
+        let slug = projects[pi].slug
+        let title = projects[pi].title
+        let bi: u64 = for idx in 0..grouped.len() {
+            if grouped[idx].slug == slug {
+                break idx
+            }
+        } else {
+            let new_i = grouped.len()
+            grouped.push(ProjectBucket { slug: slug.clone(), title: title.clone(), repos: [] })
+            new_i
+        }
+        let ri: u64 = for idx in 0..grouped[bi].repos.len() {
+            if grouped[bi].repos[idx].repo == repo {
+                break idx
+            }
+        } else {
+            let new_r = grouped[bi].repos.len()
+            grouped[bi].repos.push(RepoActivity { repo: repo.clone(), kinds: [] })
+            new_r
+        }
+        let ki: u64 = for idx in 0..grouped[bi].repos[ri].kinds.len() {
+            let (kname, _) = grouped[bi].repos[ri].kinds[idx]
+            if kname == kind {
+                break idx
+            }
+        } else {
+            let new_k = grouped[bi].repos[ri].kinds.len()
+            grouped[bi].repos[ri].kinds.push((kind.clone(), []))
+            new_k
+        }
+        grouped[bi].repos[ri].kinds[ki].1.push(gh_clone(item))
+    }
+}
+
+pub fn group_by_project(activity: Activity, projects: [Project]) -> Vec<ProjectBucket> fails { DigestError } {
+    let grouped: Vec<ProjectBucket> = []
+    push_kind_items(mut grouped, "merged_prs", activity.merged_prs.view_of(), projects)?
+    push_kind_items(mut grouped, "opened_prs", activity.opened_prs.view_of(), projects)?
+    push_kind_items(mut grouped, "issues_created", activity.issues_created.view_of(), projects)?
+    push_kind_items(mut grouped, "issues_closed", activity.issues_closed.view_of(), projects)?
+    push_kind_items(mut grouped, "commits", activity.commits.view_of(), projects)?
+    grouped
+}
+
+pub fn grouped_to_gh_value(grouped: [ProjectBucket]) -> GhValue {
+    let top: Vec<(Vec<u16>, GhValue)> = []
+    for bucket in grouped {
+        let repos_entries: Vec<(Vec<u16>, GhValue)> = []
+        for ra in bucket.repos {
+            let kind_entries: Vec<(Vec<u16>, GhValue)> = []
+            for kv in ra.kinds {
+                let (kname, items) = kv
+                let arr: Vec<GhValue> = []
+                for it in items {
+                    arr.push(gh_clone(it))
+                }
+                kind_entries.push((str_to_u16(kname), GhValue.Arr(arr)))
+            }
+            repos_entries.push((str_to_u16(ra.repo), GhValue.Obj(kind_entries)))
+        }
+        let bucket_obj: Vec<(Vec<u16>, GhValue)> = [
+            (str_to_u16("title"), GhValue.Str(str_to_u16(bucket.title))),
+            (str_to_u16("repos"), GhValue.Obj(repos_entries)),
+        ]
+        top.push((str_to_u16(bucket.slug), GhValue.Obj(bucket_obj)))
+    }
+    GhValue.Obj(top)
+}
+
+/// SHA-256 block hash matching `cli/src/digest.ts:blockHash`.
+pub fn block_hash(grouped: [ProjectBucket], unseen: [Project]) -> str {
+    let unseen_arr: Vec<GhValue> = []
+    for p in unseen {
+        unseen_arr.push(GhValue.Str(str_to_u16(p.slug)))
+    }
+    let payload = GhValue.Obj([
+        (str_to_u16("activity"), grouped_to_gh_value(grouped)),
+        (str_to_u16("unseen"), GhValue.Arr(unseen_arr)),
+    ])
+    let canon = canonical_json(payload)
+    let bytes = std.bytes.of_str(canon)
+    sha256_hex(bytes.view_of())
+}
+
+pub fn expected_references(grouped: [ProjectBucket]) -> Vec<Reference> fails { DigestError } {
+    let refs: Vec<Reference> = []
+    for bucket in grouped {
+        for ra in bucket.repos {
+            for kv in ra.kinds {
+                let (kind, items) = kv
+                if kind == "commits" {
+                    continue
+                }
+                for item in items {
+                    let number = obj_field_to_str(item, "number")?
+                    let url = obj_field_to_str(item, "url")?
+                    let name = "${ra.repo}#$number"
+                    let found_idx: Option<u64> = for idx in 0..refs.len() {
+                        if refs[idx].name == name {
+                            break .Some(idx)
+                        }
+                    } else {
+                        .None
+                    }
+                    let r = Reference { name, repo: ra.repo.clone(), number, url }
+                    if found_idx is .Some(i) {
+                        let _ = std.mem.replace(mut refs[i], move r)
+                    } else {
+                        refs.push(move r)
+                    }
+                }
+            }
+        }
+    }
+    // Sort by name (JS `<` UTF-16 order; all GitHub repo names + numbers are ASCII)
+    let n = refs.len()
+    for i in 1..n {
+        let j = i
+        while j > 0 && refs[j - 1].name > refs[j].name {
+            let tmp = std.mem.replace(mut refs[j - 1], Reference { name: "", repo: "", number: "", url: "" })
+            let cur = std.mem.replace(mut refs[j], move tmp)
+            let _ = std.mem.replace(mut refs[j - 1], move cur)
+            j -= 1
+        }
+    }
+    refs
+}
+
+priv fn ascii_lower_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch >= 65 && ch <= 90 {
+            b.push_byte(ch + 32)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn cites_prefix(prose_lower: str, needle_lower: str) -> bool {
+    let from: u64 = 0
+    let plen = prose_lower.len()
+    let nlen = needle_lower.len()
+    while from + nlen <= plen {
+        let at_opt = (try prose_lower.find_from(needle_lower, from)).ok()
+        let .Some(at) = at_opt else {
+            return false
+        }
+        let after = at + nlen
+        if after == plen || !(prose_lower.byte(after) >= 48 && prose_lower.byte(after) <= 57) {
+            return true
+        }
+        from = at + 1
+    }
+    false
+}
+
+pub fn cites_reference(prose: str, r: Reference) -> bool {
+    let pl = ascii_lower_str(prose)
+    let rl = ascii_lower_str(r.repo)
+    cites_prefix(pl, "github.com/$rl/pull/${r.number}")
+        || cites_prefix(pl, "github.com/$rl/issues/${r.number}")
+}
+
+pub fn check_completeness(prose: str, expected: [Reference]) fails { DigestError } {
+    let missing: Vec<str> = []
+    for r in expected {
+        if !cites_reference(prose, r) {
+            missing.push(r.name.clone())
+        }
+    }
+    if !missing.is_empty() {
+        let list = std.text.join(missing, ", ")
+        fail digest_err("summary omitted references: $list")
+    }
+}
+
+pub fn summary_prompt(grouped: [ProjectBucket], day: i64) -> str fails { DigestError } {
+    let refs = expected_references(grouped)?
+    let req_parts: Vec<str> = []
+    for r in refs {
+        req_parts.push("[#${r.number}](${r.url})")
+    }
+    let required = std.text.join(req_parts, ", ")
+    let iso = iso_date(day)
+    let payload = pretty_json_1(grouped_to_gh_value(grouped))
+    "$TRANSFORM_INSTRUCTIONS\n\nGitHub activity for $iso, grouped by project. Write one `### <Title>` section per project (use the `title` field), in the given order. Under each, write a markdown bullet list — one bullet per distinct piece of work, never one large paragraph. Cite every PR and issue inline as a markdown link to its `url`, e.g. [#12](url); cite two with the same number in different repositories separately. Every one of these links MUST appear in your output: $required. Summarize commits briefly; do not list every commit. Base the prose on the `body` fields, not just titles. Output only the sections.\n\n$payload"
+}
+
+pub fn opencode_error(stdout: str) -> str {
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim_view()
+        if line.is_empty() {
+            continue
+        }
+        let owned = line.to_owned()
+        let bytes = std.bytes.of_str(owned)
+        let ev_type: Option<str> = try {
+            .Some(std.json.Cursor.new(bytes.view_of()).field("type")?.as_str()?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        if ev_type is .Some(t) {
+            if t == "error" {
+                let cur = std.json.Cursor.new(bytes.view_of())
+                let msg1: Option<str> = try {
+                    .Some(cur.field("error")?.field("data")?.field("message")?.as_str()?)
+                } catch {
+                    std.json.Bad { .. } => .None
+                }
+                if msg1 is .Some(m) {
+                    if !m.is_empty() {
+                        return m
+                    }
+                }
+                let cur2 = std.json.Cursor.new(bytes.view_of())
+                let msg2: Option<str> = try {
+                    .Some(cur2.field("error")?.field("message")?.as_str()?)
+                } catch {
+                    std.json.Bad { .. } => .None
+                }
+                if msg2 is .Some(m) {
+                    if !m.is_empty() {
+                        return m
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
+pub fn parse_opencode_output(stdout: str) -> str fails { DigestError } {
+    let answers: Vec<str> = []
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim_view()
+        if line.is_empty() {
+            continue
+        }
+        let owned = line.to_owned()
+        let bytes = std.bytes.of_str(owned)
+        let cur = std.json.Cursor.new(bytes.view_of())
+        let kind = try {
+            cur.kind()?
+        } catch {
+            std.json.Bad { .. } => fail digest_err("opencode run emitted malformed JSON")
+        }
+        if kind != std.json.Kind.Object {
+            fail digest_err("opencode run emitted an unsupported event")
+        }
+        let ev_type = try {
+            cur.field("type")?.as_str()?
+        } catch {
+            std.json.Bad { .. } => fail digest_err("opencode run emitted an unsupported event")
+        }
+        if ev_type == "step_start" || ev_type == "step_finish" {
+            continue
+        }
+        if ev_type == "error" {
+            let err_msg = opencode_error(owned)
+            let cap = if err_msg.len() > 500 { err_msg.floor_char_boundary(500) } else { err_msg.len() }
+            let sub: view str = err_msg[0..cap]
+            fail digest_err("opencode run emitted an error: $sub")
+        }
+        if ev_type != "text" {
+            fail digest_err("opencode run emitted unsupported event type: $ev_type")
+        }
+        let part_type = try {
+            cur.field("part")?.field("type")?.as_str()?
+        } catch {
+            std.json.Bad { .. } => fail digest_err("opencode run emitted a malformed text event")
+        }
+        if part_type != "text" {
+            fail digest_err("opencode run emitted a malformed text event")
+        }
+        let part_text = try {
+            cur.field("part")?.field("text")?.as_str()?
+        } catch {
+            std.json.Bad { .. } => fail digest_err("opencode run emitted a malformed text event")
+        }
+        let trimmed = part_text.trim()
+        if trimmed.is_empty() {
+            fail digest_err("opencode run emitted an empty final assistant message")
+        }
+        answers.push(move trimmed)
+    }
+    if answers.len() != 1 {
+        let n = answers.len()
+        fail digest_err("opencode run emitted $n final assistant messages; expected one")
+    }
+    answers[0].clone()
+}
+
+pub fn neutralize(text: str) -> str {
+    text.replace("<!--", "&lt;!--")
+}
+
+pub fn build_block(prose: str, unseen: [Project], hash: str) -> str {
+    let lines: Vec<str> = [
+        "$MARKER_START hash=$hash -->",
+        "",
+        neutralize(prose),
+        "",
+    ]
+    if !unseen.is_empty() {
+        let parts: Vec<str> = []
+        for p in unseen {
+            parts.push("[[${p.slug}|${p.title}]]")
+        }
+        let names = std.text.join(parts, ", ")
+        lines.push(neutralize("_Not monitored (active, no repository): ${names}_"))
+        lines.push("")
+    }
+    lines.push(MARKER_END.clone())
+    std.text.join(lines, "\n")
+}
+
+priv fn is_hex_lower(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+}
+
+pub fn existing_hash(text: str) -> Option<str> {
+    let prefix = "$MARKER_START hash="
+    let at_opt = (try text.find(prefix)).ok()
+    let .Some(at) = at_opt else {
+        return .None
+    }
+    let hstart = at + prefix.len()
+    let hend = hstart + 64
+    let suffix = " -->"
+    if hend + suffix.len() > text.len() {
+        return .None
+    }
+    for i in hstart..hend {
+        if !is_hex_lower(text.byte(i)) {
+            return .None
+        }
+    }
+    if !std.text.matches_at(text, hend, suffix) {
+        return .None
+    }
+    let h: view str = text[hstart..hend]
+    .Some(h.to_owned())
+}
+
+pub fn count_marker(text: str, marker: str) -> u64 {
+    text.count(marker)
+}
+
+pub fn replace_block(text: str, block: str) -> str fails { DigestError } {
+    let starts = count_marker(text, MARKER_START)
+    let ends = count_marker(text, MARKER_END)
+    if starts == 0 && ends == 0 {
+        let heading = "## Projects"
+        let at_opt = (try text.find(heading)).ok()
+        let .Some(at) = at_opt else {
+            let trimmed = trim_trailing_newlines(text[0..text.len()])
+            return "$trimmed\n\n$heading\n\n$block\n"
+        }
+        let after = at + heading.len()
+        let pre: view str = text[0..after]
+        let post: view str = text[after..text.len()]
+        return "$pre\n\n$block$post"
+    }
+    let start = (try text.find(MARKER_START)).ok() ?? 0
+    let end = (try text.find(MARKER_END)).ok() ?? 0
+    if starts != 1 || ends != 1 || end < start {
+        fail digest_err(
+            "note has $starts start and $ends end llmos-activity markers, not one block -- refusing to write",
+        )
+    }
+    let pre: view str = text[0..start]
+    let post: view str = text[(end + MARKER_END.len())..text.len()]
+    "$pre$block$post"
+}

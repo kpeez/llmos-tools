@@ -1,0 +1,11 @@
+Package {
+    name: "llmos_workflows"
+    caps: [.Fs, .Env, .Process, .Clock]
+    deps: [
+        Dep { name: "llmos_workflows_core", source: .Path { path: "../core" }, caps: [] }
+        Dep { name: "time", source: .Blood, caps: [.Fs, .Env] }
+    ]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
+}

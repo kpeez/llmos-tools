@@ -1,0 +1,315 @@
+namespace llmos_workflows_core;
+
+pub const DEFAULT_DATE_FORMAT: str = "YYYY-MM-DD"
+pub const DEFAULT_TIME_FORMAT: str = "HH:mm"
+pub const DEFAULT_DAILY_TEMPLATE: str = "categories/templates/daily-note"
+
+@derive(std.Eq, std.Show, Copy)
+pub struct CivilDateTime {
+    pub year: i64,
+    pub month: i64,
+    pub day: i64,
+    pub hour: i64,
+    pub minute: i64,
+    pub second: i64,
+    pub millisecond: i64,
+    pub offset_secs: i64,
+}
+
+pub struct TemplateContext {
+    pub title: str,
+    pub now: CivilDateTime,
+    pub date_format: str,
+    pub time_format: str,
+}
+
+priv fn month_full(m: i64) -> str {
+    if m == 1 { "January" }
+    else if m == 2 { "February" }
+    else if m == 3 { "March" }
+    else if m == 4 { "April" }
+    else if m == 5 { "May" }
+    else if m == 6 { "June" }
+    else if m == 7 { "July" }
+    else if m == 8 { "August" }
+    else if m == 9 { "September" }
+    else if m == 10 { "October" }
+    else if m == 11 { "November" }
+    else { "December" }
+}
+
+priv fn month_short(m: i64) -> str {
+    if m == 1 { "Jan" }
+    else if m == 2 { "Feb" }
+    else if m == 3 { "Mar" }
+    else if m == 4 { "Apr" }
+    else if m == 5 { "May" }
+    else if m == 6 { "Jun" }
+    else if m == 7 { "Jul" }
+    else if m == 8 { "Aug" }
+    else if m == 9 { "Sep" }
+    else if m == 10 { "Oct" }
+    else if m == 11 { "Nov" }
+    else { "Dec" }
+}
+
+priv fn weekday_full(w: i64) -> str {
+    if w == 0 { "Sunday" }
+    else if w == 1 { "Monday" }
+    else if w == 2 { "Tuesday" }
+    else if w == 3 { "Wednesday" }
+    else if w == 4 { "Thursday" }
+    else if w == 5 { "Friday" }
+    else { "Saturday" }
+}
+
+priv fn weekday_short(w: i64) -> str {
+    if w == 0 { "Sun" }
+    else if w == 1 { "Mon" }
+    else if w == 2 { "Tue" }
+    else if w == 3 { "Wed" }
+    else if w == 4 { "Thu" }
+    else if w == 5 { "Fri" }
+    else { "Sat" }
+}
+
+priv fn weekday_min(w: i64) -> str {
+    if w == 0 { "Su" }
+    else if w == 1 { "Mo" }
+    else if w == 2 { "Tu" }
+    else if w == 3 { "We" }
+    else if w == 4 { "Th" }
+    else if w == 5 { "Fr" }
+    else { "Sa" }
+}
+
+priv fn ordinal_suffix(n: i64) -> str {
+    let mod100 = n % 100
+    if mod100 >= 11 && mod100 <= 13 {
+        return "th"
+    }
+    let mod10 = n % 10
+    if mod10 == 1 { "st" }
+    else if mod10 == 2 { "nd" }
+    else if mod10 == 3 { "rd" }
+    else { "th" }
+}
+
+priv fn push_zero_pad(mut b: std.bytes.Bytes, v: i64, width: u64) {
+    let digits = std.text.show(if v < 0 { 0 - v } else { v })
+    if digits.len() < width {
+        for _ in 0..(width - digits.len()) {
+            b.push_byte(48)
+        }
+    }
+    b.push_str(digits)
+}
+
+priv fn day_of_year(year: i64, month: i64, day: i64) -> i64 {
+    days_from_civil(year, month, day) - days_from_civil(year, 1, 1) + 1
+}
+
+/// Format a `CivilDateTime` with moment.js tokens (`[escaped]`, `YYYY`, `YY`, `MMMM`, `MMM`, `MM`,
+/// `Mo`, `M`, `DDDD`, `DDD`, `DD`, `Do`, `D`, `dddd`, `ddd`, `dd`, `d`, `E`, `Q`, `HH`, `H`,
+/// `hh`, `h`, `kk`, `k`, `mm`, `m`, `ss`, `s`, `SSS`, `SS`, `S`, `A`, `a`, `ZZ`, `Z`, `X`, `x`).
+pub fn format_moment(dt: CivilDateTime, fmt: str) -> str {
+    let days = days_from_civil(dt.year, dt.month, dt.day)
+    let wd = weekday_from_days(days)
+    let iso_wd = if wd == 0 { 7 } else { wd }
+    let h12 = if dt.hour % 12 == 0 { 12 } else { dt.hour % 12 }
+    let h24k = if dt.hour == 0 { 24 } else { dt.hour }
+    let unix_secs = days * 86400 + dt.hour * 3600 + dt.minute * 60 + dt.second - dt.offset_secs
+
+    let b = std.bytes.Bytes.with_capacity(fmt.len() + 16)
+    let n = fmt.len()
+    let i: u64 = 0
+    while i < n {
+        if fmt.byte(i) == 91 {
+            // Bracketed literal `[...]`
+            let close_opt = (try fmt.find_from("]", i + 1)).ok()
+            if close_opt is .Some(cl) {
+                let lit: view str = fmt[(i + 1)..cl]
+                b.push_str(lit)
+                i = cl + 1
+                continue
+            }
+        }
+        if std.text.matches_at(fmt, i, "YYYY") {
+            push_zero_pad(mut b, dt.year, 4)
+            i += 4
+        } else if std.text.matches_at(fmt, i, "YY") {
+            push_zero_pad(mut b, dt.year % 100, 2)
+            i += 2
+        } else if std.text.matches_at(fmt, i, "MMMM") {
+            b.push_str(month_full(dt.month))
+            i += 4
+        } else if std.text.matches_at(fmt, i, "MMM") {
+            b.push_str(month_short(dt.month))
+            i += 3
+        } else if std.text.matches_at(fmt, i, "MM") {
+            push_zero_pad(mut b, dt.month, 2)
+            i += 2
+        } else if std.text.matches_at(fmt, i, "Mo") {
+            b.push_i64(dt.month)
+            b.push_str(ordinal_suffix(dt.month))
+            i += 2
+        } else if fmt.byte(i) == 77 {
+            b.push_i64(dt.month)
+            i += 1
+        } else if std.text.matches_at(fmt, i, "DDDD") {
+            push_zero_pad(mut b, day_of_year(dt.year, dt.month, dt.day), 3)
+            i += 4
+        } else if std.text.matches_at(fmt, i, "DDD") {
+            b.push_i64(day_of_year(dt.year, dt.month, dt.day))
+            i += 3
+        } else if std.text.matches_at(fmt, i, "DD") {
+            push_zero_pad(mut b, dt.day, 2)
+            i += 2
+        } else if std.text.matches_at(fmt, i, "Do") {
+            b.push_i64(dt.day)
+            b.push_str(ordinal_suffix(dt.day))
+            i += 2
+        } else if fmt.byte(i) == 68 {
+            b.push_i64(dt.day)
+            i += 1
+        } else if std.text.matches_at(fmt, i, "dddd") {
+            b.push_str(weekday_full(wd))
+            i += 4
+        } else if std.text.matches_at(fmt, i, "ddd") {
+            b.push_str(weekday_short(wd))
+            i += 3
+        } else if std.text.matches_at(fmt, i, "dd") {
+            b.push_str(weekday_min(wd))
+            i += 2
+        } else if fmt.byte(i) == 100 {
+            b.push_i64(wd)
+            i += 1
+        } else if fmt.byte(i) == 69 {
+            b.push_i64(iso_wd)
+            i += 1
+        } else if fmt.byte(i) == 81 {
+            b.push_i64((dt.month - 1) / 3 + 1)
+            i += 1
+        } else if std.text.matches_at(fmt, i, "HH") {
+            push_zero_pad(mut b, dt.hour, 2)
+            i += 2
+        } else if fmt.byte(i) == 72 {
+            b.push_i64(dt.hour)
+            i += 1
+        } else if std.text.matches_at(fmt, i, "hh") {
+            push_zero_pad(mut b, h12, 2)
+            i += 2
+        } else if fmt.byte(i) == 104 {
+            b.push_i64(h12)
+            i += 1
+        } else if std.text.matches_at(fmt, i, "kk") {
+            push_zero_pad(mut b, h24k, 2)
+            i += 2
+        } else if fmt.byte(i) == 107 {
+            b.push_i64(h24k)
+            i += 1
+        } else if std.text.matches_at(fmt, i, "mm") {
+            push_zero_pad(mut b, dt.minute, 2)
+            i += 2
+        } else if fmt.byte(i) == 109 {
+            b.push_i64(dt.minute)
+            i += 1
+        } else if std.text.matches_at(fmt, i, "ss") {
+            push_zero_pad(mut b, dt.second, 2)
+            i += 2
+        } else if fmt.byte(i) == 115 {
+            b.push_i64(dt.second)
+            i += 1
+        } else if std.text.matches_at(fmt, i, "SSS") {
+            push_zero_pad(mut b, dt.millisecond, 3)
+            i += 3
+        } else if std.text.matches_at(fmt, i, "SS") {
+            push_zero_pad(mut b, dt.millisecond / 10, 2)
+            i += 2
+        } else if fmt.byte(i) == 83 {
+            b.push_i64(dt.millisecond / 100)
+            i += 1
+        } else if fmt.byte(i) == 65 {
+            b.push_str(if dt.hour < 12 { "AM" } else { "PM" })
+            i += 1
+        } else if fmt.byte(i) == 97 {
+            b.push_str(if dt.hour < 12 { "am" } else { "pm" })
+            i += 1
+        } else if std.text.matches_at(fmt, i, "ZZ") {
+            let sign: u8 = if dt.offset_secs < 0 { 45 } else { 43 }
+            let abs_s = if dt.offset_secs < 0 { 0 - dt.offset_secs } else { dt.offset_secs }
+            b.push_byte(sign)
+            push_zero_pad(mut b, abs_s / 3600, 2)
+            push_zero_pad(mut b, (abs_s % 3600) / 60, 2)
+            i += 2
+        } else if fmt.byte(i) == 90 {
+            let sign: u8 = if dt.offset_secs < 0 { 45 } else { 43 }
+            let abs_s = if dt.offset_secs < 0 { 0 - dt.offset_secs } else { dt.offset_secs }
+            b.push_byte(sign)
+            push_zero_pad(mut b, abs_s / 3600, 2)
+            b.push_byte(58)
+            push_zero_pad(mut b, (abs_s % 3600) / 60, 2)
+            i += 1
+        } else if fmt.byte(i) == 88 {
+            b.push_i64(unix_secs)
+            i += 1
+        } else if fmt.byte(i) == 120 {
+            b.push_i64(unix_secs * 1000 + dt.millisecond)
+            i += 1
+        } else {
+            b.push_byte(fmt.byte(i))
+            i += 1
+        }
+    }
+    b.to_str() ?? ""
+}
+
+/// Expand Obsidian Templates plugin placeholders (`{{title}}`, `{{date}}`, `{{time}}`,
+/// `{{date:FORMAT}}`, `{{time:FORMAT}}`), matching `cli/src/template.ts:expandTemplate`.
+pub fn expand_template(text: str, ctx: TemplateContext) -> str {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if i + 3 < n && text.byte(i) == 123 && text.byte(i + 1) == 123 {
+            // Find closing `}}` without crossing `{` or `}` inside the tag
+            let j = i + 2
+            while j < n && text.byte(j) != 123 && text.byte(j) != 125 {
+                j += 1
+            }
+            if j + 1 < n && text.byte(j) == 125 && text.byte(j + 1) == 125 {
+                let inner: view str = text[(i + 2)..j]
+                if inner == "title" {
+                    b.push_str(ctx.title)
+                    i = j + 2
+                    continue
+                }
+                if inner == "date" || inner == "date:" {
+                    b.push_str(format_moment(ctx.now, ctx.date_format))
+                    i = j + 2
+                    continue
+                }
+                if inner == "time" || inner == "time:" {
+                    b.push_str(format_moment(ctx.now, ctx.time_format))
+                    i = j + 2
+                    continue
+                }
+                if inner.starts_with("date:") {
+                    let f: view str = inner[5..inner.len()]
+                    b.push_str(format_moment(ctx.now, f.to_owned()))
+                    i = j + 2
+                    continue
+                }
+                if inner.starts_with("time:") {
+                    let f: view str = inner[5..inner.len()]
+                    b.push_str(format_moment(ctx.now, f.to_owned()))
+                    i = j + 2
+                    continue
+                }
+            }
+        }
+        b.push_byte(text.byte(i))
+        i += 1
+    }
+    b.to_str() ?? ""
+}

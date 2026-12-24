@@ -1,0 +1,484 @@
+namespace llmos_workflows;
+
+// Model check migrating `.agents/skills/verify-daily-digest` invariants to Blood
+// `pkg/verify` + `std.sys.SimFs` (`std.sim.SimDisk()`), including `verify.breaks`
+// proofs that all three stale-write mutants fail specifically on `NoThoughtLost`.
+
+priv const MODEL_ROOT: str = "/vault"
+priv const MODEL_DAY_ISO: str = "2026-07-16"
+priv const MODEL_NOTE_PATH: str = "/vault/daily/2026-07-16.md"
+priv const MODEL_TEMPLATE: str = "---\nstatus: active\n---\n\n# {{date:YYYY-MM-DD}}\n\n## Thoughts\n\n## Projects\n\n<!-- llmos-activity:start -->\n<!-- llmos-activity:end -->\n"
+
+priv struct ModelSimState {
+    pr_num: u64,
+    silent: bool,
+    omit_first: bool,
+    omit_done: bool,
+    mid_kind: u64,
+    mid_thought: str,
+    saved_mid: Option<str>,
+    seq: u64,
+    sum_calls: u64,
+    locked: bool,
+    held_during_sum: bool,
+}
+
+priv fn make_model_sim_state() -> ModelSimState {
+    ModelSimState {
+        pr_num: 1,
+        silent: false,
+        omit_first: false,
+        omit_done: false,
+        mid_kind: 0,
+        mid_thought: "",
+        saved_mid: .None,
+        seq: 0,
+        sum_calls: 0,
+        locked: false,
+        held_during_sum: false,
+    }
+}
+
+priv service ModelSimCtrl {
+    fn reset();
+    fn set_pr_num(n: u64);
+    fn set_silent(flag: bool);
+    fn set_omit_first(flag: bool);
+    fn set_mid_action(kind: u64, thought: str);
+    fn next_thought_id() -> u64;
+    fn summarize_calls() -> u64;
+    fn lock_held() -> bool;
+    fn lock_was_held_during_summarize() -> bool;
+    fn mid_thought_saved() -> Option<str>;
+    fn set_lock_held(flag: bool);
+    fn run_gh(args: [str]) -> llmos_workflows_core.GhValue fails { llmos_workflows_core.DigestError };
+    fn run_summarize(grouped: [llmos_workflows_core.ProjectBucket], day: i64) -> str fails { llmos_workflows_core.DigestError };
+}
+
+priv layer ModelSimStore(st: std.sync.Shared<std.sync.Mutex<ModelSimState>>): ModelSimCtrl needs { std.sys.Fs } {
+    fn reset() {
+        std.sync.Shared.with_mutex<ModelSimState, ()>(st) { mut m =>
+            m = make_model_sim_state()
+        }
+    }
+
+    fn set_pr_num(n: u64) {
+        std.sync.Shared.with_mutex<ModelSimState, ()>(st) { mut m => m.pr_num = n }
+    }
+    fn set_silent(flag: bool) {
+        std.sync.Shared.with_mutex<ModelSimState, ()>(st) { mut m => m.silent = flag }
+    }
+    fn set_omit_first(flag: bool) {
+        std.sync.Shared.with_mutex<ModelSimState, ()>(st) { mut m =>
+            m.omit_first = flag
+            m.omit_done = false
+        }
+    }
+    fn set_mid_action(kind: u64, thought: str) {
+        std.sync.Shared.with_mutex<ModelSimState, ()>(st) { mut m =>
+            m.mid_kind = kind
+            m.mid_thought = thought.clone()
+            m.saved_mid = .None
+        }
+    }
+    fn next_thought_id() -> u64 {
+        let out: u64 = 0
+        std.sync.Shared.with_mutex<ModelSimState, ()>(st) { mut m =>
+            m.seq += 1
+            out = m.seq
+        }
+        out
+    }
+    fn summarize_calls() -> u64 {
+        let out: u64 = 0
+        std.sync.Shared.with_mutex<ModelSimState, ()>(st) { mut m => out = m.sum_calls }
+        out
+    }
+    fn lock_held() -> bool {
+        let out = false
+        std.sync.Shared.with_mutex<ModelSimState, ()>(st) { mut m => out = m.locked }
+        out
+    }
+    fn lock_was_held_during_summarize() -> bool {
+        let out = false
+        std.sync.Shared.with_mutex<ModelSimState, ()>(st) { mut m => out = m.held_during_sum }
+        out
+    }
+    fn mid_thought_saved() -> Option<str> {
+        let out: Option<str> = .None
+        std.sync.Shared.with_mutex<ModelSimState, ()>(st) { mut m =>
+            if m.saved_mid is .Some(s) {
+                out = .Some(s.clone())
+            }
+        }
+        out
+    }
+    fn set_lock_held(flag: bool) {
+        std.sync.Shared.with_mutex<ModelSimState, ()>(st) { mut m => m.locked = flag }
+    }
+    fn run_gh(args: [str]) -> llmos_workflows_core.GhValue fails { llmos_workflows_core.DigestError } {
+        let silent = false
+        let pr_num: u64 = 1
+        std.sync.Shared.with_mutex<ModelSimState, ()>(st) { mut m =>
+            silent = m.silent
+            pr_num = m.pr_num
+        }
+        if args.len() >= 2 && args[0] == "repo" && args[1] == "list" {
+            return llmos_workflows_core.parse_gh_json("[{\"nameWithOwner\":\"kpeez/alpha\"}]")?
+        }
+        if !silent && args.len() >= 5 && args[0] == "search" && args[1] == "prs" && args[4] == "--merged-at" {
+            let json = "[{\"number\":$pr_num,\"title\":\"PR $pr_num\",\"body\":\"Work $pr_num\",\"url\":\"https://github.com/kpeez/alpha/pull/$pr_num\",\"repository\":{\"nameWithOwner\":\"kpeez/alpha\"},\"state\":\"MERGED\"}]"
+            return llmos_workflows_core.parse_gh_json(json)?
+        }
+        llmos_workflows_core.parse_gh_json("[]")?
+    }
+    fn run_summarize(_grouped: [llmos_workflows_core.ProjectBucket], _day: i64) -> str fails { llmos_workflows_core.DigestError } {
+        let mid_k: u64 = 0
+        let th = ""
+        let do_omit = false
+        let pr_num: u64 = 1
+        std.sync.Shared.with_mutex<ModelSimState, ()>(st) { mut m =>
+            m.sum_calls += 1
+            if m.locked {
+                m.held_during_sum = true
+            }
+            mid_k = m.mid_kind
+            th = m.mid_thought.clone()
+            m.mid_kind = 0
+            pr_num = m.pr_num
+            if m.omit_first && !m.omit_done {
+                m.omit_done = true
+                do_omit = true
+            }
+        }
+        if mid_k != 0 {
+            let exists = (try std.sys.Fs.exists(MODEL_NOTE_PATH)).ok() ?? false
+            let wrote = false
+            if mid_k == 1 {
+                if !exists {
+                    let _ = try std.sys.Fs.make_dir_all("/vault/daily")
+                    let tpl = (try expand_daily_template(MODEL_ROOT, MODEL_DAY_ISO)).ok() ?? ""
+                    if (try llmos_workflows_core.body_with_thought(tpl, th)).ok() is .Some(updated) {
+                        let _ = try std.sys.Fs.write(MODEL_NOTE_PATH, std.bytes.of_str(updated))
+                        wrote = true
+                    }
+                } else {
+                    let cur = (try std.sys.Fs.read_text(MODEL_NOTE_PATH)).ok() ?? ""
+                    if (try llmos_workflows_core.body_with_thought(cur, th)).ok() is .Some(updated) {
+                        let _ = try std.sys.Fs.write(MODEL_NOTE_PATH, std.bytes.of_str(updated))
+                        wrote = true
+                    }
+                }
+            } else if mid_k == 2 {
+                if !exists {
+                    let _ = try std.sys.Fs.make_dir_all("/vault/daily")
+                    let bare = "# $MODEL_DAY_ISO\n\n## Thoughts\n\n$th\n"
+                    let _ = try std.sys.Fs.write(MODEL_NOTE_PATH, std.bytes.of_str(bare))
+                    wrote = true
+                }
+            } else if mid_k == 3 {
+                if exists {
+                    let cur = (try std.sys.Fs.read_text(MODEL_NOTE_PATH)).ok() ?? ""
+                    let patched = cur.replace("## Thoughts\n", "## Thoughts\n\n$th\n")
+                    let _ = try std.sys.Fs.write(MODEL_NOTE_PATH, std.bytes.of_str(patched))
+                    wrote = true
+                }
+            }
+            if wrote {
+                std.sync.Shared.with_mutex<ModelSimState, ()>(st) { mut m =>
+                    m.saved_mid = .Some(th.clone())
+                }
+            }
+        }
+        if do_omit {
+            return "### Alpha\nBusy day without links."
+        }
+        "### Alpha\nMerged [#$pr_num](https://github.com/kpeez/alpha/pull/$pr_num). <!-- raw-comment -->"
+    }
+}
+
+priv layer ModelGh: GhRunner needs { ModelSimCtrl } {
+    fn run_gh(args: [str]) -> llmos_workflows_core.GhValue fails { llmos_workflows_core.DigestError } {
+        ModelSimCtrl.run_gh(args)?
+    }
+}
+
+priv layer ModelSum: DigestSummarizer needs { ModelSimCtrl } {
+    fn summarize(grouped: [llmos_workflows_core.ProjectBucket], day: i64) -> str fails { llmos_workflows_core.DigestError } {
+        ModelSimCtrl.run_summarize(grouped, day)?
+    }
+}
+
+priv layer ModelLock: NoteLocker needs { ModelSimCtrl } {
+    fn enter(_root: str) fails { llmos_workflows_core.DigestError } {
+        if ModelSimCtrl.lock_held() {
+            fail llmos_workflows_core.digest_err("lock contention")
+        }
+        ModelSimCtrl.set_lock_held(true)
+    }
+    fn leave(_root: str) {
+        ModelSimCtrl.set_lock_held(false)
+    }
+}
+
+priv fn check_invariants(
+    saved_thoughts: [str],
+    digest_wrote: bool,
+    last_pr: u64,
+) -> verify.Check needs { std.sys.Fs, ModelSimCtrl } {
+    if ModelSimCtrl.lock_was_held_during_summarize() {
+        return verify.Check.Fail {
+            op: "LockNotHeldDuringSummarize",
+            kind: verify.FailureKind.Custom("LockNotHeldDuringSummarize"),
+            detail: "note lock was held across summarize()",
+        }
+    }
+    if (try std.sys.Fs.list("/vault/daily")).ok() is .Some(entries) {
+        for e in entries {
+            if e.name.starts_with(".") {
+                return verify.Check.Fail {
+                    op: "NoTempFilesLeft",
+                    kind: verify.FailureKind.Custom("NoTempFilesLeft"),
+                    detail: "stray temp file ${e.name}",
+                }
+            }
+        }
+    }
+    let exists = (try std.sys.Fs.exists(MODEL_NOTE_PATH)).ok() ?? false
+    if !exists {
+        if !saved_thoughts.is_empty() {
+            return verify.Check.Fail {
+                op: "NoThoughtLost",
+                kind: verify.FailureKind.Custom("NoThoughtLost"),
+                detail: "daily note vanished while thoughts were saved",
+            }
+        }
+        return verify.Check.Pass
+    }
+    let disk = (try std.sys.Fs.read_text(MODEL_NOTE_PATH)).ok() ?? ""
+    let thoughts_region: view str = if (try disk.find(llmos_workflows_core.MARKER_START)).ok() is .Some(m) {
+        disk[0..m]
+    } else {
+        disk[0..disk.len()]
+    }
+    for th in saved_thoughts {
+        if !thoughts_region.contains(th) {
+            return verify.Check.Fail {
+                op: "NoThoughtLost",
+                kind: verify.FailureKind.Custom("NoThoughtLost"),
+                detail: "thought '$th' lost from ## Thoughts",
+            }
+        }
+    }
+    let starts = llmos_workflows_core.count_marker(disk, llmos_workflows_core.MARKER_START)
+    let ends = llmos_workflows_core.count_marker(disk, llmos_workflows_core.MARKER_END)
+    if digest_wrote || starts > 0 || ends > 0 {
+        let s_pos = (try disk.find(llmos_workflows_core.MARKER_START)).ok() ?? 0
+        let e_pos = (try disk.find(llmos_workflows_core.MARKER_END)).ok() ?? 0
+        if starts != 1 || ends != 1 || e_pos < s_pos {
+            return verify.Check.Fail {
+                op: "MarkersValid",
+                kind: verify.FailureKind.Custom("MarkersValid"),
+                detail: "broken markers starts=$starts ends=$ends",
+            }
+        }
+        if digest_wrote {
+            let block_body: view str = disk[(s_pos + llmos_workflows_core.MARKER_START.len())..e_pos]
+            if block_body.contains("<!--") {
+                return verify.Check.Fail {
+                    op: "MarkersValid",
+                    kind: verify.FailureKind.Custom("MarkersValid"),
+                    detail: "unneutralized <!-- survived inside activity block",
+                }
+            }
+            if !block_body.contains("github.com/kpeez/alpha/pull/$last_pr") {
+                return verify.Check.Fail {
+                    op: "MarkersValid",
+                    kind: verify.FailureKind.Custom("MarkersValid"),
+                    detail: "latest PR #$last_pr missing from activity block",
+                }
+            }
+            if llmos_workflows_core.existing_hash(disk) is .None {
+                return verify.Check.Fail {
+                    op: "MarkersValid",
+                    kind: verify.FailureKind.Custom("MarkersValid"),
+                    detail: "missing 64-hex hash in start marker",
+                }
+            }
+        }
+    }
+    verify.Check.Pass
+}
+
+priv fn run_digest_sim_steps(
+    mut t: std.Tape,
+    mode: DigestWriteMode,
+) -> verify.Check needs { std.sys.Fs, ModelSimCtrl, GhRunner, DigestSummarizer, NoteLocker } {
+    let day = llmos_workflows_core.parse_day(MODEL_DAY_ISO) ?? 0
+    let tz = time.TimeZone.fixed(-25200, "PDT")
+    let owners: Vec<str> = ["kpeez"]
+
+    ModelSimCtrl.reset()
+    let _ = try std.sys.Fs.remove_tree(MODEL_ROOT)
+    let _ = try std.sys.Fs.make_dir_all("/vault/projects/alpha")
+    let _ = try std.sys.Fs.write(
+        "/vault/projects/alpha/alpha.md",
+        std.bytes.of_str("---\nstatus: active\n---\n\n# Alpha\n"),
+    )
+    let _ = try std.sys.Fs.make_dir_all("/vault/categories/templates")
+    let _ = try std.sys.Fs.write(
+        "/vault/categories/templates/daily-note.md",
+        std.bytes.of_str(MODEL_TEMPLATE),
+    )
+
+    let saved_thoughts: Vec<str> = []
+    let digest_wrote = false
+    let current_pr: u64 = 1
+    let steps = t.uint_span(2, 6)
+
+    for _ in 0..steps {
+        let op = t.pick(5)
+        if op == 0 {
+            let id = ModelSimCtrl.next_thought_id()
+            let th = "thought-cli-$id"
+            let exists = (try std.sys.Fs.exists(MODEL_NOTE_PATH)).ok() ?? false
+            if !exists {
+                let _ = try std.sys.Fs.make_dir_all("/vault/daily")
+                let tpl = (try expand_daily_template(MODEL_ROOT, MODEL_DAY_ISO)).ok() ?? ""
+                if (try llmos_workflows_core.body_with_thought(tpl, th)).ok() is .Some(updated) {
+                    let _ = try std.sys.Fs.write(MODEL_NOTE_PATH, std.bytes.of_str(updated))
+                    saved_thoughts.push(move th)
+                }
+            } else {
+                let before = (try std.sys.Fs.read_text(MODEL_NOTE_PATH)).ok() ?? ""
+                let res = try llmos_workflows_core.body_with_thought(before, th)
+                match move res {
+                    .Ok(updated) => {
+                        let _ = try std.sys.Fs.write(MODEL_NOTE_PATH, std.bytes.of_str(updated))
+                        saved_thoughts.push(move th)
+                    },
+                    .Err(_) => {
+                        let after = (try std.sys.Fs.read_text(MODEL_NOTE_PATH)).ok() ?? ""
+                        if after != before {
+                            return verify.Check.Fail {
+                                op: "BareRefusalPreservesDisk",
+                                kind: verify.FailureKind.Custom("BareRefusalPreservesDisk"),
+                                detail: "refusal modified disk",
+                            }
+                        }
+                    },
+                }
+            }
+        } else if op == 1 {
+            let id = ModelSimCtrl.next_thought_id()
+            let th = "thought-obs-$id"
+            let exists = (try std.sys.Fs.exists(MODEL_NOTE_PATH)).ok() ?? false
+            if !exists {
+                let _ = try std.sys.Fs.make_dir_all("/vault/daily")
+                let bare = "# $MODEL_DAY_ISO\n\n## Thoughts\n\n$th\n"
+                let _ = try std.sys.Fs.write(MODEL_NOTE_PATH, std.bytes.of_str(bare))
+                saved_thoughts.push(move th)
+            } else {
+                let cur = (try std.sys.Fs.read_text(MODEL_NOTE_PATH)).ok() ?? ""
+                let patched = cur.replace("## Thoughts\n", "## Thoughts\n\n$th\n")
+                let _ = try std.sys.Fs.write(MODEL_NOTE_PATH, std.bytes.of_str(patched))
+                saved_thoughts.push(move th)
+            }
+        } else if op == 2 {
+            if t.bool() {
+                current_pr += 1
+            }
+            ModelSimCtrl.set_pr_num(current_pr)
+            ModelSimCtrl.set_silent(false)
+            ModelSimCtrl.set_omit_first(t.bool())
+            let mid_k = t.pick(4)
+            let mid_id = ModelSimCtrl.next_thought_id()
+            ModelSimCtrl.set_mid_action(mid_k, "thought-mid-$mid_id")
+
+            let calls_before = ModelSimCtrl.summarize_calls()
+            let res = try process_day_with_mode(day, MODEL_ROOT, owners.view_of(), tz, mode)
+            if ModelSimCtrl.mid_thought_saved() is .Some(mt) {
+                saved_thoughts.push(move mt)
+            }
+            if res is .Ok(outcome) {
+                if outcome == "created" || outcome == "updated" {
+                    digest_wrote = true
+                } else if outcome.starts_with("unchanged") {
+                    if ModelSimCtrl.summarize_calls() != calls_before {
+                        return verify.Check.Fail {
+                            op: "HashGateSkipsModel",
+                            kind: verify.FailureKind.Custom("HashGateSkipsModel"),
+                            detail: "hash-matched run called summarize()",
+                        }
+                    }
+                }
+            }
+        } else if op == 3 {
+            ModelSimCtrl.set_silent(true)
+            ModelSimCtrl.set_mid_action(0, "")
+            let calls_before = ModelSimCtrl.summarize_calls()
+            let before_disk = (try std.sys.Fs.read_text(MODEL_NOTE_PATH)).ok() ?? ""
+            let res = try process_day_with_mode(day, MODEL_ROOT, owners.view_of(), tz, mode)
+            let after_disk = (try std.sys.Fs.read_text(MODEL_NOTE_PATH)).ok() ?? ""
+            if res is .Ok(_) {
+                if ModelSimCtrl.summarize_calls() != calls_before || before_disk != after_disk {
+                    return verify.Check.Fail {
+                        op: "SilentSkipsModel",
+                        kind: verify.FailureKind.Custom("SilentSkipsModel"),
+                        detail: "silent day called model or mutated disk",
+                    }
+                }
+            }
+        } else {
+            ModelSimCtrl.set_pr_num(current_pr)
+            ModelSimCtrl.set_silent(false)
+            ModelSimCtrl.set_omit_first(false)
+            ModelSimCtrl.set_mid_action(0, "")
+            let _ = try process_day_with_mode(day, MODEL_ROOT, owners.view_of(), tz, mode)
+        }
+
+        let chk = check_invariants(saved_thoughts.view_of(), digest_wrote, current_pr)
+        if chk is .Fail { .. } {
+            return chk
+        }
+    }
+    verify.Check.Pass
+}
+
+test "verify-daily-digest SimFs model check holds and catches all 3 stale-write mutants" {
+    let st = std.sync.Shared.new_mutex<ModelSimState>(make_model_sim_state())
+    defer std.sync.Shared.release_mutex(move st)
+    provide { std.sim.SimDisk(), std.sys.SimFs, ModelSimStore(st), ModelGh, ModelSum, ModelLock } {
+        let opts = verify.CampaignOptions {
+            seed: 42,
+            trials: 80,
+            max_steps: 6,
+            shrink_replays: 64,
+            name: "daily-digest-simfs",
+        }
+        let real_proof = verify.simulate("daily-digest-simfs", opts) { mut t, mut _reach =>
+            run_digest_sim_steps(mut t, DigestWriteMode.Real)
+        }
+        real_proof.assert_ok()
+
+        let m1 = verify.simulate("mutant-stale-snapshot", opts) { mut t, mut _reach =>
+            run_digest_sim_steps(mut t, DigestWriteMode.StaleSnapshot)
+        }
+        let m2 = verify.simulate("mutant-stale-existing-only", opts) { mut t, mut _reach =>
+            run_digest_sim_steps(mut t, DigestWriteMode.StaleExistingOnly)
+        }
+        let m3 = verify.simulate("mutant-stale-absent-only", opts) { mut t, mut _reach =>
+            run_digest_sim_steps(mut t, DigestWriteMode.StaleAbsentOnly)
+        }
+        let break_opts = verify.BreakOptions {
+            op: .Some("NoThoughtLost"),
+            kind: .Some(verify.FailureKind.Custom("NoThoughtLost")),
+        }
+        let verdicts: Vec<verify.BreakVerdict> = [
+            verify.breaks("stale-snapshot", m1, break_opts),
+            verify.breaks("stale-existing-only", m2, break_opts),
+            verify.breaks("stale-absent-only", m3, break_opts),
+        ]
+        verify.assert_all_break(verdicts)
+    }
+}

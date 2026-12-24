@@ -1,0 +1,904 @@
+namespace llmos_workflows_core;
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct MarkdownFinding {
+    pub code: str,
+    pub line: u64,
+    pub message: str,
+}
+
+priv fn split_lines_lf(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let start: u64 = 0
+    for i in 0..n {
+        if text.byte(i) == 10 {
+            let end = if i > start && text.byte(i - 1) == 13 { i - 1 } else { i }
+            let seg: view str = text[start..end]
+            out.push(seg.to_owned())
+            start = i + 1
+        }
+    }
+    if start < n {
+        let end = if n > start && text.byte(n - 1) == 13 { n - 1 } else { n }
+        let seg: view str = text[start..end]
+        out.push(seg.to_owned())
+    } else if n > 0 && text.byte(n - 1) == 10 {
+        // Keep exact line count alignment
+        out.push("")
+    }
+    out
+}
+
+/// Strip YAML frontmatter at start of document (matching markdownlint default `frontMatter` regex).
+/// Returns `(body_byte_offset, skipped_line_count)`.
+priv fn frontmatter_offset(text: str) -> (u64, u64) {
+    let n = text.len()
+    if n < 4 || !text.starts_with("---") {
+        return (0, 0)
+    }
+    let pos: u64 = 3
+    if pos < n && text.byte(pos) == 13 {
+        pos += 1
+    }
+    if pos >= n || text.byte(pos) != 10 {
+        return (0, 0)
+    }
+    pos += 1
+    let lines_skipped: u64 = 1
+    while pos < n {
+        let line_start = pos
+        while pos < n && text.byte(pos) != 10 {
+            pos += 1
+        }
+        let line_end = if pos > line_start && text.byte(pos - 1) == 13 { pos - 1 } else { pos }
+        let line: view str = text[line_start..line_end]
+        let has_nl = pos < n && text.byte(pos) == 10
+        if has_nl {
+            pos += 1
+        }
+        lines_skipped += 1
+        if line == "---" || line == "..." {
+            return (pos, lines_skipped)
+        }
+    }
+    (0, 0)
+}
+
+/// Build byte offsets of each line start inside `body` (0-indexed).
+priv fn line_starts_of(body: str) -> Vec<u64> {
+    let starts: Vec<u64> = [0]
+    for i in 0..body.len() {
+        if body.byte(i) == 10 {
+            starts.push(i + 1)
+        }
+    }
+    starts
+}
+
+/// Convert a byte offset inside `body` to a 0-based line index in `body`.
+priv fn line_index_at(starts: [u64], offset: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = starts.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if starts[mid] <= offset {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Match `!?\[\[[^\]\n]*?(?<!\\)\|[^\]\n]*\]\]` on a code-blanked single line.
+priv fn find_unescaped_table_wikilink_pipe(line: str) -> Option<str> {
+    let n = line.len()
+    let i: u64 = 0
+    while i + 3 < n {
+        let start = i
+        let brackets = if line.byte(i) == 33 && i + 2 < n && line.byte(i + 1) == 91 && line.byte(i + 2) == 91 {
+            i + 1
+        } else if line.byte(i) == 91 && i + 1 < n && line.byte(i + 1) == 91 {
+            i
+        } else {
+            i += 1
+            continue
+        }
+        let j = brackets + 2
+        let has_unescaped_pipe = false
+        let found_close: Option<u64> = .None
+        while j < n {
+            let b = line.byte(j)
+            if b == 10 {
+                break
+            }
+            if b == 93 {
+                if j + 1 < n && line.byte(j + 1) == 93 {
+                    found_close = .Some(j + 2)
+                }
+                break
+            }
+            if b == 124 {
+                if j == 0 || line.byte(j - 1) != 92 {
+                    has_unescaped_pipe = true
+                }
+            }
+            j += 1
+        }
+        if has_unescaped_pipe {
+            if found_close is .Some(end_pos) {
+                let m: view str = line[start..end_pos]
+                return .Some(m.to_owned())
+            }
+        }
+        i = brackets + 2
+    }
+    .None
+}
+
+/// Blank inline `$...$` math spans (matching micromark `mathText`) so MD011 ignores math.
+priv fn blank_inline_math(line: str) -> str {
+    let n = line.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        let ch = line.byte(i)
+        if ch == 92 && i + 1 < n {
+            b.push_byte(ch)
+            b.push_byte(line.byte(i + 1))
+            i += 2
+            continue
+        }
+        if ch == 36 {
+            let run_start = i
+            while i < n && line.byte(i) == 36 {
+                i += 1
+            }
+            let dlen = i - run_start
+            // Look for matching closing run of `dlen` dollar signs on the same line
+            let j = i
+            let closed: Option<u64> = .None
+            while j < n {
+                if line.byte(j) == 92 && j + 1 < n {
+                    j += 2
+                    continue
+                }
+                if line.byte(j) == 36 {
+                    let rs = j
+                    while j < n && line.byte(j) == 36 {
+                        j += 1
+                    }
+                    if j - rs == dlen && rs > i {
+                        closed = .Some(j)
+                        break
+                    }
+                    continue
+                }
+                j += 1
+            }
+            if closed is .Some(end_pos) {
+                for _ in run_start..end_pos {
+                    b.push_byte(32)
+                }
+                i = end_pos
+                continue
+            }
+            for k in run_start..i {
+                b.push_byte(line.byte(k))
+            }
+            continue
+        }
+        b.push_byte(ch)
+        i += 1
+    }
+    b.to_str() ?? ""
+}
+
+/// Match markdownlint MD011: `(^|[^\\])\(([^()]+)\)\[([^\]^][^\]]*)\](?!\()`
+/// where neither text nor destination ends with `\`.
+priv fn find_reversed_links_on_line(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        if line.byte(i) != 40 {
+            i += 1
+            continue
+        }
+        // Preceding char must not be `\`
+        if i > 0 && line.byte(i - 1) == 92 {
+            i += 1
+            continue
+        }
+        // Scan `([^()]+)`
+        let text_start = i + 1
+        let j = text_start
+        while j < n && line.byte(j) != 40 && line.byte(j) != 41 {
+            j += 1
+        }
+        if j == text_start || j >= n || line.byte(j) != 41 {
+            i += 1
+            continue
+        }
+        // Check text does not end with `\`
+        if line.byte(j - 1) == 92 {
+            i = j + 1
+            continue
+        }
+        // Must be immediately followed by `[`
+        if j + 1 >= n || line.byte(j + 1) != 91 {
+            i = j + 1
+            continue
+        }
+        // Scan `([^\]^][^\]]*)`
+        let dest_start = j + 2
+        if dest_start >= n || line.byte(dest_start) == 93 || line.byte(dest_start) == 94 {
+            i = j + 1
+            continue
+        }
+        let k = dest_start
+        while k < n && line.byte(k) != 93 {
+            k += 1
+        }
+        if k >= n || line.byte(k) != 93 {
+            i = j + 1
+            continue
+        }
+        // Destination must not end with `\`
+        if line.byte(k - 1) == 92 {
+            i = k + 1
+            continue
+        }
+        // Negative lookahead `(?!\()`
+        if k + 1 < n && line.byte(k + 1) == 40 {
+            i = k + 1
+            continue
+        }
+        let m: view str = line[i..(k + 1)]
+        out.push(m.to_owned())
+        i = k + 1
+    }
+    out
+}
+
+/// Collect reference link definitions whose destination is `#` (case-folded label).
+priv fn collect_hash_ref_defs(lines: [str], ignored_lines: [bool]) -> Vec<str> {
+    let defs: Vec<str> = []
+    for idx in 0..lines.len() {
+        if idx < ignored_lines.len() && ignored_lines[idx] {
+            continue
+        }
+        let raw = lines[idx]
+        let t = raw.trim_view()
+        if !t.starts_with("[") {
+            continue
+        }
+        let close_opt = (try t.find("]:")).ok()
+        let .Some(cl) = close_opt else {
+            continue
+        }
+        let dest_part: view str = t[(cl + 2)..t.len()]
+        let dest_trim = dest_part.trim_view()
+        if dest_trim == "#" || dest_trim == "<#>" {
+            let label: view str = t[1..cl]
+            defs.push(ascii_lower(label.trim_view().to_owned()))
+        }
+    }
+    defs
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch >= 65 && ch <= 90 {
+            b.push_byte(ch + 32)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn is_in_list(list: [str], target: str) -> bool {
+    for item in list {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+/// Find empty inline links `[text]()`, `[text](#)`, `[text](   )`, `[text](<>)`, `[text](<#>)`
+/// and `#`-referenced links inside a block's raw text (skipping code spans and images `![...]`).
+priv fn scan_empty_links_in_span(
+    raw_block: str,
+    block_start_line: u64,
+    hash_defs: [str],
+    mut findings: Vec<MarkdownFinding>,
+) {
+    let blanked = blank_code_spans(raw_block)
+    let n = blanked.len()
+    let line = block_start_line
+    let i: u64 = 0
+    while i < n {
+        let ch = blanked.byte(i)
+        if ch == 10 {
+            line += 1
+            i += 1
+            continue
+        }
+        if ch == 92 && i + 1 < n {
+            if blanked.byte(i + 1) == 10 {
+                line += 1
+            }
+            i += 2
+            continue
+        }
+        if ch == 91 {
+            // Skip images `![...]` and wikilinks `[[...]]`
+            if i > 0 && blanked.byte(i - 1) == 33 {
+                i += 1
+                continue
+            }
+            if i + 1 < n && blanked.byte(i + 1) == 91 {
+                i += 2
+                continue
+            }
+            let link_line = line
+            // Find matching `]` respecting nested brackets and escapes
+            let j = i + 1
+            let depth: u64 = 1
+            let label_lines: u64 = 0
+            while j < n && depth > 0 {
+                let c = blanked.byte(j)
+                if c == 10 {
+                    label_lines += 1
+                } else if c == 92 && j + 1 < n {
+                    if blanked.byte(j + 1) == 10 {
+                        label_lines += 1
+                    }
+                    j += 2
+                    continue
+                } else if c == 91 {
+                    depth += 1
+                } else if c == 93 {
+                    depth -= 1
+                    if depth == 0 {
+                        break
+                    }
+                }
+                j += 1
+            }
+            if depth != 0 || j >= n {
+                i += 1
+                continue
+            }
+            // Check inline link `[label](dest)`
+            if j + 1 < n && blanked.byte(j + 1) == 40 {
+                let k = j + 2
+                let pdepth: u64 = 1
+                let dest_lines: u64 = 0
+                while k < n && pdepth > 0 {
+                    let c = blanked.byte(k)
+                    if c == 10 {
+                        dest_lines += 1
+                    } else if c == 92 && k + 1 < n {
+                        k += 2
+                        continue
+                    } else if c == 40 {
+                        pdepth += 1
+                    } else if c == 41 {
+                        pdepth -= 1
+                        if pdepth == 0 {
+                            break
+                        }
+                    }
+                    k += 1
+                }
+                if pdepth == 0 && k < n {
+                    let dest_raw: view str = raw_block[(j + 2)..k]
+                    let dest_trim = dest_raw.trim_view()
+                    if dest_trim.is_empty() || dest_trim == "#" || dest_trim == "<>" || dest_trim == "<#>" {
+                        let ctx: view str = raw_block[i..(k + 1)]
+                        findings.push(MarkdownFinding {
+                            code: "empty-link",
+                            line: link_line,
+                            message: "Empty link destination in $ctx; give the link a target or remove the link syntax.",
+                        })
+                    }
+                    line += label_lines + dest_lines
+                    i = k + 1
+                    continue
+                }
+            }
+            // Check reference link `[label][ref]` or `[label][]` or shortcut `[label]`
+            if !hash_defs.is_empty() {
+                if j + 1 < n && blanked.byte(j + 1) == 91 {
+                    let k = j + 2
+                    while k < n && blanked.byte(k) != 93 && blanked.byte(k) != 10 {
+                        k += 1
+                    }
+                    if k < n && blanked.byte(k) == 93 {
+                        let ref_view: view str = if k == j + 2 {
+                            raw_block[(i + 1)..j]
+                        } else {
+                            raw_block[(j + 2)..k]
+                        }
+                        if is_in_list(hash_defs, ascii_lower(ref_view.trim_view().to_owned())) {
+                            let ctx: view str = raw_block[i..(k + 1)]
+                            findings.push(MarkdownFinding {
+                                code: "empty-link",
+                                line: link_line,
+                                message: "Empty link destination in $ctx; give the link a target or remove the link syntax.",
+                            })
+                            line += label_lines
+                            i = k + 1
+                            continue
+                        }
+                    }
+                } else {
+                    let label_view: view str = raw_block[(i + 1)..j]
+                    if is_in_list(hash_defs, ascii_lower(label_view.trim_view().to_owned())) {
+                        let ctx: view str = raw_block[i..(j + 1)]
+                        findings.push(MarkdownFinding {
+                            code: "empty-link",
+                            line: link_line,
+                            message: "Empty link destination in $ctx; give the link a target or remove the link syntax.",
+                        })
+                        line += label_lines
+                        i = j + 1
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+/// Strip up to `depth` leading blockquote `>` prefixes from a raw line.
+priv fn strip_blockquote_prefix(line: str, depth: u64) -> str {
+    if depth == 0 {
+        return line.clone()
+    }
+    let n = line.len()
+    let pos: u64 = 0
+    for _ in 0..depth {
+        while pos < n && (line.byte(pos) == 32 || line.byte(pos) == 9) {
+            pos += 1
+        }
+        if pos < n && line.byte(pos) == 62 {
+            pos += 1
+            if pos < n && (line.byte(pos) == 32 || line.byte(pos) == 9) {
+                pos += 1
+            }
+        } else {
+            break
+        }
+    }
+    let sub: view str = line[pos..n]
+    sub.to_owned()
+}
+
+/// Count GFM table cells on a single stripped row (GFM §4.10 / `micromark-extension-gfm-table`):
+/// splits strictly on unescaped `|` (backticks do not suppress table cell boundaries).
+priv fn count_gfm_table_cells(row: str) -> u64 {
+    let t = row.trim_view()
+    let n = t.len()
+    if n == 0 {
+        return 0
+    }
+    let start: u64 = if t.byte(0) == 124 { 1 } else { 0 }
+    let end = n
+    if end > start && t.byte(end - 1) == 124 {
+        // Count consecutive backslashes before trailing `|`
+        let bs: u64 = 0
+        let k = end - 1
+        while k > start && t.byte(k - 1) == 92 {
+            bs += 1
+            k -= 1
+        }
+        if bs % 2 == 0 {
+            end -= 1
+        }
+    }
+    let count: u64 = 1
+    let i = start
+    while i < end {
+        let ch = t.byte(i)
+        if ch == 92 && i + 1 < end {
+            i += 2
+            continue
+        }
+        if ch == 124 {
+            count += 1
+        }
+        i += 1
+    }
+    count
+}
+
+/// Whether `line` starts a GFM footnote definition `[^label]:` (up to 3 leading spaces).
+priv fn is_footnote_def_line(line: str) -> bool {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && i < 3 && line.byte(i) == 32 {
+        i += 1
+    }
+    if i + 4 > n || line.byte(i) != 91 || line.byte(i + 1) != 94 {
+        return false
+    }
+    let j = i + 2
+    while j < n {
+        let ch = line.byte(j)
+        if ch == 93 {
+            return j > i + 2 && j + 1 < n && line.byte(j + 1) == 58
+        }
+        if ch == 32 || ch == 9 || ch == 10 || ch == 91 {
+            return false
+        }
+        j += 1
+    }
+    false
+}
+
+/// Whether `line` ends with a CommonMark hard line break: two or more trailing spaces,
+/// or an ODD run of trailing backslashes (an even run like `\\` is an escaped backslash + soft break).
+priv fn ends_with_hard_break(line: str) -> bool {
+    if line.ends_with("  ") {
+        return true
+    }
+    let n = line.len()
+    let bs: u64 = 0
+    let i = n
+    while i > 0 && line.byte(i - 1) == 92 {
+        bs += 1
+        i -= 1
+    }
+    bs % 2 == 1
+}
+
+/// Check if a paragraph span still contains a real soft line break once GFM footnote
+/// definition lines (`[^id]: ...`) and `mathFlow` (`$$ ... $$`) blocks are split out.
+/// Also returns each 0-based line index of a sub-paragraph that has a soft break.
+priv fn para_wrapped_start_lines(
+    lines: [str],
+    math_lines: [bool],
+    start_idx: u64,
+    end_idx: u64,
+) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let lim = if end_idx < lines.len() { end_idx + 1 } else { lines.len() }
+    let run_len: u64 = 0
+    let run_start: u64 = start_idx
+    let run_reported = false
+    for li in start_idx..lim {
+        if li < math_lines.len() && math_lines[li] {
+            run_len = 0
+            run_reported = false
+            continue
+        }
+        let line = lines[li]
+        if is_footnote_def_line(line) {
+            run_len = 1
+            run_start = li
+            run_reported = false
+            continue
+        }
+        if run_len == 0 {
+            run_start = li
+            run_len = 1
+            run_reported = false
+            continue
+        }
+        if !run_reported && !ends_with_hard_break(lines[li - 1]) {
+            out.push(run_start)
+            run_reported = true
+        }
+        run_len += 1
+    }
+    out
+}
+
+/// Strip leading container prefixes (blockquotes `> `, unordered list `-`/`*`/`+`, ordered list `1.`/`1)`).
+priv fn strip_container_markers(line: str) -> str {
+    let n = line.len()
+    let pos: u64 = 0
+    loop {
+        while pos < n && (line.byte(pos) == 32 || line.byte(pos) == 9) {
+            pos += 1
+        }
+        if pos >= n {
+            break
+        }
+        let b = line.byte(pos)
+        if b == 62 {
+            pos += 1
+            if pos < n && (line.byte(pos) == 32 || line.byte(pos) == 9) {
+                pos += 1
+            }
+            continue
+        }
+        if (b == 45 || b == 42 || b == 43) && pos + 1 < n && (line.byte(pos + 1) == 32 || line.byte(pos + 1) == 9) {
+            pos += 2
+            continue
+        }
+        if b >= 48 && b <= 57 {
+            let j = pos
+            while j < n && line.byte(j) >= 48 && line.byte(j) <= 57 {
+                j += 1
+            }
+            if j > pos && j < n && (line.byte(j) == 46 || line.byte(j) == 41) && j + 1 < n && (line.byte(j + 1) == 32 || line.byte(j + 1) == 9) {
+                pos = j + 2
+                continue
+            }
+        }
+        break
+    }
+    let sub: view str = line[pos..n]
+    sub.to_owned()
+}
+
+/// Mark lines belonging to `$$ ... $$` mathFlow blocks (matching micromark-extension-math).
+priv fn mark_math_flow_lines(lines: [str], code_lines: [bool]) -> Vec<bool> {
+    let math_lines: Vec<bool> = Vec.with_capacity(lines.len())
+    for _ in 0..lines.len() {
+        math_lines.push(false)
+    }
+    let in_math = false
+    for idx in 0..lines.len() {
+        if idx < code_lines.len() && code_lines[idx] && !in_math {
+            continue
+        }
+        let stripped = strip_container_markers(lines[idx])
+        let t = stripped.trim_view()
+        if !in_math {
+            if t.starts_with("$$$$") {
+                math_lines[idx] = true
+                let rest: view str = t[2..t.len()]
+                if !rest.contains("$$$$") {
+                    in_math = true
+                }
+            }
+        } else {
+            math_lines[idx] = true
+            if t.ends_with("$$$$") {
+                in_math = false
+            }
+        }
+    }
+    math_lines
+}
+
+priv fn sort_findings(mut findings: Vec<MarkdownFinding>) {
+    // Simple insertion sort: findings count per note is tiny (typically 0..20)
+    let n = findings.len()
+    for i in 1..n {
+        let j = i
+        while j > 0 {
+            let prev_gt = findings[j - 1].line > findings[j].line
+                || (findings[j - 1].line == findings[j].line && findings[j - 1].code > findings[j].code)
+            if prev_gt {
+                let tmp = std.mem.replace(mut findings[j - 1], MarkdownFinding { code: "", line: 0, message: "" })
+                let cur = std.mem.replace(mut findings[j], move tmp)
+                let _ = std.mem.replace(mut findings[j - 1], move cur)
+                j -= 1
+            } else {
+                break
+            }
+        }
+    }
+}
+
+/// Report Obsidian-breaking Markdown defects (`table-column-count`, `empty-link`,
+/// `reversed-link`, `table-wikilink-pipe`, `hard-wrapped-paragraph`), matching
+/// `cli/src/markdown-lint.ts:markdownFindings`.
+pub fn markdown_findings(text: str) -> Vec<MarkdownFinding> {
+    let (body_off, base_lines) = frontmatter_offset(text)
+    let body_view: view str = text[body_off..text.len()]
+    let body = body_view.to_owned()
+    let lines = split_lines_lf(body)
+    let starts = line_starts_of(body)
+    let line_count = lines.len()
+
+    let code_lines: Vec<bool> = Vec.with_capacity(line_count)
+    let activity_lines: Vec<bool> = Vec.with_capacity(line_count)
+    let pipe_lines: Vec<bool> = Vec.with_capacity(line_count)
+    for _ in 0..line_count {
+        code_lines.push(false)
+        activity_lines.push(false)
+        pipe_lines.push(false)
+    }
+
+    let raw_findings: Vec<MarkdownFinding> = []
+    let wrapped_candidates: Vec<(u64, u64)> = []
+    let empty_link_spans: Vec<(u64, u64, u64)> = []
+    let quote_depth: u64 = 0
+    let activity_start: Option<u64> = .None
+
+    md.parse_events(body, md.Flavor.Gfm) { batch, mut inlines =>
+        let ev_count = batch.events.len()
+        for idx in 0..ev_count {
+            let ev = batch.events[idx]
+            let src_span = batch.sources[idx]
+            let start_idx = line_index_at(starts.view_of(), src_span.start)
+            let end_byte = if src_span.end > src_span.start { src_span.end - 1 } else { src_span.start }
+            let end_idx = line_index_at(starts.view_of(), end_byte)
+
+            match ev {
+                .Quote { count } => {
+                    quote_depth += count
+                },
+                .EndQuote { count } => {
+                    if quote_depth >= count {
+                        quote_depth -= count
+                    } else {
+                        quote_depth = 0
+                    }
+                },
+                .Code { .. } => {
+                    let lim = if end_idx < line_count { end_idx + 1 } else { line_count }
+                    for li in start_idx..lim {
+                        code_lines[li] = true
+                    }
+                },
+                .Raw { text: rspan } => {
+                    let raw_bytes = rspan.slice(batch.text)
+                    let raw_str = std.text.from_utf8_slice(raw_bytes) ?? ""
+                    if raw_str.starts_with(MARKER_START) {
+                        activity_start = .Some(start_idx)
+                    }
+                    if raw_str.starts_with(MARKER_END) {
+                        if activity_start is .Some(as_idx) {
+                            let lim = if end_idx < line_count { end_idx + 1 } else { line_count }
+                            for li in as_idx..lim {
+                                activity_lines[li] = true
+                            }
+                            activity_start = .None
+                        }
+                    }
+                },
+                .Para { text: pspan, .. } => {
+                    let norm_slice = pspan.slice(batch.text)
+                    let has_soft = false
+                    let has_empty_link = false
+                    inlines.parse(norm_slice) { inline_ev =>
+                        match inline_ev {
+                            .Break { kind } => {
+                                if kind == md.BreakKind.Soft {
+                                    has_soft = true
+                                }
+                            },
+                            .Link { dest, .. } => {
+                                let d = std.text.from_utf8_slice(dest) ?? ""
+                                let dt = d.trim_view()
+                                if dt.is_empty() || dt == "#" {
+                                    has_empty_link = true
+                                }
+                            },
+                            _ => {},
+                        }
+                    }
+                    if quote_depth == 0 && has_soft {
+                        wrapped_candidates.push((start_idx, end_idx))
+                    }
+                    let _ = has_empty_link
+                    empty_link_spans.push((src_span.start, src_span.end, start_idx))
+                },
+                .Heading { .. } => {
+                    empty_link_spans.push((src_span.start, src_span.end, start_idx))
+                },
+                .Table { layout, .. } => {
+                    let expected_cols = layout.end - layout.start
+                    let lim = if end_idx < line_count { end_idx + 1 } else { line_count }
+                    let row_num: u64 = 0
+                    for li in start_idx..lim {
+                        let line_text = lines[li]
+                        let blanked = blank_code_spans(line_text)
+                        // Check table-wikilink-pipe on every table row
+                        if find_unescaped_table_wikilink_pipe(blanked) is .Some(m) {
+                            pipe_lines[li] = true
+                            raw_findings.push(MarkdownFinding {
+                                code: "table-wikilink-pipe",
+                                line: base_lines + li + 1,
+                                message: "$m splits the table cell at its alias pipe; escape the pipe as `\\|` (for example `[[target\\|label]]`).",
+                            })
+                        }
+                        // Check MD056 table-column-count on delimiter (row 1) and body rows (row >= 2)
+                        if row_num >= 1 {
+                            let stripped = strip_blockquote_prefix(line_text, quote_depth)
+                            let actual_cols = count_gfm_table_cells(stripped)
+                            if actual_cols != expected_cols {
+                                let reason = if actual_cols < expected_cols {
+                                    "Too few cells, row will be missing data"
+                                } else {
+                                    "Too many cells, extra data will be missing"
+                                }
+                                raw_findings.push(MarkdownFinding {
+                                    code: "table-column-count",
+                                    line: base_lines + li + 1,
+                                    message: "This table row has the wrong number of cells (Expected: $expected_cols; Actual: $actual_cols; $reason); Obsidian drops or pads cells. Make every row match the header, and escape a literal pipe as `\\|`.",
+                                })
+                            }
+                        }
+                        row_num += 1
+                    }
+                    empty_link_spans.push((src_span.start, src_span.end, start_idx))
+                },
+                _ => {},
+            }
+        }
+    }
+
+    // Mark mathFlow blocks (`$$ ... $$`), excluded from wrapped-paragraph and MD011
+    let math_lines = mark_math_flow_lines(lines.view_of(), code_lines.view_of())
+
+    // Filter wrapped-paragraph candidates against llmos-activity, mathFlow, and GFM footnote defs
+    for cand in wrapped_candidates {
+        let (li, end_li) = cand
+        let wrapped_starts = para_wrapped_start_lines(lines.view_of(), math_lines.view_of(), li, end_li)
+        for wli in wrapped_starts {
+            if wli < line_count && !activity_lines[wli] && !math_lines[wli] {
+                raw_findings.push(MarkdownFinding {
+                    code: "hard-wrapped-paragraph",
+                    line: base_lines + wli + 1,
+                    message: "This paragraph or list item is hard-wrapped; Obsidian shows each newline as a line break. Put the whole paragraph or item on one line.",
+                })
+            }
+        }
+    }
+
+    for idx in 0..line_count {
+        if math_lines[idx] {
+            code_lines[idx] = true
+        }
+    }
+
+    // MD042: empty links inside paragraphs, headings, and tables
+    let hash_defs = collect_hash_ref_defs(lines.view_of(), code_lines.view_of())
+    for sp in empty_link_spans {
+        let (s_byte, e_byte, s_line_idx) = sp
+        if s_byte < e_byte && e_byte <= body.len() {
+            let chunk: view str = body[s_byte..e_byte]
+            scan_empty_links_in_span(
+                chunk.to_owned(),
+                base_lines + s_line_idx + 1,
+                hash_defs.view_of(),
+                mut raw_findings,
+            )
+        }
+    }
+
+    // MD011: reversed links outside code blocks, math blocks, code spans, and inline math
+    for li in 0..line_count {
+        if code_lines[li] {
+            continue
+        }
+        let cleaned = blank_inline_math(blank_code_spans(lines[li]))
+        let hits = find_reversed_links_on_line(cleaned)
+        for h in hits {
+            raw_findings.push(MarkdownFinding {
+                code: "reversed-link",
+                line: base_lines + li + 1,
+                message: "Reversed link syntax ($h); write [text](target), not (text)[target].",
+            })
+        }
+    }
+
+    // Suppress table-column-count on any line that has table-wikilink-pipe
+    let findings: Vec<MarkdownFinding> = []
+    for f in move raw_findings {
+        if f.code == "table-column-count" && f.line > base_lines {
+            let li = f.line - base_lines - 1
+            if li < line_count && pipe_lines[li] {
+                continue
+            }
+        }
+        findings.push(move f)
+    }
+
+    sort_findings(mut findings)
+    findings
+}
