@@ -8,7 +8,15 @@
 // Compile with -DLLMOS_QMD_STATIC_LINK to link static libsqlite3.a +
 // libsqlite_vec0.a directly for zero-dependency release binaries.
 
-#define _POSIX_C_SOURCE 200809L
+// POSIX.1-2008 + XSI (declares realpath() under glibc -std=c11).
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
+#ifdef __APPLE__
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1
+#endif
+#endif
 
 #include <dirent.h>
 #include <dlfcn.h>

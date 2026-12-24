@@ -132,6 +132,11 @@ describe("packaging scripts", () => {
       ]) {
         expect(entries).toContain(required);
       }
+    } else {
+      for (const required of ["bin/libllama.so", "bin/libggml.so.1", "bin/libggml-base.so.1"]) {
+        expect(entries).toContain(required);
+      }
+      expect(entries.some((e) => /^bin\/libggml-cpu.*\.so/.test(e))).toBe(true);
     }
   }, 120_000);
 
@@ -153,12 +158,12 @@ describe("packaging scripts", () => {
     expect(lstatSync(currentLink).isSymbolicLink()).toBe(true);
     expect(readlinkSync(currentLink)).toBe(installDir);
 
-    const execHelp = run(["env", "-i", "PATH=/usr/bin:/bin", "HOME=/nonexistent", "DYLD_FALLBACK_LIBRARY_PATH=", binLink, "--help"]);
+    const execHelp = run(["env", "-i", "PATH=/usr/bin:/bin", "HOME=/nonexistent", "DYLD_FALLBACK_LIBRARY_PATH=", "LD_LIBRARY_PATH=", binLink, "--help"]);
     expect(execHelp.exitCode).toBe(0);
     expect(execHelp.stderr).toBe("");
     expect(execHelp.stdout).toContain("llmos");
 
-    const execVer = run(["env", "-i", "PATH=/usr/bin:/bin", "HOME=/nonexistent", "DYLD_FALLBACK_LIBRARY_PATH=", binLink, "--version"]);
+    const execVer = run(["env", "-i", "PATH=/usr/bin:/bin", "HOME=/nonexistent", "DYLD_FALLBACK_LIBRARY_PATH=", "LD_LIBRARY_PATH=", binLink, "--version"]);
     expect(execVer.exitCode).toBe(0);
     expect(execVer.stderr).toBe("");
     expect(execVer.stdout).toContain("llmos");

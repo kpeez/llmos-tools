@@ -10,6 +10,7 @@
 #   --host HOST           Target host label: macos-arm64 | linux-x86_64 | linux-arm64
 #   --entry SYM           Blood build entry symbol (default: llmos_cli.main)
 #   --llama-dir DIR       Directory containing libllama / libggml shared libraries
+#   --vec-lib FILE        Optional path to sqlite-vec vec0.dylib / vec0.so to bundle
 #   --no-sign             Skip ad-hoc codesign on macOS
 #   --verify              Extract archive to a temp dir and smoke-test via symlink
 #   --verify-only FILE    Verify an existing archive (skips build)
@@ -26,6 +27,7 @@ version=""
 host=""
 entry="llmos_cli.main"
 llama_dir="${LLMOS_LLAMA_DIR:-}"
+vec_lib="${LLMOS_SQLITE_VEC_PATH:-}"
 do_sign=1
 do_verify=0
 verify_only=""
@@ -46,6 +48,7 @@ while [ "$#" -gt 0 ]; do
     --host) host="${2:-}"; shift 2 ;;
     --entry) entry="${2:-}"; shift 2 ;;
     --llama-dir) llama_dir="${2:-}"; shift 2 ;;
+    --vec-lib) vec_lib="${2:-}"; shift 2 ;;
     --no-sign) do_sign=0; shift ;;
     --verify) do_verify=1; shift ;;
     --verify-only) verify_only="${2:-}"; do_verify=1; shift 2 ;;
@@ -106,6 +109,34 @@ find_llama_dir() {
     fi
   done
   die "could not locate libllama shared libraries; pass --llama-dir DIR or set LLMOS_LLAMA_DIR"
+}
+
+find_vec_lib() {
+  if [ -n "$vec_lib" ]; then
+    [ -f "$vec_lib" ] || die "--vec-lib does not exist: $vec_lib"
+    printf '%s\n' "$vec_lib"
+    return 0
+  fi
+  local ext plat candidate
+  case "$host" in
+    macos-arm64) ext="dylib"; plat="darwin-arm64" ;;
+    linux-x86_64) ext="so"; plat="linux-x64" ;;
+    linux-arm64) ext="so"; plat="linux-arm64" ;;
+    *) return 0 ;;
+  esac
+  for candidate in \
+    "$repo_root/cli/node_modules/sqlite-vec-${plat}/vec0.${ext}" \
+    "${HOME:-}/.cache/.bun/install/cache/sqlite-vec-${plat}"@*/"vec0.${ext}" \
+    "/opt/homebrew/lib/vec0.${ext}" \
+    "/usr/local/lib/vec0.${ext}" \
+    "/usr/lib/vec0.${ext}"
+  do
+    if [ -f "$candidate" ]; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 0
 }
 
 resolve_real_in_dir() {
@@ -182,7 +213,7 @@ bundle_macos_dylibs() {
   fi
 }
 
-# Copy libllama.so and every transitive local DT_NEEDED libggml*/libllama* dependency (Linux).
+# Copy libllama.so, dynamic libggml-cpu*.so* backends, and transitive DT_NEEDED libggml*/libllama* libs (Linux).
 bundle_linux_sos() {
   local src_dir="$1"
   local dst_dir="$2"
@@ -191,6 +222,12 @@ bundle_linux_sos() {
 
   [ -e "$src_dir/libllama.so" ] || die "missing libllama.so in $src_dir"
   queue+=("libllama.so")
+  # Upstream Linux llama.cpp loads libggml-cpu-*.so dynamically via dlopen() rather than DT_NEEDED.
+  local cpu_lib
+  for cpu_lib in "$src_dir"/libggml-cpu*.so*; do
+    [ -e "$cpu_lib" ] || continue
+    queue+=("$(basename "$cpu_lib")")
+  done
   : > "$seen_file"
 
   while [ "${#queue[@]}" -gt 0 ]; do
@@ -278,6 +315,53 @@ EOF
         "$tmp/dlprobe" "$tmp/extract/bin/libllama.dylib" 2>&1)" || die "isolated dlopen failed: $dl_err"
       [ -z "$dl_err" ] || die "unexpected stderr during dlopen probe: $dl_err"
     fi
+  else
+    [ -e "$tmp/extract/bin/libllama.so" ] || die "archive missing bin/libllama.so"
+    # Probe isolated dlopen + ggml backend discovery through a symlinked executable in bin/.
+    if command -v cc >/dev/null 2>&1; then
+      cat > "$tmp/dlprobe.c" <<'EOF'
+#include <dlfcn.h>
+#include <stddef.h>
+#include <stdio.h>
+typedef void (*log_cb)(int, const char *, void *);
+typedef void (*set_log_fn)(log_cb, void *);
+typedef void (*void_fn)(void);
+typedef size_t (*count_fn)(void);
+static void quiet(int lvl, const char *txt, void *ud) { (void)lvl; (void)txt; (void)ud; }
+int main(int argc, char **argv) {
+  if (argc < 2) return 2;
+  void *h = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+  if (!h) {
+    fprintf(stderr, "dlopen failed: %s\n", dlerror());
+    return 1;
+  }
+  set_log_fn log_set = (set_log_fn)dlsym(h, "llama_log_set");
+  void_fn backend_init = (void_fn)dlsym(h, "llama_backend_init");
+  count_fn dev_count = (count_fn)dlsym(h, "ggml_backend_dev_count");
+  if (!backend_init) {
+    fprintf(stderr, "missing llama_backend_init\n");
+    dlclose(h);
+    return 1;
+  }
+  if (log_set) log_set(quiet, NULL);
+  backend_init();
+  if (dev_count && dev_count() == 0) {
+    fprintf(stderr, "no ggml compute backends discovered in archive bin/\n");
+    dlclose(h);
+    return 1;
+  }
+  dlclose(h);
+  return 0;
+}
+EOF
+      cc -O1 "$tmp/dlprobe.c" -ldl -o "$tmp/extract/bin/.dlprobe"
+      ln -s "$tmp/extract/bin/.dlprobe" "$tmp/link/dlprobe"
+      local dl_err
+      dl_err="$(cd /tmp && env -i PATH=/usr/bin:/bin HOME=/nonexistent LD_LIBRARY_PATH="" \
+        "$tmp/link/dlprobe" "$tmp/extract/bin/libllama.so" 2>&1)" || die "isolated Linux dlopen/backend probe failed: $dl_err"
+      /bin/rm -f "$tmp/extract/bin/.dlprobe" "$tmp/link/dlprobe"
+      [ -z "$dl_err" ] || die "unexpected stderr during Linux dlopen probe: $dl_err"
+    fi
   fi
 
   ln -s "$tmp/extract/bin/llmos" "$tmp/link/llmos"
@@ -346,6 +430,16 @@ if [ "$host" = "macos-arm64" ]; then
   bundle_macos_dylibs "$resolved_llama_dir" "$stage/bin" "$stage/.seen"
 else
   bundle_linux_sos "$resolved_llama_dir" "$stage/bin" "$stage/.seen"
+fi
+
+resolved_vec_lib="$(find_vec_lib)"
+if [ -n "$resolved_vec_lib" ]; then
+  vec_name="$(basename "$resolved_vec_lib")"
+  printf 'bundling sqlite-vec extension %s ...\n' "$resolved_vec_lib"
+  cp -p "$resolved_vec_lib" "$stage/bin/$vec_name"
+  if [ "$do_sign" -eq 1 ] && [ "$host" = "macos-arm64" ] && command -v codesign >/dev/null 2>&1; then
+    codesign --force --sign "${CODESIGN_IDENTITY:--}" "$stage/bin/$vec_name" >/dev/null
+  fi
 fi
 
 # Package bin/ cleanly at archive root without macOS xattr metadata noise.
