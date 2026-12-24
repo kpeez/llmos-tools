@@ -1,0 +1,9 @@
+Package {
+    name: "llmos_cli"
+    version: "0.1.0"
+    entry: "llmos_cli.main"
+    caps: [.Env, .Fs, .Net, .Process, .Stdio, .Clock]
+    deps: [
+        Dep { name: "llmos_core" }
+    ]
+}

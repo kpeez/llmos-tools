@@ -1,0 +1,12 @@
+namespace llmos_qmd
+
+/// Stub for the C FFI bindings to libllama, libsqlite3, and sqlite-vec.
+pub fn backend_status() -> str {
+    "stub: libllama + libsqlite3 + sqlite-vec FFI pending"
+}
+
+test "qmd stub reports backend status" {
+    assert backend_status().contains("libllama")
+    assert backend_status().contains("libsqlite3")
+    assert backend_status().contains("sqlite-vec")
+}

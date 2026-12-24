@@ -1,0 +1,10 @@
+namespace llmos_sources
+
+/// Stub for the Blood port of source fetching and document conversion.
+pub fn crate_name() -> str {
+    "llmos_sources"
+}
+
+test "sources crate stub" {
+    assert crate_name() == "llmos_sources"
+}

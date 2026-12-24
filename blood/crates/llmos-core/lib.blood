@@ -1,0 +1,10 @@
+namespace llmos_core
+
+/// Skeleton version string for the Blood port of llmOS core.
+pub fn version() -> str {
+    "0.1.0-blood-skeleton"
+}
+
+test "core version is non-empty" {
+    assert !version().is_empty()
+}

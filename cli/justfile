@@ -127,4 +127,20 @@ pr-check:
         exit 1
     fi
 
+# Check and lint the Blood workspace (../blood/).
+blood-check:
+    cd ../blood && blood check && blood lint
+
+# Run tests across the Blood workspace (../blood/).
+blood-test:
+    cd ../blood && blood test
+
+# Measure cold-start p50/p95/p99 latency and peak RSS for CLI, hooks, and MCP.
+blood-bench *args:
+    bun scripts/bench-blood.ts {{args}}
+
+# Run the cross-runtime differential parity oracle (set LLMOS_BIN / LLMOS_HOOK_BIN).
+parity-oracle *args:
+    bun scripts/parity-oracle.ts {{args}}
+
 check: drift types lint test smoke hooks-drift release-check attribution

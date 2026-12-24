@@ -1,0 +1,54 @@
+namespace llmos_cli
+
+/// Usage banner for the Blood CLI skeleton.
+pub fn help_text() -> str {
+    let ver = llmos_core.version()
+    "llmos (Blood port skeleton $ver)\n\nUsage:\n  llmos --help\n  llmos --version\n"
+}
+
+/// Return stdout text for the given CLI arguments, or an error status.
+pub fn run_args(args: [str]) -> (u8, str) {
+    if args.len() == 0 {
+        return (0, help_text())
+    }
+    let first = args[0]
+    if first == "--help" || first == "-h" {
+        return (0, help_text())
+    }
+    if first == "--version" || first == "-V" {
+        let ver = llmos_core.version()
+        return (0, "llmos $ver\n")
+    }
+    (2, "unknown command: $first\nRun 'llmos --help' for the list of commands.\n")
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    let (code, text) = run_args(args.view_of())
+    if code == 0 {
+        std.sys.Stdio.write_out(text) catch {
+            std.sys.IoError { .. } => return 1
+        }
+    } else {
+        std.sys.Stdio.eprintln(text.trim())
+    }
+    code
+}
+
+test "help flag prints usage and exits 0" {
+    let (code, out) = run_args(["--help"])
+    assert code == 0
+    assert out.contains("Usage:")
+}
+
+test "version flag prints version and exits 0" {
+    let (code, out) = run_args(["--version"])
+    assert code == 0
+    assert out.contains(llmos_core.version())
+}
+
+test "unknown command exits 2" {
+    let (code, out) = run_args(["bogus"])
+    assert code == 2
+    assert out.contains("unknown command: bogus")
+}
