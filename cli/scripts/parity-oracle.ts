@@ -608,7 +608,15 @@ function runHooksSuite(hookBin: string | null): CaseResult[] {
       const payload = tc.payload({ vault, note, memory, outside });
 
       const actual = invokeHook(hookBin, tc.event, payload, vault, home, cwd, tc.env);
-      const verdict = tc.check(actual, { vault, note, memory, home });
+      let verdict: { ok: boolean; reason?: string };
+      try {
+        verdict = tc.check(actual, { vault, note, memory, home });
+      } catch (err) {
+        verdict = {
+          ok: false,
+          reason: `hook check threw: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
 
       if (hookBin !== null) {
         // Also compare byte-for-byte against Bun bundle on a separate copy.
@@ -665,7 +673,7 @@ function runHooksSuite(hookBin: string | null): CaseResult[] {
   return cases;
 }
 
-function main(): void {
+async function main(): Promise<void> {
   const { values } = parseArgs({
     options: {
       out: { type: "string" },
@@ -712,8 +720,8 @@ function main(): void {
     mkdirSync(dirname(resolve(values.out)), { recursive: true });
     writeFileSync(resolve(values.out), json);
   }
-  process.stdout.write(json);
-  process.exit(failures.length === 0 ? 0 : 1);
+  await Bun.write(Bun.stdout, json);
+  process.exitCode = failures.length === 0 ? 0 : 1;
 }
 
-main();
+await main();
