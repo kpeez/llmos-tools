@@ -1,0 +1,2523 @@
+namespace llmos_frontmatter
+
+// ============================================================================
+// Failsafe YAML 1.2 Parser with exact source spans, comments, tags & anchors.
+// Matches `yaml@2.9.1` under `{ schema: "failsafe", uniqueKeys: true }`.
+// ============================================================================
+
+priv const MAX_PARSE_DEPTH: u64 = 128
+
+priv struct Parser {
+    src: str
+    len: u64
+    pos: u64
+    line_starts: Vec<u64>
+    tag_handles: Map<str, str>
+    depth: u64
+}
+
+@derive(Copy)
+priv struct LineCol {
+    line: u64
+    col: u64
+}
+
+priv struct Trivia {
+    all: Vec<str>
+    after_empty_line: bool
+    last_comment_end: u64
+    has_comment: bool
+}
+
+priv struct NodeProps {
+    anchor: Option<str>
+    tag: Option<str>
+    tag_pos: u64
+    start: u64
+    has_any: bool
+}
+
+priv fn compute_line_starts(src: str) -> Vec<u64> {
+    let starts: Vec<u64> = [0]
+    let n = src.len()
+    let i: u64 = 0
+    while i < n {
+        let b = src.byte(i)
+        if b == '\r' {
+            if i + 1 < n && src.byte(i + 1) == '\n' {
+                i += 2
+            } else {
+                i += 1
+            }
+            starts.push(i)
+        } else if b == '\n' {
+            i += 1
+            starts.push(i)
+        } else {
+            i += 1
+        }
+    }
+    starts
+}
+
+priv fn parser_new(src: str) -> Parser {
+    let handles: Map<str, str> = Map.new()
+    handles.insert("!", "!")
+    handles.insert("!!", "tag:yaml.org,2002:")
+    Parser {
+        src: src.clone()
+        len: src.len()
+        pos: 0
+        line_starts: compute_line_starts(src)
+        tag_handles: move handles
+        depth: 0
+    }
+}
+
+priv fn line_col(p: Parser, offset: u64) -> LineCol {
+    let clamped = if offset > p.len { p.len } else { offset }
+    let lo: u64 = 0
+    let hi: u64 = p.line_starts.len()
+    while lo + 1 < hi {
+        let mid = lo + (hi - lo) / 2
+        if p.line_starts[mid] <= clamped {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    let line_start = p.line_starts[lo]
+    let col: u64 = 1
+    let i = line_start
+    while i < clamped {
+        let d = std.text.decode_char(p.src, i)
+        col += if d.c > 0xFFFF { 2 } else { 1 }
+        i += d.len
+    }
+    LineCol { line: lo + 1, col }
+}
+
+priv fn yaml_err(p: Parser, offset: u64, code: str, detail: str) -> FrontmatterError {
+    let lc = line_col(p, offset)
+    let line = lc.line
+    let col = lc.col
+    FrontmatterError.InvalidYaml {
+        code: code.clone()
+        detail: detail.clone()
+        line
+        column: col
+        message: "frontmatter is not valid YAML ($code: $detail at line $line, column $col:)"
+    }
+}
+
+priv fn is_eol_byte(b: u8) -> bool {
+    b == '\n' || b == '\r'
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t'
+}
+
+priv fn is_ws_or_eol_at(p: Parser, idx: u64) -> bool {
+    if idx >= p.len {
+        return true
+    }
+    let b = p.src.byte(idx)
+    b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+priv fn is_flow_indicator(b: u8) -> bool {
+    b == ',' || b == '[' || b == ']' || b == '{' || b == '}'
+}
+
+priv fn at_eol(p: Parser) -> bool {
+    p.pos >= p.len || is_eol_byte(p.src.byte(p.pos))
+}
+
+priv fn skip_eol(mut p: Parser) {
+    if p.pos < p.len {
+        let b = p.src.byte(p.pos)
+        if b == '\r' {
+            p.pos += 1
+            if p.pos < p.len && p.src.byte(p.pos) == '\n' {
+                p.pos += 1
+            }
+        } else if b == '\n' {
+            p.pos += 1
+        }
+    }
+}
+
+priv fn skip_hspace(mut p: Parser) {
+    while p.pos < p.len && is_ws_byte(p.src.byte(p.pos)) {
+        p.pos += 1
+    }
+}
+
+priv fn at_doc_marker_at(p: Parser, idx: u64) -> bool {
+    if idx + 3 > p.len {
+        return false
+    }
+    let b0 = p.src.byte(idx)
+    let b1 = p.src.byte(idx + 1)
+    let b2 = p.src.byte(idx + 2)
+    let is_mark = (b0 == '-' && b1 == '-' && b2 == '-') || (b0 == '.' && b1 == '.' && b2 == '.')
+    is_mark && is_ws_or_eol_at(p, idx + 3)
+}
+
+priv fn at_doc_start_at(p: Parser, idx: u64) -> bool {
+    if idx + 3 > p.len {
+        return false
+    }
+    p.src.byte(idx) == '-' && p.src.byte(idx + 1) == '-' && p.src.byte(idx + 2) == '-' && is_ws_or_eol_at(p, idx + 3)
+}
+
+priv fn at_doc_end_at(p: Parser, idx: u64) -> bool {
+    if idx + 3 > p.len {
+        return false
+    }
+    p.src.byte(idx) == '.' && p.src.byte(idx + 1) == '.' && p.src.byte(idx + 2) == '.' && is_ws_or_eol_at(p, idx + 3)
+}
+
+priv fn join_comments(items: Vec<str>) -> Option<str> {
+    if items.is_empty() {
+        return .None
+    }
+    let b = std.text.Builder.new()
+    for i in 0..items.len() {
+        if i > 0 {
+            b.push_byte('\n')
+        }
+        b.push_str(items[i])
+    }
+    .Some(b.finish())
+}
+
+priv fn join_opt_and_vec(first: Option<str>, rest: Vec<str>) -> Option<str> {
+    let all: Vec<str> = []
+    if first is .Some(f) {
+        all.push(f.clone())
+    }
+    for r in rest {
+        all.push(r.clone())
+    }
+    join_comments(all)
+}
+
+/// Scan blank lines and comment-only lines with indent `>= min_indent`.
+/// Stops and rewinds to line start before any content line or under-indented comment.
+priv fn scan_block_trivia(mut p: Parser, min_indent: i64) -> Trivia {
+    let all: Vec<str> = []
+    let after_empty_line = false
+    let last_comment_end: u64 = p.pos
+    let has_comment = false
+    loop {
+        if p.pos >= p.len {
+            break
+        }
+        let line_start = p.pos
+        let spaces: u64 = 0
+        while p.pos < p.len && p.src.byte(p.pos) == ' ' {
+            spaces += 1
+            p.pos += 1
+        }
+        // Check tabs on blank or comment-only lines
+        let ws_end = p.pos
+        while ws_end < p.len && is_ws_byte(p.src.byte(ws_end)) {
+            ws_end += 1
+        }
+        if ws_end >= p.len || is_eol_byte(p.src.byte(ws_end)) {
+            // Blank line
+            p.pos = ws_end
+            skip_eol(mut p)
+            if has_comment {
+                after_empty_line = true
+            }
+            continue
+        }
+        if p.src.byte(ws_end) == '#' {
+            if spaces.to_i64() < min_indent {
+                p.pos = line_start
+                break
+            }
+            p.pos = ws_end + 1
+            let c_start = p.pos
+            while p.pos < p.len && !is_eol_byte(p.src.byte(p.pos)) {
+                p.pos += 1
+            }
+            let text = if c_start == p.pos { " " } else { slice_owned(p.src, c_start, p.pos) }
+            skip_eol(mut p)
+            last_comment_end = p.pos
+            has_comment = true
+            after_empty_line = false
+            all.push(move text)
+            continue
+        }
+        p.pos = line_start
+        break
+    }
+    Trivia {
+        all
+        after_empty_line
+        last_comment_end
+        has_comment
+    }
+}
+
+/// Measure leading spaces at current line start, refusing tabs before content.
+priv fn measure_indent(p: Parser) -> u64 fails { FrontmatterError } {
+    let i = p.pos
+    while i < p.len && p.src.byte(i) == ' ' {
+        i += 1
+    }
+    if i < p.len && p.src.byte(i) == '\t' {
+        fail yaml_err(p, i, "TAB_AS_INDENT", "Tabs are not allowed as indentation")
+    }
+    i - p.pos
+}
+
+/// Consume trailing spaces/tabs, optional `# comment`, and EOL after a block node.
+priv fn consume_line_end(mut p: Parser, require_ws_before_hash: bool) -> (Option<str>, u64) fails { FrontmatterError } {
+    let ws_start = p.pos
+    skip_hspace(mut p)
+    let had_ws = p.pos > ws_start
+    if p.pos >= p.len {
+        return (.None, p.pos)
+    }
+    let b = p.src.byte(p.pos)
+    if is_eol_byte(b) {
+        skip_eol(mut p)
+        return (.None, p.pos)
+    }
+    if b == '#' {
+        if require_ws_before_hash && !had_ws {
+            fail yaml_err(p, p.pos, "UNEXPECTED_TOKEN", "Comments must be separated from other tokens by white space characters")
+        }
+        p.pos += 1
+        let c_start = p.pos
+        while p.pos < p.len && !is_eol_byte(p.src.byte(p.pos)) {
+            p.pos += 1
+        }
+        let comment = if c_start == p.pos { " " } else { slice_owned(p.src, c_start, p.pos) }
+        skip_eol(mut p)
+        return (.Some(move comment), p.pos)
+    }
+    fail yaml_err(p, p.pos, "UNEXPECTED_TOKEN", "Unexpected scalar at node end")
+}
+
+// ============================================================================
+// Anchors, Aliases, Tags
+// ============================================================================
+
+priv fn is_anchor_char(b: u8) -> bool {
+    !is_ws_byte(b) && !is_eol_byte(b) && !is_flow_indicator(b)
+}
+
+priv fn is_tag_char(b: u8) -> bool {
+    !is_ws_byte(b) && !is_eol_byte(b) && !is_flow_indicator(b)
+}
+
+priv fn resolve_tag_uri(p: Parser, raw: str, tag_pos: u64) -> str fails { FrontmatterError } {
+    if raw == "!" {
+        return "!"
+    }
+    if raw.starts_with("!<") && raw.ends_with(">") && raw.len() > 3 {
+        let uri = slice_owned(raw, 2, raw.len() - 1)
+        return validate_failsafe_tag(p, uri, tag_pos)?
+    }
+    if raw.starts_with("!!") {
+        let suffix = slice_owned(raw, 2, raw.len())
+        let prefix = p.tag_handles.get_view("!!")
+        let resolved = match prefix {
+            .Some(pr) => "${pr.to_owned()}$suffix"
+            .None => "tag:yaml.org,2002:$suffix"
+        }
+        return validate_failsafe_tag(p, resolved, tag_pos)?
+    }
+    // Check named handle `!name!suffix`
+    let second_bang: Option<u64> = for i in 1..raw.len() {
+        if raw.byte(i) == '!' {
+            break .Some(i)
+        }
+    } else { .None }
+    if second_bang is .Some(idx) {
+        let handle = slice_owned(raw, 0, idx + 1)
+        let suffix = slice_owned(raw, idx + 1, raw.len())
+        let .Some(prefix) = p.tag_handles.get_view(handle) else {
+            fail yaml_err(p, tag_pos, "TAG_RESOLVE_FAILED", "Unresolved tag handle: $handle")
+        }
+        let resolved = "${prefix.to_owned()}$suffix"
+        return validate_failsafe_tag(p, resolved, tag_pos)?
+    }
+    let suffix = slice_owned(raw, 1, raw.len())
+    let prefix = p.tag_handles.get_view("!")
+    let resolved = match prefix {
+        .Some(pr) => "${pr.to_owned()}$suffix"
+        .None => "!$suffix"
+    }
+    validate_failsafe_tag(p, resolved, tag_pos)?
+}
+
+priv fn validate_failsafe_tag(p: Parser, uri: str, tag_pos: u64) -> str fails { FrontmatterError } {
+    match uri {
+        "!" | "tag:yaml.org,2002:str" | "tag:yaml.org,2002:seq" | "tag:yaml.org,2002:map" => uri.clone()
+        _ => fail yaml_err(p, tag_pos, "TAG_RESOLVE_FAILED", "Unresolved tag: $uri")
+    }
+}
+
+priv fn check_tag_kind(p: Parser, tag: Option<str>, tag_pos: u64, kind: YamlNodeKind) fails { FrontmatterError } {
+    let .Some(t) = tag else { return }
+    match t {
+        "tag:yaml.org,2002:str" => {
+            if !(kind is .Scalar { .. }) {
+                fail yaml_err(p, tag_pos, "TAG_RESOLVE_FAILED", "Unresolved tag: $t")
+            }
+        }
+        "tag:yaml.org,2002:seq" => {
+            if !(kind is .Seq { .. }) {
+                fail yaml_err(p, tag_pos, "TAG_RESOLVE_FAILED", "Unresolved tag: $t")
+            }
+        }
+        "tag:yaml.org,2002:map" => {
+            if !(kind is .Map { .. }) {
+                fail yaml_err(p, tag_pos, "TAG_RESOLVE_FAILED", "Unresolved tag: $t")
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn parse_node_props(mut p: Parser, single_line: bool) -> NodeProps fails { FrontmatterError } {
+    let anchor: Option<str> = .None
+    let tag: Option<str> = .None
+    let tag_pos: u64 = p.pos
+    let start: u64 = p.pos
+    let has_any = false
+    loop {
+        if has_any {
+            skip_hspace(mut p)
+        }
+        if p.pos >= p.len {
+            break
+        }
+        let b = p.src.byte(p.pos)
+        if b == '&' {
+            if anchor.is_some() {
+                fail yaml_err(p, p.pos, "MULTIPLE_ANCHORS", "A node can only have one anchor")
+            }
+            if !has_any {
+                start = p.pos
+                has_any = true
+            }
+            let amp_pos = p.pos
+            p.pos += 1
+            let name_start = p.pos
+            while p.pos < p.len && is_anchor_char(p.src.byte(p.pos)) {
+                p.pos += 1
+            }
+            if p.pos == name_start {
+                fail yaml_err(p, amp_pos, "BAD_ALIAS", "Anchor name cannot be empty")
+            }
+            anchor = .Some(slice_owned(p.src, name_start, p.pos))
+            if !single_line {
+                // Allow horizontal space before next prop or value
+            }
+            continue
+        }
+        if b == '!' {
+            if tag.is_some() {
+                fail yaml_err(p, p.pos, "MULTIPLE_TAGS", "A node can only have one tag")
+            }
+            if !has_any {
+                start = p.pos
+                has_any = true
+            }
+            tag_pos = p.pos
+            let t_start = p.pos
+            p.pos += 1
+            if p.pos < p.len && p.src.byte(p.pos) == '<' {
+                p.pos += 1
+                while p.pos < p.len && p.src.byte(p.pos) != '>' && !is_ws_byte(p.src.byte(p.pos)) && !is_eol_byte(p.src.byte(p.pos)) {
+                    p.pos += 1
+                }
+                if p.pos >= p.len || p.src.byte(p.pos) != '>' {
+                    fail yaml_err(p, t_start, "MISSING_CHAR", "Verbatim tag must end with '>'")
+                }
+                p.pos += 1
+            } else {
+                while p.pos < p.len && is_tag_char(p.src.byte(p.pos)) {
+                    p.pos += 1
+                }
+            }
+            let raw_tag = slice_owned(p.src, t_start, p.pos)
+            let resolved = resolve_tag_uri(p, raw_tag, tag_pos)?
+            tag = .Some(move resolved)
+            continue
+        }
+        break
+    }
+    NodeProps { anchor, tag, tag_pos, start, has_any }
+}
+
+priv fn parse_alias(mut p: Parser) -> YamlNode fails { FrontmatterError } {
+    let start = p.pos
+    p.pos += 1
+    let name_start = p.pos
+    while p.pos < p.len && is_anchor_char(p.src.byte(p.pos)) {
+        p.pos += 1
+    }
+    if p.pos == name_start {
+        fail yaml_err(p, start, "BAD_ALIAS", "Alias name cannot be empty")
+    }
+    let name = slice_owned(p.src, name_start, p.pos)
+    YamlNode {
+        kind: .Alias { name }
+        anchor: .None
+        tag: .None
+        comment_before: .None
+        comment: .None
+        span: .Some(Span { start, value_end: p.pos, node_end: p.pos })
+    }
+}
+
+// ============================================================================
+// Scalars: Double-Quoted, Single-Quoted, Plain, Block (Literal & Folded)
+// ============================================================================
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a').to_u32() + 10)
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A').to_u32() + 10)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_hex_escape(mut p: Parser, count: u64, esc_pos: u64) -> u32 fails { FrontmatterError } {
+    if p.pos + count > p.len {
+        fail yaml_err(p, esc_pos, "BAD_DQ_ESCAPE", "Incomplete escape sequence")
+    }
+    let val: u32 = 0
+    for _ in 0..count {
+        let .Some(d) = hex_val(p.src.byte(p.pos)) else {
+            fail yaml_err(p, esc_pos, "BAD_DQ_ESCAPE", "Invalid hex escape sequence")
+        }
+        val = (val << 4) | d
+        p.pos += 1
+    }
+    if val > 0x10FFFF || (val >= 0xD800 && val <= 0xDFFF) {
+        fail yaml_err(p, esc_pos, "BAD_DQ_ESCAPE", "Invalid Unicode escape value")
+    }
+    val
+}
+
+priv fn parse_double_quoted(mut p: Parser, single_line: bool, min_indent: i64) -> YamlNode fails { FrontmatterError } {
+    let start = p.pos
+    p.pos += 1 // skip opening '"'
+    let out = std.text.Builder.new()
+    let pending_ws = std.text.Builder.new()
+    let has_pending_ws = false
+    loop {
+        if p.pos >= p.len {
+            fail yaml_err(p, p.pos, "MISSING_CHAR", "Missing closing \"quote")
+        }
+        let b = p.src.byte(p.pos)
+        if b == '"' {
+            if has_pending_ws {
+                out.push_str(pending_ws.finish())
+                pending_ws = std.text.Builder.new()
+                has_pending_ws = false
+            }
+            p.pos += 1
+            return YamlNode {
+                kind: .Scalar { value: out.finish(), style: .QuoteDouble }
+                anchor: .None
+                tag: .None
+                comment_before: .None
+                comment: .None
+                span: .Some(Span { start, value_end: p.pos, node_end: p.pos })
+            }
+        }
+        if b == '\\' {
+            if has_pending_ws {
+                out.push_str(pending_ws.finish())
+                pending_ws = std.text.Builder.new()
+                has_pending_ws = false
+            }
+            let esc_pos = p.pos
+            p.pos += 1
+            if p.pos >= p.len {
+                fail yaml_err(p, p.pos, "MISSING_CHAR", "Missing closing \"quote")
+            }
+            let e = p.src.byte(p.pos)
+            if is_eol_byte(e) {
+                if single_line {
+                    fail yaml_err(p, p.pos, "MULTILINE_IMPLICIT_KEY", "Implicit keys need to be on a single line")
+                }
+                skip_eol(mut p)
+                // Swallow leading spaces/tabs on continuation line
+                let line_s = p.pos
+                let sp: u64 = 0
+                while p.pos < p.len && p.src.byte(p.pos) == ' ' {
+                    sp += 1
+                    p.pos += 1
+                }
+                skip_hspace(mut p)
+                if sp.to_i64() < min_indent && !at_eol(p) && p.src.byte(p.pos) != '"' {
+                    fail yaml_err(p, line_s, "BAD_INDENT", "Multi-line double-quoted scalar is insufficiently indented")
+                }
+                continue
+            }
+            p.pos += 1
+            match e {
+                '0' => out.push_byte(0)
+                'a' => out.push_byte(0x07)
+                'b' => out.push_byte(0x08)
+                't' | '\t' => out.push_byte('\t')
+                'n' => out.push_byte('\n')
+                'v' => out.push_byte(0x0B)
+                'f' => out.push_byte(0x0C)
+                'r' => out.push_byte('\r')
+                'e' => out.push_byte(0x1B)
+                ' ' => out.push_byte(' ')
+                '"' => out.push_byte('"')
+                '/' => out.push_byte('/')
+                '\\' => out.push_byte('\\')
+                'N' => { let _ = out.push_scalar(0x0085) }
+                '_' => { let _ = out.push_scalar(0x00A0) }
+                'L' => { let _ = out.push_scalar(0x2028) }
+                'P' => { let _ = out.push_scalar(0x2029) }
+                'x' => {
+                    let cp = parse_hex_escape(mut p, 2, esc_pos)?
+                    let _ = out.push_scalar(cp)
+                }
+                'u' => {
+                    let cp = parse_hex_escape(mut p, 4, esc_pos)?
+                    let _ = out.push_scalar(cp)
+                }
+                'U' => {
+                    let cp = parse_hex_escape(mut p, 8, esc_pos)?
+                    let _ = out.push_scalar(cp)
+                }
+                _ => fail yaml_err(p, esc_pos, "BAD_DQ_ESCAPE", "Unknown escape character")
+            }
+            continue
+        }
+        if is_eol_byte(b) {
+            if single_line {
+                fail yaml_err(p, p.pos, "MULTILINE_IMPLICIT_KEY", "Implicit keys need to be on a single line")
+            }
+            // Discard trailing unescaped horizontal whitespace before line break
+            if has_pending_ws {
+                pending_ws = std.text.Builder.new()
+                has_pending_ws = false
+            }
+            let breaks: u64 = 0
+            loop {
+                skip_eol(mut p)
+                breaks += 1
+                if p.pos >= p.len {
+                    fail yaml_err(p, p.pos, "MISSING_CHAR", "Missing closing \"quote")
+                }
+                if at_doc_marker_at(p, p.pos) {
+                    fail yaml_err(p, p.pos, "MISSING_CHAR", "Missing closing \"quote")
+                }
+                let line_s = p.pos
+                let sp: u64 = 0
+                while p.pos < p.len && p.src.byte(p.pos) == ' ' {
+                    sp += 1
+                    p.pos += 1
+                }
+                skip_hspace(mut p)
+                if p.pos < p.len && is_eol_byte(p.src.byte(p.pos)) {
+                    continue
+                }
+                if sp.to_i64() < min_indent {
+                    fail yaml_err(p, line_s, "BAD_INDENT", "Multi-line double-quoted scalar is insufficiently indented")
+                }
+                break
+            }
+            if breaks == 1 {
+                out.push_byte(' ')
+            } else {
+                for _ in 1..breaks {
+                    out.push_byte('\n')
+                }
+            }
+            continue
+        }
+        if is_ws_byte(b) {
+            pending_ws.push_byte(b)
+            has_pending_ws = true
+            p.pos += 1
+            continue
+        }
+        if has_pending_ws {
+            out.push_str(pending_ws.finish())
+            pending_ws = std.text.Builder.new()
+            has_pending_ws = false
+        }
+        if b < 0x80 {
+            out.push_byte(b)
+            p.pos += 1
+        } else {
+            let d = std.text.decode_char(p.src, p.pos)
+            let _ = out.push_scalar(d.c)
+            p.pos += d.len
+        }
+    }
+    // unreachable
+    make_null_node()
+}
+
+priv fn parse_single_quoted(mut p: Parser, single_line: bool, min_indent: i64) -> YamlNode fails { FrontmatterError } {
+    let start = p.pos
+    p.pos += 1 // skip opening '\''
+    let out = std.text.Builder.new()
+    let pending_ws = std.text.Builder.new()
+    let has_pending_ws = false
+    loop {
+        if p.pos >= p.len {
+            fail yaml_err(p, p.pos, "MISSING_CHAR", "Missing closing 'quote")
+        }
+        let b = p.src.byte(p.pos)
+        if b == '\'' {
+            if has_pending_ws {
+                out.push_str(pending_ws.finish())
+                pending_ws = std.text.Builder.new()
+                has_pending_ws = false
+            }
+            if p.pos + 1 < p.len && p.src.byte(p.pos + 1) == '\'' {
+                out.push_byte('\'')
+                p.pos += 2
+                continue
+            }
+            p.pos += 1
+            return YamlNode {
+                kind: .Scalar { value: out.finish(), style: .QuoteSingle }
+                anchor: .None
+                tag: .None
+                comment_before: .None
+                comment: .None
+                span: .Some(Span { start, value_end: p.pos, node_end: p.pos })
+            }
+        }
+        if is_eol_byte(b) {
+            if single_line {
+                fail yaml_err(p, p.pos, "MULTILINE_IMPLICIT_KEY", "Implicit keys need to be on a single line")
+            }
+            if has_pending_ws {
+                pending_ws = std.text.Builder.new()
+                has_pending_ws = false
+            }
+            let breaks: u64 = 0
+            loop {
+                skip_eol(mut p)
+                breaks += 1
+                if p.pos >= p.len {
+                    fail yaml_err(p, p.pos, "MISSING_CHAR", "Missing closing 'quote")
+                }
+                if at_doc_marker_at(p, p.pos) {
+                    fail yaml_err(p, p.pos, "MISSING_CHAR", "Missing closing 'quote")
+                }
+                let line_s = p.pos
+                let sp: u64 = 0
+                while p.pos < p.len && p.src.byte(p.pos) == ' ' {
+                    sp += 1
+                    p.pos += 1
+                }
+                skip_hspace(mut p)
+                if p.pos < p.len && is_eol_byte(p.src.byte(p.pos)) {
+                    continue
+                }
+                if sp.to_i64() < min_indent {
+                    fail yaml_err(p, line_s, "BAD_INDENT", "Multi-line single-quoted scalar is insufficiently indented")
+                }
+                break
+            }
+            if breaks == 1 {
+                out.push_byte(' ')
+            } else {
+                for _ in 1..breaks {
+                    out.push_byte('\n')
+                }
+            }
+            continue
+        }
+        if is_ws_byte(b) {
+            pending_ws.push_byte(b)
+            has_pending_ws = true
+            p.pos += 1
+            continue
+        }
+        if has_pending_ws {
+            out.push_str(pending_ws.finish())
+            pending_ws = std.text.Builder.new()
+            has_pending_ws = false
+        }
+        if b < 0x80 {
+            out.push_byte(b)
+            p.pos += 1
+        } else {
+            let d = std.text.decode_char(p.src, p.pos)
+            let _ = out.push_scalar(d.c)
+            p.pos += d.len
+        }
+    }
+    make_null_node()
+}
+
+/// Check if plain scalar can start with byte at `idx`.
+priv fn can_start_plain(p: Parser, idx: u64, in_flow: bool) -> bool {
+    if idx >= p.len {
+        return false
+    }
+    let b = p.src.byte(idx)
+    if is_ws_byte(b) || is_eol_byte(b) {
+        return false
+    }
+    if b == '-' || b == '?' || b == ':' {
+        if idx + 1 >= p.len {
+            return false
+        }
+        let next = p.src.byte(idx + 1)
+        if is_ws_byte(next) || is_eol_byte(next) {
+            return false
+        }
+        if in_flow && is_flow_indicator(next) {
+            return false
+        }
+        return true
+    }
+    match b {
+        ',' | '[' | ']' | '{' | '}' | '#' | '&' | '*' | '!' | '|' | '>' | '\'' | '"' | '%' | '@' | '`' => false
+        _ => true
+    }
+}
+
+/// Check if `:` at `idx` ends a plain scalar (mapping value indicator).
+priv fn is_plain_colon_end(p: Parser, idx: u64, in_flow: bool) -> bool {
+    if idx >= p.len || p.src.byte(idx) != ':' {
+        return false
+    }
+    if idx + 1 >= p.len {
+        return true
+    }
+    let next = p.src.byte(idx + 1)
+    is_ws_byte(next) || is_eol_byte(next) || (in_flow && is_flow_indicator(next))
+}
+
+/// Parse a plain scalar.
+/// - `in_flow`: stop at flow indicators `, [ ] { }` and `:<flow>`.
+/// - `stop_on_colon`: stop at `: ` / `:\t` / `:EOL` (true for keys & flow values; false for block values where `: ` is a nested mapping error!).
+/// - `allow_multiline`: allow continuation lines at indent `>= min_indent`.
+priv fn parse_plain(
+    mut p: Parser,
+    in_flow: bool,
+    stop_on_colon: bool,
+    allow_multiline: bool,
+    min_indent: i64,
+) -> YamlNode fails { FrontmatterError } {
+    let start = p.pos
+    if !can_start_plain(p, p.pos, in_flow) {
+        fail yaml_err(p, p.pos, "UNEXPECTED_TOKEN", "Plain scalar cannot start with indicator character")
+    }
+    let out = std.text.Builder.new()
+    let last_non_ws_pos = start
+    let first_line = true
+    loop {
+        let line_buf = std.text.Builder.new()
+        let ws_buf = std.text.Builder.new()
+        let has_ws = false
+        let line_has_content = false
+        while p.pos < p.len {
+            let b = p.src.byte(p.pos)
+            if is_eol_byte(b) {
+                break
+            }
+            if in_flow && is_flow_indicator(b) {
+                break
+            }
+            if b == '#' && has_ws {
+                // Rewind before preceding whitespace so caller sees ws + '#'
+                break
+            }
+            if b == ':' && is_plain_colon_end(p, p.pos, in_flow) {
+                if stop_on_colon {
+                    break
+                }
+                fail yaml_err(p, start, "BLOCK_AS_IMPLICIT_KEY", "Nested mappings are not allowed in compact mappings")
+            }
+            if is_ws_byte(b) {
+                ws_buf.push_byte(b)
+                has_ws = true
+                p.pos += 1
+                continue
+            }
+            if has_ws {
+                line_buf.push_str(ws_buf.finish())
+                ws_buf = std.text.Builder.new()
+                has_ws = false
+            }
+            if b < 0x80 {
+                line_buf.push_byte(b)
+                p.pos += 1
+            } else {
+                let d = std.text.decode_char(p.src, p.pos)
+                let _ = line_buf.push_scalar(d.c)
+                p.pos += d.len
+            }
+            line_has_content = true
+            last_non_ws_pos = p.pos
+        }
+        // If we stopped at `#` or `:` or flow indicator, rewind p.pos to last_non_ws_pos
+        // so trailing spaces remain for caller (e.g. ` # comment`).
+        p.pos = last_non_ws_pos
+        if line_has_content {
+            out.push_str(line_buf.finish())
+        }
+        first_line = false
+        if !allow_multiline {
+            break
+        }
+        // Check if line continues on following indented line(s)
+        let saved = p.pos
+        skip_hspace(mut p)
+        if p.pos >= p.len || !is_eol_byte(p.src.byte(p.pos)) {
+            p.pos = saved
+            break
+        }
+        let breaks: u64 = 0
+        let continued = false
+        loop {
+            skip_eol(mut p)
+            breaks += 1
+            if p.pos >= p.len {
+                break
+            }
+            if at_doc_marker_at(p, p.pos) {
+                break
+            }
+            let sp: u64 = 0
+            while p.pos < p.len && p.src.byte(p.pos) == ' ' {
+                sp += 1
+                p.pos += 1
+            }
+            let after_sp = p.pos
+            while p.pos < p.len && is_ws_byte(p.src.byte(p.pos)) {
+                p.pos += 1
+            }
+            if p.pos >= p.len {
+                break
+            }
+            let nb = p.src.byte(p.pos)
+            if is_eol_byte(nb) {
+                continue
+            }
+            if nb == '#' {
+                // Comment ends a plain scalar
+                break
+            }
+            if sp.to_i64() < min_indent {
+                break
+            }
+            if after_sp < p.pos && !in_flow {
+                // Leading tab after spaces is not valid block indentation if spaces < min_indent,
+                // here sp >= min_indent so extra tab is horizontal ws before continuation content.
+            }
+            if in_flow && is_flow_indicator(nb) {
+                break
+            }
+            // In block mode, check if next line is actually a block seq or explicit key at same/outer indent (already sp >= min_indent)
+            continued = true
+            break
+        }
+        if !continued {
+            p.pos = saved
+            break
+        }
+        if breaks == 1 {
+            out.push_byte(' ')
+        } else {
+            for _ in 1..breaks {
+                out.push_byte('\n')
+            }
+        }
+        last_non_ws_pos = p.pos
+    }
+    let _ = first_line
+    YamlNode {
+        kind: .Scalar { value: out.finish(), style: .Plain }
+        anchor: .None
+        tag: .None
+        comment_before: .None
+        comment: .None
+        span: .Some(Span { start, value_end: p.pos, node_end: p.pos })
+    }
+}
+
+@derive(Copy)
+priv enum Chomp {
+    Clip
+    Strip
+    Keep
+}
+
+priv struct BlockLine {
+    text: str
+    is_empty: bool
+    more_indented: bool
+    end_pos: u64
+}
+
+priv fn parse_block_scalar(mut p: Parser, parent_indent: i64) -> YamlNode fails { FrontmatterError } {
+    let start = p.pos
+    let indicator = p.src.byte(p.pos)
+    let is_folded = indicator == '>'
+    p.pos += 1
+
+    let chomp = Chomp.Clip
+    let has_chomp = false
+    let explicit_indent: Option<u64> = .None
+
+    // Parse header indicators (digit 1..9 and/or '-' or '+' in either order)
+    for _ in 0..2 {
+        if p.pos >= p.len {
+            break
+        }
+        let b = p.src.byte(p.pos)
+        if b == '-' || b == '+' {
+            if has_chomp {
+                fail yaml_err(p, p.pos, "BAD_SCALAR_HEADER", "Duplicate chomping indicator")
+            }
+            chomp = if b == '-' { Chomp.Strip } else { Chomp.Keep }
+            has_chomp = true
+            p.pos += 1
+        } else if b >= '1' && b <= '9' {
+            if explicit_indent.is_some() {
+                fail yaml_err(p, p.pos, "BAD_SCALAR_HEADER", "Duplicate indentation indicator")
+            }
+            explicit_indent = .Some((b - '0').to_u64())
+            p.pos += 1
+        } else if b == '0' {
+            fail yaml_err(p, p.pos, "BAD_SCALAR_HEADER", "Block scalar indentation indicator cannot be 0")
+        } else {
+            break
+        }
+    }
+
+    let (header_comment, header_end) = consume_line_end(mut p, true)?
+    let base_indent: u64 = if parent_indent < 0 { 0 } else { parent_indent.to_u64() }
+    let content_indent: Option<u64> = match explicit_indent {
+        .Some(d) => .Some(base_indent + d)
+        .None => .None
+    }
+
+    // Collect raw content lines
+    let raw_spaces: Vec<u64> = []
+    let raw_starts: Vec<u64> = []
+    let raw_text_ends: Vec<u64> = []
+    let raw_line_ends: Vec<u64> = []
+    let raw_empty: Vec<bool> = []
+    let max_empty_spaces: u64 = 0
+    let max_empty_pos: u64 = p.pos
+
+    loop {
+        if p.pos >= p.len {
+            break
+        }
+        let line_start = p.pos
+        if at_doc_marker_at(p, line_start) {
+            break
+        }
+        let sp: u64 = 0
+        while p.pos < p.len && p.src.byte(p.pos) == ' ' {
+            sp += 1
+            p.pos += 1
+        }
+        if p.pos >= p.len || is_eol_byte(p.src.byte(p.pos)) {
+            let text_end = p.pos
+            skip_eol(mut p)
+            if content_indent.is_none() && sp > max_empty_spaces {
+                max_empty_spaces = sp
+                max_empty_pos = line_start
+            }
+            raw_spaces.push(sp)
+            raw_starts.push(line_start)
+            raw_text_ends.push(text_end)
+            raw_line_ends.push(p.pos)
+            raw_empty.push(true)
+            continue
+        }
+        // Non-empty line
+        if content_indent is .Some(ci) {
+            if sp < ci {
+                p.pos = line_start
+                break
+            }
+        } else {
+            // Auto-detect indent from first non-empty line
+            if sp.to_i64() <= parent_indent {
+                p.pos = line_start
+                break
+            }
+            if max_empty_spaces > sp {
+                fail yaml_err(p, max_empty_pos, "BAD_INDENT", "Leading all-spaces line must not have more spaces than block scalar indentation")
+            }
+            content_indent = .Some(sp)
+        }
+        while p.pos < p.len && !is_eol_byte(p.src.byte(p.pos)) {
+            p.pos += 1
+        }
+        let text_end = p.pos
+        skip_eol(mut p)
+        raw_spaces.push(sp)
+        raw_starts.push(line_start)
+        raw_text_ends.push(text_end)
+        raw_line_ends.push(p.pos)
+        raw_empty.push(false)
+    }
+
+    let eff_indent = match content_indent {
+        .Some(ci) => ci
+        .None => base_indent + 1
+    }
+
+    // Find last non-empty line index.
+    // When `content_indent` is known (explicit indicator or a non-whitespace line),
+    // an all-spaces line with more spaces than `eff_indent` carries content spaces.
+    let last_non_empty: Option<u64> = .None
+    let has_known_indent = content_indent.is_some()
+    for i in 0..raw_empty.len() {
+        if !raw_empty[i] || (has_known_indent && raw_spaces[i] > eff_indent) {
+            last_non_empty = .Some(i)
+        }
+    }
+
+    // Build BlockLine list up to last_non_empty, plus track trailing empties
+    let lines: Vec<BlockLine> = []
+    let content_count: u64 = match last_non_empty {
+        .Some(idx) => idx + 1
+        .None => 0
+    }
+    for i in 0..content_count {
+        if raw_empty[i] {
+            let extra = if raw_spaces[i] > eff_indent {
+                slice_owned(p.src, raw_starts[i] + eff_indent, raw_text_ends[i])
+            } else {
+                ""
+            }
+            let is_truly_empty = extra.is_empty()
+            lines.push(BlockLine {
+                text: move extra
+                is_empty: is_truly_empty
+                more_indented: !is_truly_empty
+                end_pos: raw_line_ends[i]
+            })
+        } else {
+            let content_start = raw_starts[i] + eff_indent
+            let text = slice_owned(p.src, content_start, raw_text_ends[i])
+            let more = !text.is_empty() && is_ws_byte(text.byte(0))
+            lines.push(BlockLine {
+                text: move text
+                is_empty: false
+                more_indented: more
+                end_pos: raw_line_ends[i]
+            })
+        }
+    }
+
+    // Trailing empty lines (indices content_count .. raw_empty.len())
+    // Note: trailing empty lines with MORE spaces than eff_indent would be content if any existed;
+    // any empty line with spaces <= eff_indent is a trailing empty line.
+    // Rewind p.pos for trailing empty lines NOT consumed by this block scalar?
+    // For Strip/Clip, trailing blank lines belong after the block scalar (outside its span)
+    // EXCEPT when all lines are empty and chomp == Clip/Keep!
+    let trailing_count = raw_empty.len() - content_count
+    let node_end: u64 = if content_count > 0 {
+        match chomp {
+            .Keep => raw_line_ends[raw_empty.len() - 1]
+            .Clip | .Strip => lines[content_count - 1].end_pos
+        }
+    } else {
+        if raw_empty.len() > 0 { raw_line_ends[raw_empty.len() - 1] } else { header_end }
+    }
+    p.pos = node_end
+
+    // Render scalar string value
+    let out = std.text.Builder.new()
+    if !is_folded {
+        for i in 0..lines.len() {
+            if i > 0 {
+                out.push_byte('\n')
+            }
+            out.push_str(lines[i].text)
+        }
+    } else {
+        // Folded block scalar rules (YAML 1.2 section 8.1.3)
+        let i: u64 = 0
+        while i < lines.len() {
+            if lines[i].is_empty {
+                out.push_byte('\n')
+                i += 1
+                continue
+            }
+            out.push_str(lines[i].text)
+            let cur_more = lines[i].more_indented
+            i += 1
+            if i >= lines.len() {
+                break
+            }
+            if cur_more {
+                // After a more-indented line: preserve all line breaks literally
+                out.push_byte('\n')
+                continue
+            }
+            // Count empty lines between this normal line and next non-empty line
+            let empties: u64 = 0
+            while i < lines.len() && lines[i].is_empty {
+                empties += 1
+                i += 1
+            }
+            if i >= lines.len() {
+                // Only empties left (impossible since lines ends with non-empty)
+                break
+            }
+            let next_more = lines[i].more_indented
+            if next_more {
+                // Before a more-indented line: preserve line break + all empty lines
+                out.push_byte('\n')
+                for _ in 0..empties {
+                    out.push_byte('\n')
+                }
+            } else if empties == 0 {
+                // Two adjacent normal lines fold to single space
+                out.push_byte(' ')
+            } else {
+                // k empty lines between two normal lines fold to k newlines
+                for _ in 0..empties {
+                    out.push_byte('\n')
+                }
+            }
+        }
+    }
+
+    // Apply chomping
+    if content_count > 0 {
+        match chomp {
+            .Strip => ()
+            .Clip => out.push_byte('\n')
+            .Keep => {
+                out.push_byte('\n')
+                for _ in 0..trailing_count {
+                    out.push_byte('\n')
+                }
+            }
+        }
+    } else {
+        match chomp {
+            .Keep => {
+                for _ in 0..trailing_count {
+                    out.push_byte('\n')
+                }
+            }
+            .Strip | .Clip => ()
+        }
+    }
+
+    let style = if is_folded { ScalarStyle.BlockFolded } else { ScalarStyle.BlockLiteral }
+    YamlNode {
+        kind: .Scalar { value: out.finish(), style }
+        anchor: .None
+        tag: .None
+        comment_before: .None
+        comment: move header_comment
+        span: .Some(Span { start, value_end: node_end, node_end })
+    }
+}
+
+// ============================================================================
+// Flow Collections: [...] and {...}
+// ============================================================================
+
+priv fn skip_flow_ws_and_comments(mut p: Parser, min_indent: i64, mut comments: Vec<str>) fails { FrontmatterError } {
+    loop {
+        skip_hspace(mut p)
+        if p.pos >= p.len {
+            break
+        }
+        let b = p.src.byte(p.pos)
+        if b == '#' {
+            p.pos += 1
+            let c_start = p.pos
+            while p.pos < p.len && !is_eol_byte(p.src.byte(p.pos)) {
+                p.pos += 1
+            }
+            let ct = if c_start == p.pos { " " } else { slice_owned(p.src, c_start, p.pos) }
+            comments.push(move ct)
+            skip_eol(mut p)
+            continue
+        }
+        if is_eol_byte(b) {
+            skip_eol(mut p)
+            if p.pos < p.len && at_doc_marker_at(p, p.pos) {
+                fail yaml_err(p, p.pos, "MISSING_CHAR", "Unexpected document marker inside flow collection")
+            }
+            let line_s = p.pos
+            let sp: u64 = 0
+            while p.pos < p.len && p.src.byte(p.pos) == ' ' {
+                sp += 1
+                p.pos += 1
+            }
+            skip_hspace(mut p)
+            if p.pos < p.len && !is_eol_byte(p.src.byte(p.pos)) && p.src.byte(p.pos) != '#' {
+                let nb = p.src.byte(p.pos)
+                // Closing delimiter or flow content indentation check
+                if nb != ']' && nb != '}' && sp.to_i64() < min_indent {
+                    fail yaml_err(p, line_s, "BAD_INDENT", "Flow collection item is insufficiently indented")
+                }
+            }
+            continue
+        }
+        break
+    }
+}
+
+priv fn parse_flow_node(mut p: Parser, min_indent: i64, allow_implicit_pair: bool) -> YamlNode fails { FrontmatterError } {
+    if p.depth >= MAX_PARSE_DEPTH {
+        fail yaml_err(p, p.pos, "MAX_DEPTH", "Maximum YAML nesting depth exceeded")
+    }
+    p.depth += 1
+    defer { p.depth -= 1 }
+    let props = parse_node_props(mut p, false)?
+    let prop_comments: Vec<str> = []
+    if props.has_any {
+        skip_flow_ws_and_comments(mut p, min_indent, mut prop_comments)?
+    }
+    let node = if p.pos >= p.len {
+        make_scalar("", .Plain)
+    } else {
+        let b = p.src.byte(p.pos)
+        if b == '*' {
+            if props.has_any {
+                fail yaml_err(p, props.start, "UNEXPECTED_TOKEN", "Alias node cannot have anchor or tag")
+            }
+            parse_alias(mut p)?
+        } else if b == '[' {
+            parse_flow_seq(mut p, min_indent)?
+        } else if b == '{' {
+            parse_flow_map(mut p, min_indent)?
+        } else if b == '"' {
+            parse_double_quoted(mut p, false, min_indent)?
+        } else if b == '\'' {
+            parse_single_quoted(mut p, false, min_indent)?
+        } else if b == ',' || b == ']' || b == '}' {
+            if props.has_any {
+                YamlNode {
+                    kind: .Scalar { value: "", style: .Plain }
+                    anchor: .None
+                    tag: .None
+                    comment_before: .None
+                    comment: .None
+                    span: .Some(Span { start: props.start, value_end: p.pos, node_end: p.pos })
+                }
+            } else {
+                fail yaml_err(p, p.pos, "UNEXPECTED_TOKEN", "Unexpected flow token")
+            }
+        } else if b == ':' && is_plain_colon_end(p, p.pos, true) {
+            if allow_implicit_pair {
+                YamlNode {
+                    kind: .Scalar { value: "", style: .Plain }
+                    anchor: .None
+                    tag: .None
+                    comment_before: .None
+                    comment: .None
+                    span: .Some(Span { start: p.pos, value_end: p.pos, node_end: p.pos })
+                }
+            } else {
+                fail yaml_err(p, p.pos, "UNEXPECTED_TOKEN", "Unexpected ':' in flow context")
+            }
+        } else {
+            parse_plain(mut p, true, true, true, min_indent)?
+        }
+    }
+    if props.has_any {
+        check_tag_kind(p, props.tag, props.tag_pos, node.kind)?
+        node.anchor = props.anchor
+        node.tag = props.tag
+        if node.span is .Some(sp) {
+            node.span = .Some(Span { start: props.start, value_end: sp.value_end, node_end: sp.node_end })
+        }
+    }
+    if !prop_comments.is_empty() {
+        prepend_comments_before(mut node, prop_comments)
+    }
+    node
+}
+
+priv fn parse_flow_seq(mut p: Parser, min_indent: i64) -> YamlNode fails { FrontmatterError } {
+    let start = p.pos
+    p.pos += 1 // skip '['
+    let items: Vec<YamlNode> = []
+    let seq_comment: Option<str> = .None
+    let expect_item = false
+    loop {
+        let leading_comments: Vec<str> = []
+        skip_flow_ws_and_comments(mut p, min_indent, mut leading_comments)?
+        if p.pos >= p.len {
+            fail yaml_err(p, p.pos, "BAD_INDENT", "Flow sequence in block collection must be sufficiently indented and end with a ]")
+        }
+        let b = p.src.byte(p.pos)
+        if b == ']' {
+            p.pos += 1
+            if !leading_comments.is_empty() {
+                seq_comment = join_comments(leading_comments)
+            }
+            break
+        }
+        if b == ',' {
+            fail yaml_err(p, p.pos, "UNEXPECTED_TOKEN", "Unexpected ',' in flow sequence")
+        }
+        if b == '}' {
+            fail yaml_err(p, p.pos, "UNEXPECTED_TOKEN", "Unexpected '}' in flow sequence")
+        }
+        // Check for single-pair implicit mapping inside flow seq: `[k: v]`
+        let item_start = p.pos
+        let item = if b == '?' && (p.pos + 1 >= p.len || is_ws_or_eol_at(p, p.pos + 1) || is_flow_indicator(p.src.byte(p.pos + 1))) {
+            p.pos += 1
+            let kc: Vec<str> = []
+            skip_flow_ws_and_comments(mut p, min_indent, mut kc)?
+            let key = parse_flow_node(mut p, min_indent, true)?
+            let vc: Vec<str> = []
+            skip_flow_ws_and_comments(mut p, min_indent, mut vc)?
+            let has_val = false
+            let val = make_null_node()
+            if p.pos < p.len && p.src.byte(p.pos) == ':' {
+                p.pos += 1
+                let vc2: Vec<str> = []
+                skip_flow_ws_and_comments(mut p, min_indent, mut vc2)?
+                has_val = true
+                if p.pos < p.len && (p.src.byte(p.pos) == ',' || p.src.byte(p.pos) == ']') {
+                    val = make_scalar("", .Plain)
+                } else {
+                    val = parse_flow_node(mut p, min_indent, false)?
+                }
+            }
+            let pairs: Vec<YamlPair> = [YamlPair { key, value: val, has_value: has_val }]
+            YamlNode {
+                kind: .Map { pairs: move pairs, flow: true }
+                anchor: .None
+                tag: .None
+                comment_before: .None
+                comment: .None
+                span: .Some(Span { start: item_start, value_end: p.pos, node_end: p.pos })
+            }
+        } else {
+            let first = parse_flow_node(mut p, min_indent, true)?
+            let is_json_like = first.kind is .Scalar { style: .QuoteDouble | .QuoteSingle, .. } | .Seq { .. } | .Map { .. }
+            let after_first = p.pos
+            let mid_comments: Vec<str> = []
+            skip_flow_ws_and_comments(mut p, min_indent, mut mid_comments)?
+            let has_colon = p.pos < p.len && p.src.byte(p.pos) == ':' && (is_json_like || is_plain_colon_end(p, p.pos, true))
+            if has_colon {
+                p.pos += 1
+                let val_comments: Vec<str> = []
+                skip_flow_ws_and_comments(mut p, min_indent, mut val_comments)?
+                let val = if p.pos < p.len && (p.src.byte(p.pos) == ',' || p.src.byte(p.pos) == ']') {
+                    make_scalar("", .Plain)
+                } else {
+                    parse_flow_node(mut p, min_indent, false)?
+                }
+                let pairs: Vec<YamlPair> = [YamlPair { key: first, value: val, has_value: true }]
+                YamlNode {
+                    kind: .Map { pairs: move pairs, flow: true }
+                    anchor: .None
+                    tag: .None
+                    comment_before: .None
+                    comment: .None
+                    span: .Some(Span { start: item_start, value_end: p.pos, node_end: p.pos })
+                }
+            } else {
+                p.pos = after_first
+                first
+            }
+        }
+        if !leading_comments.is_empty() {
+            prepend_comments_before(mut item, leading_comments)
+        }
+        // Check inline comment before ',' or ']'
+        let post_comments: Vec<str> = []
+        skip_flow_ws_and_comments(mut p, min_indent, mut post_comments)?
+        if !post_comments.is_empty() {
+            item.comment = append_comments_after(item.comment, post_comments)
+        }
+        items.push(move item)
+        expect_item = false
+        if p.pos >= p.len {
+            fail yaml_err(p, p.pos, "BAD_INDENT", "Flow sequence in block collection must be sufficiently indented and end with a ]")
+        }
+        let sep = p.src.byte(p.pos)
+        if sep == ',' {
+            p.pos += 1
+            expect_item = true
+            continue
+        }
+        if sep == ']' {
+            p.pos += 1
+            break
+        }
+        fail yaml_err(p, p.pos, "MISSING_CHAR", "Flow sequence items must be separated by ','")
+    }
+    let _ = expect_item
+    YamlNode {
+        kind: .Seq { items: move items, flow: true }
+        anchor: .None
+        tag: .None
+        comment_before: .None
+        comment: move seq_comment
+        span: .Some(Span { start, value_end: p.pos, node_end: p.pos })
+    }
+}
+
+priv fn parse_flow_map(mut p: Parser, min_indent: i64) -> YamlNode fails { FrontmatterError } {
+    let start = p.pos
+    p.pos += 1 // skip '{'
+    let pairs: Vec<YamlPair> = []
+    let seen: Set<str> = Set.new()
+    let map_comment: Option<str> = .None
+    loop {
+        let leading_comments: Vec<str> = []
+        skip_flow_ws_and_comments(mut p, min_indent, mut leading_comments)?
+        if p.pos >= p.len {
+            fail yaml_err(p, p.pos, "BAD_INDENT", "Flow map in block collection must be sufficiently indented and end with a }")
+        }
+        let b = p.src.byte(p.pos)
+        if b == '}' {
+            p.pos += 1
+            if !leading_comments.is_empty() {
+                map_comment = join_comments(leading_comments)
+            }
+            break
+        }
+        if b == ',' {
+            fail yaml_err(p, p.pos, "UNEXPECTED_TOKEN", "Unexpected ',' in flow map")
+        }
+        if b == ']' {
+            fail yaml_err(p, p.pos, "UNEXPECTED_TOKEN", "Unexpected ']' in flow map")
+        }
+        let explicit_q = b == '?' && (p.pos + 1 >= p.len || is_ws_or_eol_at(p, p.pos + 1) || is_flow_indicator(p.src.byte(p.pos + 1)))
+        if explicit_q {
+            p.pos += 1
+            let qc: Vec<str> = []
+            skip_flow_ws_and_comments(mut p, min_indent, mut qc)?
+            for c in move qc {
+                leading_comments.push(move c)
+            }
+        }
+        let key_pos = p.pos
+        let key = if p.pos < p.len && p.src.byte(p.pos) == ':' && is_plain_colon_end(p, p.pos, true) {
+            YamlNode {
+                kind: .Scalar { value: "", style: .Plain }
+                anchor: .None
+                tag: .None
+                comment_before: .None
+                comment: .None
+                span: .Some(Span { start: key_pos, value_end: key_pos, node_end: key_pos })
+            }
+        } else {
+            parse_flow_node(mut p, min_indent, true)?
+        }
+        if !leading_comments.is_empty() {
+            prepend_comments_before(mut key, leading_comments)
+        }
+        if key.kind is .Scalar { value, .. } {
+            if seen.contains(value) {
+                fail yaml_err(p, key_pos, "DUPLICATE_KEY", "Map keys must be unique")
+            }
+            let _ = seen.insert(value.clone())
+        }
+        let is_json_like = key.kind is .Scalar { style: .QuoteDouble | .QuoteSingle, .. } | .Seq { .. } | .Map { .. }
+        let mid_comments: Vec<str> = []
+        skip_flow_ws_and_comments(mut p, min_indent, mut mid_comments)?
+        let has_val = false
+        let val = make_null_node()
+        if p.pos < p.len && p.src.byte(p.pos) == ':' && (is_json_like || is_plain_colon_end(p, p.pos, true) || explicit_q) {
+            p.pos += 1
+            has_val = true
+            let vc: Vec<str> = []
+            skip_flow_ws_and_comments(mut p, min_indent, mut vc)?
+            if p.pos < p.len && (p.src.byte(p.pos) == ',' || p.src.byte(p.pos) == '}') {
+                val = YamlNode {
+                    kind: .Scalar { value: "", style: .Plain }
+                    anchor: .None
+                    tag: .None
+                    comment_before: join_comments(vc)
+                    comment: .None
+                    span: .Some(Span { start: p.pos, value_end: p.pos, node_end: p.pos })
+                }
+            } else {
+                val = parse_flow_node(mut p, min_indent, false)?
+                if !vc.is_empty() {
+                    prepend_comments_before(mut val, vc)
+                }
+            }
+            let post_c: Vec<str> = []
+            skip_flow_ws_and_comments(mut p, min_indent, mut post_c)?
+            if !post_c.is_empty() {
+                val.comment = append_comments_after(val.comment, post_c)
+            }
+        } else if !mid_comments.is_empty() {
+            key.comment = append_comments_after(key.comment, mid_comments)
+        }
+        pairs.push(YamlPair { key, value: val, has_value: has_val })
+        if p.pos >= p.len {
+            fail yaml_err(p, p.pos, "BAD_INDENT", "Flow map in block collection must be sufficiently indented and end with a }")
+        }
+        let sep = p.src.byte(p.pos)
+        if sep == ',' {
+            p.pos += 1
+            continue
+        }
+        if sep == '}' {
+            p.pos += 1
+            break
+        }
+        fail yaml_err(p, p.pos, "MISSING_CHAR", "Flow map items must be separated by ','")
+    }
+    YamlNode {
+        kind: .Map { pairs: move pairs, flow: true }
+        anchor: .None
+        tag: .None
+        comment_before: .None
+        comment: move map_comment
+        span: .Some(Span { start, value_end: p.pos, node_end: p.pos })
+    }
+}
+
+// ============================================================================
+// Block Lookahead & Block Collections (Map & Sequence)
+// ============================================================================
+
+priv fn is_block_seq_dash_at(p: Parser, idx: u64) -> bool {
+    idx < p.len && p.src.byte(idx) == '-' && is_ws_or_eol_at(p, idx + 1)
+}
+
+priv fn is_explicit_key_q_at(p: Parser, idx: u64) -> bool {
+    idx < p.len && p.src.byte(idx) == '?' && is_ws_or_eol_at(p, idx + 1)
+}
+
+priv fn is_block_colon_at(p: Parser, idx: u64) -> bool {
+    idx < p.len && p.src.byte(idx) == ':' && is_ws_or_eol_at(p, idx + 1)
+}
+
+/// Fast single-line lookahead to detect whether `p.pos` begins an implicit block mapping entry.
+priv fn is_implicit_block_key_here(mut p: Parser) -> bool {
+    let saved = p.pos
+    let res = check_implicit_block_key(mut p)
+    p.pos = saved
+    res
+}
+
+priv fn check_implicit_block_key(mut p: Parser) -> bool {
+    if p.pos >= p.len {
+        return false
+    }
+    if is_block_colon_at(p, p.pos) {
+        return true
+    }
+    // Skip optional same-line anchor/tag properties
+    if (try parse_node_props(mut p, true)).is_err() {
+        return false
+    }
+    skip_hspace(mut p)
+    if p.pos >= p.len || is_eol_byte(p.src.byte(p.pos)) {
+        return false
+    }
+    let b = p.src.byte(p.pos)
+    if b == '"' {
+        if (try parse_double_quoted(mut p, true, 0)).is_err() {
+            return false
+        }
+        skip_hspace(mut p)
+        return is_block_colon_at(p, p.pos)
+    }
+    if b == '\'' {
+        if (try parse_single_quoted(mut p, true, 0)).is_err() {
+            return false
+        }
+        skip_hspace(mut p)
+        return is_block_colon_at(p, p.pos)
+    }
+    if b == '[' {
+        let start_line = line_col(p, p.pos).line
+        if (try parse_flow_seq(mut p, 0)).is_err() {
+            return false
+        }
+        if line_col(p, p.pos).line != start_line {
+            return false
+        }
+        skip_hspace(mut p)
+        return is_block_colon_at(p, p.pos)
+    }
+    if b == '{' {
+        let start_line = line_col(p, p.pos).line
+        if (try parse_flow_map(mut p, 0)).is_err() {
+            return false
+        }
+        if line_col(p, p.pos).line != start_line {
+            return false
+        }
+        skip_hspace(mut p)
+        return is_block_colon_at(p, p.pos)
+    }
+    if b == '*' {
+        if (try parse_alias(mut p)).is_err() {
+            return false
+        }
+        skip_hspace(mut p)
+        return is_block_colon_at(p, p.pos)
+    }
+    if !can_start_plain(p, p.pos, false) {
+        return false
+    }
+    // Scan single-line plain scalar up to `: ` / `:\t` / `:EOL` or ` #` or EOL
+    let prev_ws = false
+    while p.pos < p.len {
+        let c = p.src.byte(p.pos)
+        if is_eol_byte(c) {
+            return false
+        }
+        if c == '#' && prev_ws {
+            return false
+        }
+        if c == ':' && is_ws_or_eol_at(p, p.pos + 1) {
+            return true
+        }
+        prev_ws = is_ws_byte(c)
+        p.pos += 1
+    }
+    false
+}
+
+/// Parse a single-line implicit key before `:`.
+priv fn parse_implicit_key(mut p: Parser) -> YamlNode fails { FrontmatterError } {
+    let start = p.pos
+    if is_block_colon_at(p, p.pos) {
+        return YamlNode {
+            kind: .Scalar { value: "", style: .Plain }
+            anchor: .None
+            tag: .None
+            comment_before: .None
+            comment: .None
+            span: .Some(Span { start, value_end: start, node_end: start })
+        }
+    }
+    let props = parse_node_props(mut p, true)?
+    if props.has_any {
+        skip_hspace(mut p)
+    }
+    if p.pos >= p.len || is_eol_byte(p.src.byte(p.pos)) {
+        fail yaml_err(p, start, "UNEXPECTED_TOKEN", "Implicit map keys need to be followed by map values")
+    }
+    let b = p.src.byte(p.pos)
+    let node = if b == ':' && is_ws_or_eol_at(p, p.pos + 1) {
+        YamlNode {
+            kind: .Scalar { value: "", style: .Plain }
+            anchor: .None
+            tag: .None
+            comment_before: .None
+            comment: .None
+            span: .Some(Span { start: props.start, value_end: p.pos, node_end: p.pos })
+        }
+    } else if b == '"' {
+        parse_double_quoted(mut p, true, 0)?
+    } else if b == '\'' {
+        parse_single_quoted(mut p, true, 0)?
+    } else if b == '[' {
+        parse_flow_seq(mut p, 0)?
+    } else if b == '{' {
+        parse_flow_map(mut p, 0)?
+    } else if b == '*' {
+        if props.has_any {
+            fail yaml_err(p, props.start, "UNEXPECTED_TOKEN", "Alias node cannot have anchor or tag")
+        }
+        parse_alias(mut p)?
+    } else {
+        parse_plain(mut p, false, true, false, 0)?
+    }
+    if props.has_any {
+        check_tag_kind(p, props.tag, props.tag_pos, node.kind)?
+        node.anchor = props.anchor
+        node.tag = props.tag
+        if node.span is .Some(sp) {
+            node.span = .Some(Span { start: props.start, value_end: sp.value_end, node_end: sp.node_end })
+        }
+    }
+    node
+}
+
+/// Parse a value on the SAME line or nested on following lines (after `:` or `-`).
+priv fn parse_inline_or_nested_value(
+    mut p: Parser,
+    parent_indent: i64,
+    allow_compact_map: bool,
+    allow_compact_seq: bool,
+    allow_seq_at_parent: bool,
+    same_line_col: u64,
+) -> YamlNode fails { FrontmatterError } {
+    if p.depth >= MAX_PARSE_DEPTH {
+        fail yaml_err(p, p.pos, "MAX_DEPTH", "Maximum YAML nesting depth exceeded")
+    }
+    p.depth += 1
+    defer { p.depth -= 1 }
+    parse_inline_or_nested_value_inner(
+        mut p,
+        parent_indent,
+        allow_compact_map,
+        allow_compact_seq,
+        allow_seq_at_parent,
+        same_line_col,
+    )?
+}
+
+priv fn parse_inline_or_nested_value_inner(
+    mut p: Parser,
+    parent_indent: i64,
+    allow_compact_map: bool,
+    allow_compact_seq: bool,
+    allow_seq_at_parent: bool,
+    same_line_col: u64,
+) -> YamlNode fails { FrontmatterError } {
+    let val_start_pos = p.pos
+    // Case A: nothing else on this line (EOL, EOF, or `# comment`)
+    if p.pos >= p.len || is_eol_byte(p.src.byte(p.pos)) || p.src.byte(p.pos) == '#' {
+        let (inline_comment, after_line) = consume_line_end(mut p, false)?
+        return parse_nested_after_eol(mut p, parent_indent, allow_seq_at_parent, val_start_pos, after_line, inline_comment, .None, .None, val_start_pos, false)?
+    }
+
+    // Compact sequence inside a sequence item (`- - a`)
+    if allow_compact_seq && is_block_seq_dash_at(p, p.pos) {
+        return parse_block_seq(mut p, same_line_col.to_i64(), parent_indent, .None)?
+    }
+    // Compact map inside a sequence item (`- k: v`)
+    if allow_compact_map && (is_explicit_key_q_at(p, p.pos) || is_implicit_block_key_here(mut p)) {
+        return parse_block_map(mut p, same_line_col.to_i64(), false, .None)?
+    }
+
+    // Parse optional `&anchor` and `!tag` properties on this line
+    let props = parse_node_props(mut p, false)?
+    if props.has_any {
+        skip_hspace(mut p)
+        // Properties followed by EOL/comment -> attach to nested block (or empty scalar) on next line!
+        if p.pos >= p.len || is_eol_byte(p.src.byte(p.pos)) || p.src.byte(p.pos) == '#' {
+            let (inline_comment, after_line) = consume_line_end(mut p, false)?
+            return parse_nested_after_eol(
+                mut p,
+                parent_indent,
+                allow_seq_at_parent,
+                props.start,
+                after_line,
+                inline_comment,
+                props.anchor,
+                props.tag,
+                props.tag_pos,
+                true,
+            )?
+        }
+    }
+
+    let b = p.src.byte(p.pos)
+    let min_child_indent = parent_indent + 1
+    let node = if b == '*' {
+        if props.has_any {
+            fail yaml_err(p, props.start, "UNEXPECTED_TOKEN", "Alias node cannot have anchor or tag")
+        }
+        let n = parse_alias(mut p)?
+        let (c, end) = consume_line_end(mut p, true)?
+        n.comment = c
+        if n.span is .Some(sp) {
+            n.span = .Some(Span { start: sp.start, value_end: sp.value_end, node_end: end })
+        }
+        n
+    } else if b == '|' || b == '>' {
+        parse_block_scalar(mut p, parent_indent)?
+    } else if b == '[' {
+        let n = parse_flow_seq(mut p, min_child_indent)?
+        let (c, end) = consume_line_end(mut p, true)?
+        n.comment = c
+        if n.span is .Some(sp) {
+            n.span = .Some(Span { start: sp.start, value_end: sp.value_end, node_end: end })
+        }
+        n
+    } else if b == '{' {
+        let n = parse_flow_map(mut p, min_child_indent)?
+        let (c, end) = consume_line_end(mut p, true)?
+        n.comment = c
+        if n.span is .Some(sp) {
+            n.span = .Some(Span { start: sp.start, value_end: sp.value_end, node_end: end })
+        }
+        n
+    } else if b == '"' {
+        let q_start = p.pos
+        let n = parse_double_quoted(mut p, false, min_child_indent)?
+        // Check if followed by `:` + ws/EOL -> nested implicit mapping error!
+        let after_q = p.pos
+        skip_hspace(mut p)
+        if is_block_colon_at(p, p.pos) {
+            fail yaml_err(p, q_start, "BLOCK_AS_IMPLICIT_KEY", "Nested mappings are not allowed in compact mappings")
+        }
+        p.pos = after_q
+        let (c, end) = consume_line_end(mut p, true)?
+        n.comment = c
+        if n.span is .Some(sp) {
+            n.span = .Some(Span { start: sp.start, value_end: sp.value_end, node_end: end })
+        }
+        n
+    } else if b == '\'' {
+        let q_start = p.pos
+        let n = parse_single_quoted(mut p, false, min_child_indent)?
+        let after_q = p.pos
+        skip_hspace(mut p)
+        if is_block_colon_at(p, p.pos) {
+            fail yaml_err(p, q_start, "BLOCK_AS_IMPLICIT_KEY", "Nested mappings are not allowed in compact mappings")
+        }
+        p.pos = after_q
+        let (c, end) = consume_line_end(mut p, true)?
+        n.comment = c
+        if n.span is .Some(sp) {
+            n.span = .Some(Span { start: sp.start, value_end: sp.value_end, node_end: end })
+        }
+        n
+    } else {
+        let n = parse_plain(mut p, false, false, true, min_child_indent)?
+        let (c, end) = consume_line_end(mut p, true)?
+        n.comment = c
+        if n.span is .Some(sp) {
+            n.span = .Some(Span { start: sp.start, value_end: sp.value_end, node_end: end })
+        }
+        n
+    }
+
+    if props.has_any {
+        check_tag_kind(p, props.tag, props.tag_pos, node.kind)?
+        node.anchor = props.anchor
+        node.tag = props.tag
+        if node.span is .Some(sp) {
+            node.span = .Some(Span { start: props.start, value_end: sp.value_end, node_end: sp.node_end })
+        }
+    }
+    node
+}
+
+/// Claim comments attached to an empty map value (`key:\n...`) following
+/// `yaml@2.9.1`'s `parser.js` `blockMap` `sep` splicing rule:
+/// - Before EOF/doc-end (no next sibling key): keep all trailing comments at `indent >= parent_indent`.
+/// - Before a next key at `parent_indent`: keep comments before the 2nd newline (`nl[1]`),
+///   or any comment indented `> parent_indent` (which resets the newline count).
+priv fn claim_empty_map_value_comments(
+    mut p: Parser,
+    parent_indent: i64,
+    saved: u64,
+    after_line: u64,
+    inline_comment: Option<str>,
+    at_eof_or_less: bool,
+) -> (Option<str>, u64) {
+    p.pos = saved
+    let comments: Vec<str> = []
+    if inline_comment is .Some(ic) {
+        comments.push(ic.clone())
+    }
+    let node_end = after_line
+    let nl_count: u64 = 1 // nl[0] was the EOL on the `key:` line
+    loop {
+        if p.pos >= p.len {
+            break
+        }
+        let line_start = p.pos
+        let spaces: u64 = 0
+        while p.pos < p.len && p.src.byte(p.pos) == ' ' {
+            spaces += 1
+            p.pos += 1
+        }
+        let ws_end = p.pos
+        while ws_end < p.len && is_ws_byte(p.src.byte(ws_end)) {
+            ws_end += 1
+        }
+        if ws_end >= p.len || is_eol_byte(p.src.byte(ws_end)) {
+            // Blank line
+            if !at_eof_or_less && nl_count >= 1 {
+                // Reached nl[1] with no comment on this line; rewind so next key owns subsequent trivia
+                p.pos = line_start
+                break
+            }
+            p.pos = ws_end
+            skip_eol(mut p)
+            nl_count += 1
+            continue
+        }
+        if p.src.byte(ws_end) == '#' {
+            if spaces.to_i64() < parent_indent {
+                p.pos = line_start
+                break
+            }
+            let more_indented = spaces.to_i64() > parent_indent
+            if !at_eof_or_less && nl_count >= 2 && !more_indented {
+                p.pos = line_start
+                break
+            }
+            p.pos = ws_end + 1
+            let c_start = p.pos
+            while p.pos < p.len && !is_eol_byte(p.src.byte(p.pos)) {
+                p.pos += 1
+            }
+            let text = if c_start == p.pos { " " } else { slice_owned(p.src, c_start, p.pos) }
+            skip_eol(mut p)
+            comments.push(move text)
+            node_end = p.pos
+            if more_indented {
+                nl_count = 1
+            } else {
+                nl_count += 1
+            }
+            continue
+        }
+        p.pos = line_start
+        break
+    }
+    (join_comments(comments), node_end)
+}
+
+/// After `key:\n` (or `key: &anc\n`), decide whether a nested block node follows
+/// or whether the value is an empty plain scalar `""`.
+priv fn parse_nested_after_eol(
+    mut p: Parser,
+    parent_indent: i64,
+    allow_seq_at_parent: bool,
+    empty_start: u64,
+    after_line: u64,
+    inline_comment: Option<str>,
+    anchor: Option<str>,
+    tag: Option<str>,
+    tag_pos: u64,
+    has_props: bool,
+) -> YamlNode fails { FrontmatterError } {
+    let saved = p.pos
+    let trivia = scan_block_trivia(mut p, parent_indent)
+    if p.pos >= p.len || at_doc_marker_at(p, p.pos) {
+        let (final_c, final_end) = if allow_seq_at_parent {
+            claim_empty_map_value_comments(mut p, parent_indent, saved, after_line, inline_comment, true)
+        } else {
+            p.pos = saved
+            (inline_comment.clone(), after_line)
+        }
+        let n = YamlNode {
+            kind: .Scalar { value: "", style: .Plain }
+            anchor: anchor.clone()
+            tag: tag.clone()
+            comment_before: .None
+            comment: final_c
+            span: .Some(Span { start: empty_start, value_end: empty_start, node_end: final_end })
+        }
+        if has_props {
+            check_tag_kind(p, n.tag, tag_pos, n.kind)?
+        }
+        return n
+    }
+    let col = measure_indent(p)?
+    let content_pos = p.pos + col
+    let is_seq_at_parent = allow_seq_at_parent && col.to_i64() == parent_indent && is_block_seq_dash_at(p, content_pos)
+    if col.to_i64() <= parent_indent && !is_seq_at_parent {
+        // Not a nested value!
+        let (final_c, final_end) = if allow_seq_at_parent {
+            claim_empty_map_value_comments(mut p, parent_indent, saved, after_line, inline_comment, col.to_i64() < parent_indent)
+        } else {
+            p.pos = saved
+            (inline_comment.clone(), after_line)
+        }
+        let n = YamlNode {
+            kind: .Scalar { value: "", style: .Plain }
+            anchor: anchor.clone()
+            tag: tag.clone()
+            comment_before: .None
+            comment: final_c
+            span: .Some(Span { start: empty_start, value_end: empty_start, node_end: final_end })
+        }
+        if has_props {
+            check_tag_kind(p, n.tag, tag_pos, n.kind)?
+        }
+        return n
+    }
+    // Nested value exists!
+    let cb = join_opt_and_vec(inline_comment, trivia.all)
+    p.pos = content_pos
+    let node = if is_block_seq_dash_at(p, p.pos) {
+        parse_block_seq(mut p, col.to_i64(), parent_indent, cb)?
+    } else if is_explicit_key_q_at(p, p.pos) || is_implicit_block_key_here(mut p) {
+        parse_block_map(mut p, col.to_i64(), false, cb)?
+    } else {
+        // Nested scalar/flow/alias on indented next line
+        let child = parse_inline_or_nested_value(mut p, parent_indent, false, false, false, col)?
+        if cb is .Some(c) {
+            prepend_comments_before(mut child, [c])
+        }
+        child
+    }
+    if has_props {
+        if node.anchor.is_some() && anchor.is_some() {
+            fail yaml_err(p, empty_start, "MULTIPLE_ANCHORS", "A node can only have one anchor")
+        }
+        if node.tag.is_some() && tag.is_some() {
+            fail yaml_err(p, tag_pos, "MULTIPLE_TAGS", "A node can only have one tag")
+        }
+        if anchor.is_some() {
+            node.anchor = anchor.clone()
+        }
+        if tag.is_some() {
+            check_tag_kind(p, tag, tag_pos, node.kind)?
+            node.tag = tag.clone()
+        }
+    }
+    node
+}
+
+priv fn parse_block_seq(
+    mut p: Parser,
+    seq_indent: i64,
+    parent_indent: i64,
+    comment_before: Option<str>,
+) -> YamlNode fails { FrontmatterError } {
+    let start = p.pos
+    let items: Vec<YamlNode> = []
+    let seq_end = start
+    let seq_comment: Option<str> = .None
+    let first = true
+
+    loop {
+        let item_cb: Option<str> = .None
+        if !first {
+            let before_trivia = p.pos
+            let trivia = scan_block_trivia(mut p, seq_indent)
+            if p.pos >= p.len || at_doc_marker_at(p, p.pos) {
+                if seq_indent == parent_indent {
+                    p.pos = before_trivia
+                } else if trivia.has_comment {
+                    seq_comment = join_comments(trivia.all)
+                    seq_end = trivia.last_comment_end
+                }
+                break
+            }
+            let line_start = p.pos
+            let col = measure_indent(p)?
+            if col.to_i64() < seq_indent {
+                p.pos = line_start
+                if seq_indent == parent_indent {
+                    p.pos = before_trivia
+                } else if trivia.has_comment {
+                    seq_comment = join_comments(trivia.all)
+                    seq_end = trivia.last_comment_end
+                }
+                break
+            }
+            if col.to_i64() > seq_indent {
+                fail yaml_err(p, line_start + col, "BAD_INDENT", "All sequence items must start at the same column")
+            }
+            if !is_block_seq_dash_at(p, line_start + col) {
+                if seq_indent == parent_indent {
+                    // Sequence at same indent as parent mapping ends cleanly; let parent map claim trivia
+                    p.pos = before_trivia
+                    break
+                }
+                fail yaml_err(p, line_start + col, "BAD_INDENT", "Expected sequence item '-'")
+            }
+            p.pos = line_start + col
+            item_cb = join_comments(trivia.all)
+        }
+        first = false
+        // Consume '-'
+        p.pos += 1
+        let after_dash = p.pos
+        let extra_spaces: u64 = 0
+        while p.pos < p.len && p.src.byte(p.pos) == ' ' {
+            extra_spaces += 1
+            p.pos += 1
+        }
+        skip_hspace(mut p)
+        let item_col = seq_indent.to_u64() + 1 + extra_spaces
+        let item = parse_inline_or_nested_value(mut p, seq_indent, true, true, false, item_col)?
+        let _ = after_dash
+        if item_cb is .Some(cb) {
+            prepend_comments_before(mut item, [cb])
+        }
+        if item.span is .Some(sp) {
+            if sp.node_end > seq_end {
+                seq_end = sp.node_end
+            }
+        }
+        items.push(move item)
+    }
+
+    YamlNode {
+        kind: .Seq { items: move items, flow: false }
+        anchor: .None
+        tag: .None
+        comment_before: comment_before.clone()
+        comment: move seq_comment
+        span: .Some(Span { start, value_end: seq_end, node_end: seq_end })
+    }
+}
+
+priv fn parse_block_map(
+    mut p: Parser,
+    map_indent: i64,
+    is_root: bool,
+    first_key_comment: Option<str>,
+) -> YamlNode fails { FrontmatterError } {
+    let start = p.pos
+    let pairs: Vec<YamlPair> = []
+    let seen: Set<str> = Set.new()
+    let map_end = start
+    let map_comment: Option<str> = .None
+    let first = true
+
+    loop {
+        let key_cb: Option<str> = .None
+        if first {
+            if !is_root {
+                // For nested maps, `first_key_comment` goes to `map.comment_before`, not key[0]
+            } else {
+                key_cb = first_key_comment.clone()
+            }
+        } else {
+            let trivia = scan_block_trivia(mut p, map_indent)
+            if p.pos >= p.len || at_doc_marker_at(p, p.pos) {
+                if trivia.has_comment {
+                    map_comment = join_comments(trivia.all)
+                    if !is_root {
+                        map_end = trivia.last_comment_end
+                    }
+                }
+                break
+            }
+            let line_start = p.pos
+            let col = measure_indent(p)?
+            if col.to_i64() < map_indent {
+                p.pos = line_start
+                if trivia.has_comment {
+                    map_comment = join_comments(trivia.all)
+                    map_end = trivia.last_comment_end
+                }
+                break
+            }
+            if col.to_i64() > map_indent {
+                if is_block_seq_dash_at(p, line_start + col) {
+                    fail yaml_err(p, line_start, "BLOCK_AS_IMPLICIT_KEY", "A block sequence may not be used as an implicit map key")
+                }
+                fail yaml_err(p, line_start + col, "BAD_INDENT", "All mapping items must start at the same column")
+            }
+            p.pos = line_start + col
+            key_cb = join_comments(trivia.all)
+        }
+        first = false
+
+        let entry_start = p.pos
+        let key: YamlNode = make_null_node()
+        let val: YamlNode = make_null_node()
+        let has_val = false
+
+        if is_explicit_key_q_at(p, p.pos) {
+            p.pos += 1
+            let extra_sp: u64 = 0
+            while p.pos < p.len && p.src.byte(p.pos) == ' ' {
+                extra_sp += 1
+                p.pos += 1
+            }
+            skip_hspace(mut p)
+            key = parse_inline_or_nested_value(mut p, map_indent, true, true, false, map_indent.to_u64() + 1 + extra_sp)?
+            if key.span is .Some(sp) {
+                key.span = .Some(Span { start: entry_start, value_end: sp.value_end, node_end: sp.node_end })
+            }
+            // Check for matching `:` at `map_indent`
+            let saved_after_k = p.pos
+            let mid_trivia = scan_block_trivia(mut p, map_indent)
+            let found_colon = false
+            if p.pos < p.len && !at_doc_marker_at(p, p.pos) {
+                let col_c = measure_indent(p)?
+                if col_c.to_i64() == map_indent && is_block_colon_at(p, p.pos + col_c) {
+                    p.pos = p.pos + col_c + 1
+                    skip_hspace(mut p)
+                    val = parse_inline_or_nested_value(mut p, map_indent, false, false, true, map_indent.to_u64() + 2)?
+                    if !mid_trivia.all.is_empty() {
+                        prepend_comments_before(mut val, mid_trivia.all)
+                    }
+                    has_val = true
+                    found_colon = true
+                }
+            }
+            if !found_colon {
+                p.pos = saved_after_k
+                has_val = false
+            }
+        } else {
+            if is_block_seq_dash_at(p, p.pos) {
+                fail yaml_err(p, entry_start - map_indent.to_u64(), "BLOCK_AS_IMPLICIT_KEY", "A block sequence may not be used as an implicit map key")
+            }
+            key = parse_implicit_key(mut p)?
+            skip_hspace(mut p)
+            if !is_block_colon_at(p, p.pos) {
+                fail yaml_err(p, p.pos, "UNEXPECTED_TOKEN", "Implicit map keys need to be followed by map values")
+            }
+            p.pos += 1 // consume ':'
+            skip_hspace(mut p)
+            val = parse_inline_or_nested_value(mut p, map_indent, false, false, true, map_indent.to_u64() + 2)?
+            has_val = true
+        }
+
+        if key_cb is .Some(cb) {
+            prepend_comments_before(mut key, [cb])
+        }
+        if key.kind is .Scalar { value, .. } {
+            if seen.contains(value) {
+                let err_pos = match key.span {
+                    .Some(sp) => sp.start
+                    .None => entry_start
+                }
+                fail yaml_err(p, err_pos, "DUPLICATE_KEY", "Map keys must be unique")
+            }
+            let _ = seen.insert(value.clone())
+        }
+        let end_node_span = if has_val { val.span } else { key.span }
+        if end_node_span is .Some(sp) {
+            if sp.node_end > map_end {
+                map_end = sp.node_end
+            }
+        }
+        pairs.push(YamlPair { key, value: val, has_value: has_val })
+    }
+
+    let nested_cb: Option<str> = if is_root { .None } else { first_key_comment.clone() }
+    YamlNode {
+        kind: .Map { pairs: move pairs, flow: false }
+        anchor: .None
+        tag: .None
+        comment_before: nested_cb
+        comment: move map_comment
+        span: .Some(Span { start, value_end: map_end, node_end: map_end })
+    }
+}
+
+// ============================================================================
+// Directives & Top-Level Document Parsing
+// ============================================================================
+
+priv fn parse_directive(mut p: Parser) fails { FrontmatterError } {
+    let start = p.pos
+    p.pos += 1 // skip '%'
+    let name_start = p.pos
+    while p.pos < p.len && !is_ws_byte(p.src.byte(p.pos)) && !is_eol_byte(p.src.byte(p.pos)) {
+        p.pos += 1
+    }
+    let name = slice_owned(p.src, name_start, p.pos)
+    skip_hspace(mut p)
+    if name == "YAML" {
+        let ver_start = p.pos
+        while p.pos < p.len && !is_ws_byte(p.src.byte(p.pos)) && !is_eol_byte(p.src.byte(p.pos)) {
+            p.pos += 1
+        }
+        let ver = slice_owned(p.src, ver_start, p.pos)
+        if ver != "1.2" && ver != "1.1" {
+            fail yaml_err(p, start, "BAD_DIRECTIVE", "Unsupported YAML directive version: $ver")
+        }
+        let _ = consume_line_end(mut p, true)?
+        return
+    }
+    if name == "TAG" {
+        let h_start = p.pos
+        while p.pos < p.len && !is_ws_byte(p.src.byte(p.pos)) && !is_eol_byte(p.src.byte(p.pos)) {
+            p.pos += 1
+        }
+        let handle = slice_owned(p.src, h_start, p.pos)
+        skip_hspace(mut p)
+        let pr_start = p.pos
+        while p.pos < p.len && !is_ws_byte(p.src.byte(p.pos)) && !is_eol_byte(p.src.byte(p.pos)) {
+            p.pos += 1
+        }
+        let prefix = slice_owned(p.src, pr_start, p.pos)
+        if handle.is_empty() || prefix.is_empty() || !handle.starts_with("!") {
+            fail yaml_err(p, start, "BAD_DIRECTIVE", "Invalid %TAG directive")
+        }
+        p.tag_handles.insert(move handle, move prefix)
+        let _ = consume_line_end(mut p, true)?
+        return
+    }
+    fail yaml_err(p, start, "BAD_DIRECTIVE", "Unknown directive: %$name")
+}
+
+/// Parse a YAML 1.2 document string (always ends with `\n` when called from frontmatter).
+pub fn parse_yaml_document(source: str) -> YamlDoc fails { FrontmatterError } {
+    let p = parser_new(source)
+    let doc_cb_parts: Vec<str> = []
+    let first_node_cb: Option<str> = .None
+    let saw_directive = false
+    let saw_doc_start = false
+
+    // Leading trivia, directives, and optional `---` document start marker
+    loop {
+        let trivia = scan_block_trivia(mut p, 0)
+        if p.pos >= p.len {
+            if saw_directive {
+                fail yaml_err(p, p.pos, "MISSING_CHAR", "Missing directives-end indicator line")
+            }
+            // Document has no content at all (empty or comment-only)
+            for c in move trivia.all {
+                doc_cb_parts.push(move c)
+            }
+            return YamlDoc {
+                contents: .None
+                comment_before: join_comments(doc_cb_parts)
+                comment: .None
+                span: .Some(Span { start: 0, value_end: p.len, node_end: p.len })
+            }
+        }
+        if p.src.byte(p.pos) == '%' {
+            for c in move trivia.all {
+                doc_cb_parts.push(move c)
+            }
+            parse_directive(mut p)?
+            saw_directive = true
+            continue
+        }
+        if at_doc_start_at(p, p.pos) {
+            for c in move trivia.all {
+                doc_cb_parts.push(move c)
+            }
+            p.pos += 3
+            let (hc, _) = consume_line_end(mut p, true)?
+            if hc is .Some(c) {
+                doc_cb_parts.push(move c)
+            }
+            saw_doc_start = true
+            break
+        }
+        if saw_directive {
+            fail yaml_err(p, p.pos, "MISSING_CHAR", "Expected '---' after directives")
+        }
+        // Content starts directly without `---` (matches composer.js decorate rule:
+        // if a blank line immediately precedes the root node after the last comment,
+        // all leading comments attach to doc.comment_before; else all attach to first key)
+        if trivia.after_empty_line {
+            for c in move trivia.all {
+                doc_cb_parts.push(move c)
+            }
+        } else {
+            first_node_cb = join_comments(trivia.all)
+        }
+        break
+    }
+
+    if saw_doc_start {
+        let trivia = scan_block_trivia(mut p, 0)
+        if p.pos >= p.len || at_doc_end_at(p, p.pos) {
+            for c in move trivia.all {
+                doc_cb_parts.push(move c)
+            }
+            let doc_c: Option<str> = .None
+            if p.pos < p.len && at_doc_end_at(p, p.pos) {
+                p.pos += 3
+                let (ec, _) = consume_line_end(mut p, true)?
+                let post = scan_block_trivia(mut p, 0)
+                if p.pos < p.len {
+                    fail yaml_err(p, p.pos, "MULTIPLE_DOCS", "Source contains multiple documents")
+                }
+                doc_c = join_opt_and_vec(ec, post.all)
+            }
+            return YamlDoc {
+                contents: .None
+                comment_before: join_comments(doc_cb_parts)
+                comment: move doc_c
+                span: .Some(Span { start: 0, value_end: p.len, node_end: p.len })
+            }
+        }
+        if trivia.after_empty_line {
+            for c in move trivia.all {
+                doc_cb_parts.push(move c)
+            }
+        } else {
+            first_node_cb = join_comments(trivia.all)
+        }
+    }
+
+    if at_doc_end_at(p, p.pos) {
+        p.pos += 3
+        let (ec, _) = consume_line_end(mut p, true)?
+        let post = scan_block_trivia(mut p, 0)
+        if p.pos < p.len {
+            fail yaml_err(p, p.pos, "MULTIPLE_DOCS", "Source contains multiple documents")
+        }
+        return YamlDoc {
+            contents: .None
+            comment_before: join_comments(doc_cb_parts)
+            comment: join_opt_and_vec(ec, post.all)
+            span: .Some(Span { start: 0, value_end: p.len, node_end: p.len })
+        }
+    }
+
+    let root_indent = measure_indent(p)?
+    p.pos += root_indent
+    let root_start = p.pos
+    let root = if is_block_seq_dash_at(p, p.pos) {
+        parse_block_seq(mut p, root_indent.to_i64(), -1, first_node_cb)?
+    } else if is_explicit_key_q_at(p, p.pos) || is_implicit_block_key_here(mut p) {
+        parse_block_map(mut p, root_indent.to_i64(), true, first_node_cb)?
+    } else {
+        let n = parse_inline_or_nested_value(mut p, -1, false, false, false, root_indent)?
+        if first_node_cb is .Some(cb) {
+            prepend_comments_before(mut n, [cb])
+        }
+        n
+    }
+
+    // Move root-level trailing map/seq comment to doc.comment (matching yaml@2.9.1)
+    let doc_comment_parts: Vec<str> = []
+    if root.kind is .Map { flow: false, .. } {
+        if root.comment is .Some(rc) {
+            doc_comment_parts.push(rc.clone())
+            root.comment = .None
+        }
+    }
+
+    // Check trailing trivia and optional `...` document end marker
+    let tail_trivia = scan_block_trivia(mut p, 0)
+    for c in move tail_trivia.all {
+        doc_comment_parts.push(move c)
+    }
+    if p.pos < p.len {
+        if at_doc_end_at(p, p.pos) {
+            p.pos += 3
+            let (ec, _) = consume_line_end(mut p, true)?
+            if ec is .Some(c) {
+                doc_comment_parts.push(move c)
+            }
+            let after_end = scan_block_trivia(mut p, 0)
+            for c in move after_end.all {
+                doc_comment_parts.push(move c)
+            }
+            if p.pos < p.len {
+                fail yaml_err(p, p.pos, "MULTIPLE_DOCS", "Source contains multiple documents")
+            }
+        } else if at_doc_start_at(p, p.pos) {
+            fail yaml_err(p, p.pos, "MULTIPLE_DOCS", "Source contains multiple documents")
+        } else {
+            fail yaml_err(p, p.pos, "UNEXPECTED_TOKEN", "Unexpected trailing content")
+        }
+    }
+
+    YamlDoc {
+        contents: .Some(move root)
+        comment_before: join_comments(doc_cb_parts)
+        comment: join_comments(doc_comment_parts)
+        span: .Some(Span { start: root_start, value_end: p.pos, node_end: p.len })
+    }
+}

@@ -1,0 +1,287 @@
+namespace llmos_qmd
+
+priv fn init_fixture_qmd_db(db_path: str) needs { SqliteRaw } fails { QmdError } {
+    let db = QmdDb.open(db_path, OpenMode.ReadWrite)?
+    defer db.close()
+    let ver = db.load_vec("")?
+    if !ver.starts_with("v0.1.") {
+        fail QmdError.NoVectorIndex { message: "unexpected vec_version: $ver" }
+    }
+
+    let schema = """
+CREATE TABLE content (
+  hash TEXT PRIMARY KEY,
+  doc TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE documents (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  collection TEXT NOT NULL,
+  path TEXT NOT NULL,
+  title TEXT NOT NULL,
+  hash TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  modified_at TEXT NOT NULL,
+  active INTEGER NOT NULL DEFAULT 1,
+  UNIQUE(collection, path)
+);
+CREATE VIRTUAL TABLE documents_fts USING fts5(
+  filepath, title, body,
+  tokenize='porter unicode61'
+);
+CREATE TABLE content_vectors (
+  hash TEXT NOT NULL,
+  seq INTEGER NOT NULL DEFAULT 0,
+  pos INTEGER NOT NULL DEFAULT 0,
+  model TEXT NOT NULL,
+  embed_fingerprint TEXT NOT NULL DEFAULT '',
+  total_chunks INTEGER NOT NULL DEFAULT 1,
+  embedded_at TEXT NOT NULL,
+  PRIMARY KEY (hash, seq)
+);
+CREATE TABLE store_collections (
+  name TEXT PRIMARY KEY,
+  path TEXT NOT NULL,
+  pattern TEXT NOT NULL DEFAULT '**/*.md',
+  ignore_patterns TEXT,
+  include_by_default INTEGER DEFAULT 1,
+  update_command TEXT,
+  context TEXT
+);
+CREATE TABLE vector_collection_ids (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE
+);
+CREATE TABLE vector_rows (
+  id INTEGER PRIMARY KEY,
+  hash TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  collection_id INTEGER NOT NULL,
+  UNIQUE(hash, seq, collection_id)
+);
+CREATE VIRTUAL TABLE vectors_by_collection USING vec0(
+  collection_id INTEGER PARTITION KEY,
+  embedding float[3] distance_metric=cosine
+);
+"""
+    db.exec(schema)?
+
+    db.exec("""
+INSERT INTO store_collections(name, path) VALUES ('llmos', '/tmp/fixture');
+INSERT INTO vector_collection_ids(id, name) VALUES (1, 'llmos');
+
+INSERT INTO content(hash, doc, created_at) VALUES
+  ('h_alpha', '# Alpha\n\nThe zebrafish tank needs a heater.\n', '2026-10-07'),
+  ('h_beta',  '# Beta\n\nLinks to [[alpha]] and multi-agent memory.\n', '2026-10-07'),
+  ('h_gamma', '# Gamma\n\nUnembedded note about sqlite locking.\n', '2026-10-07'),
+  ('h_delta', '# Delta\n\nAnother active note about compiler testing.\n', '2026-10-07');
+
+INSERT INTO documents(id, collection, path, title, hash, created_at, modified_at, active) VALUES
+  (1, 'llmos', 'notes/alpha.md', 'Alpha', 'h_alpha', '2026-10-07', '2026-10-07', 1),
+  (2, 'llmos', 'notes/beta.md',  'Beta',  'h_beta',  '2026-10-07', '2026-10-07', 0),
+  (3, 'llmos', 'notes/gamma.md', 'Gamma', 'h_gamma', '2026-10-07', '2026-10-07', 1),
+  (4, 'llmos', 'notes/delta.md', 'Delta', 'h_delta', '2026-10-07', '2026-10-07', 1);
+
+INSERT INTO documents_fts(rowid, filepath, title, body) VALUES
+  (1, 'llmos/notes/alpha.md', 'Alpha', '# Alpha\n\nThe zebrafish tank needs a heater.\n'),
+  (3, 'llmos/notes/gamma.md', 'Gamma', '# Gamma\n\nUnembedded note about sqlite locking.\n'),
+  (4, 'llmos/notes/delta.md', 'Delta', '# Delta\n\nAnother active note about compiler testing.\n');
+
+INSERT INTO content_vectors(hash, seq, pos, model, embed_fingerprint, total_chunks, embedded_at) VALUES
+  ('h_alpha', 0, 0,  'test-model', 'fp1', 2, '2026-10-07'),
+  ('h_alpha', 1, 20, 'test-model', 'fp1', 2, '2026-10-07'),
+  ('h_beta',  0, 0,  'test-model', 'fp1', 1, '2026-10-07');
+
+INSERT INTO vector_rows(id, hash, seq, collection_id) VALUES
+  (10, 'h_alpha', 0, 1),
+  (11, 'h_alpha', 1, 1),
+  (12, 'h_beta',  0, 1);
+""")?
+
+    // Insert 3D chunk vectors matching cli/test/qmd.test.ts documentVectors test:
+    // alpha chunks [3, 0, 0] + [0, 4, 0] -> normalized mean [0.6, 0.8, 0.0].
+    let ins = db.prepare("INSERT INTO vectors_by_collection(rowid, collection_id, embedding) VALUES (?, ?, ?)")?
+    defer ins.finalize()
+
+    let v_a0: Vec<f32> = [3.0, 0.0, 0.0]
+    ins.bind_i64(1, 10)?
+    ins.bind_i64(2, 1)?
+    ins.bind_f32_vec(3, v_a0.view_of())?
+    let _ = ins.step()?
+
+    ins.reset()?
+    let v_a1: Vec<f32> = [0.0, 4.0, 0.0]
+    ins.bind_i64(1, 11)?
+    ins.bind_i64(2, 1)?
+    ins.bind_f32_vec(3, v_a1.view_of())?
+    let _ = ins.step()?
+
+    ins.reset()?
+    let v_b0: Vec<f32> = [0.0, 0.0, 1.0]
+    ins.bind_i64(1, 12)?
+    ins.bind_i64(2, 1)?
+    ins.bind_f32_vec(3, v_b0.view_of())?
+    let _ = ins.step()?
+}
+
+test "sqlite3 + sqlite-vec FFI end-to-end on scratch qmd 2.9.0 index (RW + RO)" {
+    provide { std.sys.Host, SqliteRaw } {
+        let dir = std.r#test.TempDir.with_prefix("llmos_qmd_ffi_")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db_path = dir.join("index.sqlite")?
+
+        init_fixture_qmd_db(db_path)?
+
+        // Re-open in strict ReadOnly mode and verify every qmd read operation.
+        let ro = QmdDb.open(db_path, OpenMode.ReadOnly)?
+        defer ro.close()
+        let vec_ver = ro.load_vec("")?
+        assert vec_ver.starts_with("v0.1.")
+        assert ro.has_vec()
+
+        let cols = list_collections(ro)?
+        assert cols.len() == 1
+        assert cols[0] == "llmos"
+
+        // indexed_paths: only active docs (alpha + delta + gamma, not inactive beta).
+        let .Some(paths) = indexed_paths(ro, "llmos")? else {
+            assert false
+            return
+        }
+        assert paths.len() == 3
+        assert paths[0] == "notes/alpha.md"
+        assert paths[1] == "notes/delta.md"
+        assert paths[2] == "notes/gamma.md"
+        assert indexed_paths(ro, "missing")?.is_none()
+
+        // unembedded_in: gamma and delta have no content_vectors row -> 2.
+        assert unembedded_in(ro, "llmos")? == 2
+        assert unembedded_in(ro, "missing")? == 0
+
+        // BM25 lexical search
+        let hits = search_lex(ro, "llmos", "zebrafish", 5)?
+        assert hits.len() == 1
+        assert hits[0].path == "notes/alpha.md"
+        assert hits[0].title == "Alpha"
+        assert hits[0].line == 3
+        assert hits[0].score > 0.0
+
+        // Negation filters out match
+        let neg_hits = search_lex(ro, "llmos", "zebrafish -heater", 5)?
+        assert neg_hits.is_empty()
+
+        // document_vectors: alpha's two chunks [3,0,0] + [0,4,0] -> [0.6, 0.8, 0.0]; inactive beta excluded.
+        let .Some(dvs) = document_vectors(ro, "llmos")? else {
+            assert false
+            return
+        }
+        assert dvs.len() == 1
+        assert dvs[0].path == "notes/alpha.md"
+        assert dvs[0].vector.len() == 3
+        assert std.f64.abs(dvs[0].vector[0].to_f64() - 0.6) < 1e-5
+        assert std.f64.abs(dvs[0].vector[1].to_f64() - 0.8) < 1e-5
+        assert std.f64.abs(dvs[0].vector[2].to_f64()) < 1e-5
+        assert document_vectors(ro, "missing")?.is_none()
+
+        // Vector KNN search via vectors_by_collection
+        let qv: Vec<f32> = [0.0, 1.0, 0.0]
+        let vhits = search_vec_by_embedding(ro, "llmos", "zebrafish", qv.view_of(), 5)?
+        assert vhits.len() == 1
+        assert vhits[0].path == "notes/alpha.md"
+        assert vhits[0].chunk_pos == 20
+        assert std.f64.abs(vhits[0].raw_score - 1.0) < 1e-5
+
+        // ReadOnly mode enforces PRAGMA query_only = ON and rejects writes cleanly.
+        let write_attempt = try ro.exec("DELETE FROM documents")
+        assert write_attempt.is_err()
+
+        // ReadOnlyImmutable mode opens via SQLite URI and reads cleanly without touching WAL/SHM.
+        let imm = QmdDb.open(db_path, OpenMode.ReadOnlyImmutable)?
+        defer imm.close()
+        let imm_paths = indexed_paths(imm, "llmos")?
+        assert imm_paths.is_some()
+        // Calling vector operations before load_vec fails cleanly with NoVectorIndex.
+        let no_vec = try document_vectors(imm, "llmos")
+        assert no_vec.is_err()
+    }
+}
+
+test "sqlite3 ReadOnly open refuses nonexistent database cleanly" {
+    provide { SqliteRaw } {
+        let res = try QmdDb.open("/nonexistent/llmos_qmd_missing_index.sqlite", OpenMode.ReadOnly)
+        match move res {
+            .Ok(db) => {
+                db.close()
+                assert false
+            }
+            .Err(_) => assert true
+        }
+    }
+}
+
+test "libllama FFI rejects missing and non-GGUF model files cleanly" {
+    provide { std.sys.Host, LlamaRaw } {
+        let dir = std.r#test.TempDir.with_prefix("llmos_llama_bad_")?
+        defer std.r#test.TempDir.close(move dir)?
+        let bad_path = dir.join("not-a-model.gguf")?
+        std.sys.write_text(bad_path, "<!doctype html><html>error</html>")?
+
+        let missing = try LlamaEmbedder.load("/nonexistent/missing.gguf", 2048, 999)
+        match move missing {
+            .Ok(e) => {
+                e.close()
+                assert false
+            }
+            .Err(_) => assert true
+        }
+
+        let bad_magic = try LlamaEmbedder.load(bad_path, 2048, 999)
+        match move bad_magic {
+            .Ok(e) => {
+                e.close()
+                assert false
+            }
+            .Err(_) => assert true
+        }
+    }
+}
+
+test "libllama FFI loads embeddinggemma-2 GGUF read-only and produces deterministic 768-dim vector" {
+    provide { std.sys.Host, LlamaRaw } {
+        let .Some(home) = std.sys.Env.var("HOME") else {
+            assert false
+            return
+        }
+        let model_path = "$home/.cache/qmd/models/hf_ggml-org_embeddinggemma-2-Q8_0.gguf"
+        if !std.sys.Fs.exists(model_path)? {
+            // Skip gracefully on hosts without the cached GGUF model.
+            assert true
+            return
+        }
+
+        let lib = llama_init("")?
+        defer llama_shutdown()
+        assert !lib.is_empty()
+
+        let emb = LlamaEmbedder.load(model_path, 2048, 999)?
+        defer emb.close()
+        assert emb.dims() == 768
+        assert emb.pooling_type() == 1
+
+        let v1 = emb.embed_query("how does daily digest work", model_path)?
+        let v2 = emb.embed_query("how does daily digest work", model_path)?
+        assert v1.len() == 768
+        assert l2_norm(v1.view_of()) > 100.0
+        assert cosine_similarity(v1.view_of(), v2.view_of()) > 0.99999
+
+        // Verify safe context-window truncation on input exceeding 2048 tokens.
+        let long_buf = std.bytes.Bytes.with_capacity(16384)
+        for _ in 0u64..2500 {
+            long_buf.push_str("token ")
+        }
+        let long_text = std.text.from_utf8_lossy(long_buf.view_of())
+        let v_long = emb.embed_query(long_text, model_path)?
+        assert v_long.len() == 768
+        assert l2_norm(v_long.view_of()) > 10.0
+    }
+}

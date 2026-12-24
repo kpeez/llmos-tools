@@ -1,0 +1,731 @@
+namespace llmos_frontmatter
+
+/// Error hierarchy matching `cli/src/frontmatter.ts`.
+@derive(Eq, Show)
+pub enum FrontmatterError {
+    Missing { message: str }
+    Unsupported { message: str }
+    InvalidYaml { code: str, detail: str, line: u64, column: u64, message: str }
+    Immutable { key: str, message: str }
+}
+
+pub fn FrontmatterError.message(e: FrontmatterError) -> str {
+    match e {
+        .Missing { message } => message.clone()
+        .Unsupported { message } => message.clone()
+        .InvalidYaml { message, .. } => message.clone()
+        .Immutable { message, .. } => message.clone()
+    }
+}
+
+/// Public error name matching the TypeScript contract snapshots.
+/// Note: `InvalidYaml` has name `"UnsupportedFrontmatter"` (subclass in TS).
+pub fn FrontmatterError.error_name(e: FrontmatterError) -> str {
+    match e {
+        .Missing { .. } => "MissingFrontmatter"
+        .Unsupported { .. } => "UnsupportedFrontmatter"
+        .InvalidYaml { .. } => "UnsupportedFrontmatter"
+        .Immutable { .. } => "ImmutableProperty"
+    }
+}
+
+/// Resolved property value (failsafe schema: scalars are always strings).
+pub enum PropertyValue {
+    Str(str)
+    List(Vec<PropertyValue>)
+    Map(Vec<PropertyEntry>)
+}
+
+pub struct PropertyEntry {
+    pub key: str
+    pub value: PropertyValue
+}
+
+pub struct Properties {
+    pub entries: Vec<PropertyEntry>
+}
+
+pub fn Properties.new() -> Properties {
+    Properties { entries: [] }
+}
+
+pub fn Properties.from_entries(move entries: Vec<PropertyEntry>) -> Properties {
+    Properties { entries }
+}
+
+pub fn Properties.is_empty(p: Properties) -> bool {
+    p.entries.is_empty()
+}
+
+pub fn Properties.len(p: Properties) -> u64 {
+    p.entries.len()
+}
+
+pub fn Properties.get_view(p: Properties, key: str) -> Option<view PropertyValue> {
+    for i in 0..p.entries.len() {
+        if p.entries[i].key == key {
+            return .Some(p.entries[i].value)
+        }
+    }
+    .None
+}
+
+pub fn Properties.get_cloned(p: Properties, key: str) -> Option<PropertyValue> {
+    for entry in p.entries {
+        if entry.key == key {
+            return .Some(entry.value.clone())
+        }
+    }
+    .None
+}
+
+pub fn Properties.contains(p: Properties, key: str) -> bool {
+    for entry in p.entries {
+        if entry.key == key {
+            return true
+        }
+    }
+    false
+}
+
+/// Deep structural equality matching Node's `isDeepStrictEqual` on plain JS
+/// objects/arrays/strings (map equality is order-independent on keys).
+pub fn PropertyValue.deep_eq(a: PropertyValue, b: PropertyValue) -> bool {
+    match a {
+        .Str(sa) => {
+            match b {
+                .Str(sb) => sa == sb
+                _ => false
+            }
+        }
+        .List(la) => {
+            match b {
+                .List(lb) => {
+                    if la.len() != lb.len() {
+                        return false
+                    }
+                    for i in 0..la.len() {
+                        if !PropertyValue.deep_eq(la[i], lb[i]) {
+                            return false
+                        }
+                    }
+                    true
+                }
+                _ => false
+            }
+        }
+        .Map(ma) => {
+            match b {
+                .Map(mb) => map_entries_deep_eq(ma, mb)
+                _ => false
+            }
+        }
+    }
+}
+
+priv fn map_entries_deep_eq(a: [PropertyEntry], b: [PropertyEntry]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        let found = for j in 0..b.len() {
+            if a[i].key == b[j].key {
+                if !PropertyValue.deep_eq(a[i].value, b[j].value) {
+                    return false
+                }
+                break true
+            }
+        } else { false }
+        if !found {
+            return false
+        }
+    }
+    true
+}
+
+pub fn Properties.deep_eq(a: Properties, b: Properties) -> bool {
+    map_entries_deep_eq(a.entries, b.entries)
+}
+
+impl std.Eq for PropertyValue {
+    fn eq(a: PropertyValue, b: PropertyValue) -> bool {
+        PropertyValue.deep_eq(a, b)
+    }
+}
+
+impl std.Eq for Properties {
+    fn eq(a: Properties, b: Properties) -> bool {
+        Properties.deep_eq(a, b)
+    }
+}
+
+/// Encode `PropertyValue` to JSON (preserving insertion order).
+pub fn write_property_value_json(mut w: std.json.Writer, v: PropertyValue) {
+    match v {
+        .Str(s) => w.str(s)
+        .List(items) => {
+            w.begin_array()
+            for item in items {
+                write_property_value_json(mut w, item)
+            }
+            w.end_array()
+        }
+        .Map(entries) => {
+            w.begin_object()
+            for entry in entries {
+                w.key(entry.key)
+                write_property_value_json(mut w, entry.value)
+            }
+            w.end_object()
+        }
+    }
+}
+
+pub fn write_properties_json(mut w: std.json.Writer, p: Properties) {
+    w.begin_object()
+    for entry in p.entries {
+        w.key(entry.key)
+        write_property_value_json(mut w, entry.value)
+    }
+    w.end_object()
+}
+
+// ============================================================================
+// Internal YAML AST (preserves styles, anchors, tags, comments, source spans)
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+pub enum ScalarStyle {
+    Unset
+    Plain
+    QuoteSingle
+    QuoteDouble
+    BlockLiteral
+    BlockFolded
+}
+
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64
+    pub value_end: u64
+    pub node_end: u64
+}
+
+pub enum YamlNodeKind {
+    Null
+    Scalar { value: str, style: ScalarStyle }
+    Seq { items: Vec<YamlNode>, flow: bool }
+    Map { pairs: Vec<YamlPair>, flow: bool }
+    Alias { name: str }
+}
+
+pub struct YamlNode {
+    pub kind: YamlNodeKind
+    pub anchor: Option<str>
+    pub tag: Option<str>
+    pub comment_before: Option<str>
+    pub comment: Option<str>
+    pub span: Option<Span>
+}
+
+pub struct YamlPair {
+    pub key: YamlNode
+    pub value: YamlNode
+    pub has_value: bool
+}
+
+pub struct YamlDoc {
+    pub contents: Option<YamlNode>
+    pub comment_before: Option<str>
+    pub comment: Option<str>
+    pub span: Option<Span>
+}
+
+priv fn make_scalar(move value: str, style: ScalarStyle) -> YamlNode {
+    YamlNode {
+        kind: .Scalar { value, style }
+        anchor: .None
+        tag: .None
+        comment_before: .None
+        comment: .None
+        span: .None
+    }
+}
+
+priv fn make_null_node() -> YamlNode {
+    YamlNode {
+        kind: .Null
+        anchor: .None
+        tag: .None
+        comment_before: .None
+        comment: .None
+        span: .None
+    }
+}
+
+priv fn make_seq(move items: Vec<YamlNode>, flow: bool) -> YamlNode {
+    YamlNode {
+        kind: .Seq { items, flow }
+        anchor: .None
+        tag: .None
+        comment_before: .None
+        comment: .None
+        span: .None
+    }
+}
+
+priv fn make_map(move pairs: Vec<YamlPair>, flow: bool) -> YamlNode {
+    YamlNode {
+        kind: .Map { pairs, flow }
+        anchor: .None
+        tag: .None
+        comment_before: .None
+        comment: .None
+        span: .None
+    }
+}
+
+priv fn node_from_property_value(v: PropertyValue) -> YamlNode {
+    match v {
+        .Str(s) => make_scalar(s.clone(), .Unset)
+        .List(items) => {
+            let nodes: Vec<YamlNode> = Vec.with_capacity(items.len())
+            for item in items {
+                nodes.push(node_from_property_value(item))
+            }
+            make_seq(move nodes, false)
+        }
+        .Map(entries) => {
+            let pairs: Vec<YamlPair> = Vec.with_capacity(entries.len())
+            for entry in entries {
+                pairs.push(YamlPair {
+                    key: make_scalar(entry.key.clone(), .Unset)
+                    value: node_from_property_value(entry.value)
+                    has_value: true
+                })
+            }
+            make_map(move pairs, false)
+        }
+    }
+}
+
+priv fn doc_from_properties(p: Properties) -> YamlDoc {
+    let pairs: Vec<YamlPair> = Vec.with_capacity(p.entries.len())
+    for entry in p.entries {
+        pairs.push(YamlPair {
+            key: make_scalar(entry.key.clone(), .Unset)
+            value: node_from_property_value(entry.value)
+            has_value: true
+        })
+    }
+    YamlDoc {
+        contents: .Some(make_map(move pairs, false))
+        comment_before: .None
+        comment: .None
+        span: .None
+    }
+}
+
+priv fn pair_key_str(pair: YamlPair) -> Option<str> {
+    match pair.key.kind {
+        .Scalar { value, .. } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+priv fn node_has_anchor(node: YamlNode) -> bool {
+    if node.anchor.is_some() {
+        return true
+    }
+    match node.kind {
+        .Seq { items, .. } => {
+            for item in items {
+                if node_has_anchor(item) {
+                    return true
+                }
+            }
+            false
+        }
+        .Map { pairs, .. } => {
+            for pair in pairs {
+                if node_has_anchor(pair.key) {
+                    return true
+                }
+                if pair.has_value && node_has_anchor(pair.value) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn node_has_block_scalar(node: YamlNode) -> bool {
+    match node.kind {
+        .Scalar { style, .. } => style is .BlockLiteral | .BlockFolded
+        .Seq { items, .. } => {
+            for item in items {
+                if node_has_block_scalar(item) {
+                    return true
+                }
+            }
+            false
+        }
+        .Map { pairs, .. } => {
+            for pair in pairs {
+                if node_has_block_scalar(pair.key) {
+                    return true
+                }
+                if pair.has_value && node_has_block_scalar(pair.value) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// Remove all `comment_before` and `comment` strings from a node subtree,
+/// returning them in preorder (matching `detachComments` in `frontmatter.ts`).
+priv fn detach_comments(mut node: YamlNode, mut found: Vec<str>) {
+    if node.comment_before is .Some(cb) {
+        found.push(cb.clone())
+        node.comment_before = .None
+    }
+    if node.comment is .Some(c) {
+        found.push(c.clone())
+        node.comment = .None
+    }
+    let kind = std.mem.replace(mut node.kind, .Null)
+    node.kind = match move kind {
+        .Seq { items, flow } => {
+            let next_items = items
+            for item in mut next_items {
+                detach_comments(mut item, mut found)
+            }
+            YamlNodeKind.Seq { items: move next_items, flow }
+        }
+        .Map { pairs, flow } => {
+            let next_pairs = pairs
+            for pair in mut next_pairs {
+                detach_comments(mut pair.key, mut found)
+                if pair.has_value {
+                    detach_comments(mut pair.value, mut found)
+                }
+            }
+            YamlNodeKind.Map { pairs: move next_pairs, flow }
+        }
+        other => other
+    }
+}
+
+priv fn prepend_comments_before(mut node: YamlNode, comments: Vec<str>) {
+    let b = std.text.Builder.new()
+    let count: u64 = 0
+    for c in comments {
+        if !c.is_empty() {
+            if count > 0 {
+                b.push_byte('\n')
+            }
+            b.push_str(c)
+            count += 1
+        }
+    }
+    if node.comment_before is .Some(existing) && !existing.is_empty() {
+        if count > 0 {
+            b.push_byte('\n')
+        }
+        b.push_str(existing)
+        count += 1
+    }
+    if count > 0 {
+        node.comment_before = .Some(b.finish())
+    } else {
+        node.comment_before = .None
+    }
+}
+
+priv fn append_comments_after(existing: Option<str>, extra: Vec<str>) -> Option<str> {
+    let b = std.text.Builder.new()
+    let count: u64 = 0
+    if existing is .Some(e) && !e.is_empty() {
+        b.push_str(e)
+        count += 1
+    }
+    for c in extra {
+        if !c.is_empty() {
+            if count > 0 {
+                b.push_byte('\n')
+            }
+            b.push_str(c)
+            count += 1
+        }
+    }
+    if count > 0 {
+        .Some(b.finish())
+    } else {
+        .None
+    }
+}
+
+/// Format comment text into canonical `#...` lines (dropping whitespace-only lines).
+pub fn comment_lines(comment: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(text) = comment else { return out }
+    if text.is_empty() {
+        return out
+    }
+    let parts = text.split("\n")
+    for line in parts {
+        if !strip_py(line).is_empty() {
+            let b = std.text.Builder.new()
+            b.push_byte('#')
+            b.push_str(line)
+            out.push(rstrip_py(b.finish()))
+        }
+    }
+    out
+}
+
+priv fn collect_node_comments(node: YamlNode, mut out: Vec<str>) {
+    for l in move comment_lines(node.comment_before) {
+        out.push(move l)
+    }
+    for l in move comment_lines(node.comment) {
+        out.push(move l)
+    }
+    match node.kind {
+        .Seq { items, .. } => {
+            for item in items {
+                collect_node_comments(item, mut out)
+            }
+        }
+        .Map { pairs, .. } => {
+            for pair in pairs {
+                collect_node_comments(pair.key, mut out)
+                if pair.has_value {
+                    collect_node_comments(pair.value, mut out)
+                }
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Sorted multiset of all canonical comment lines in a `YamlDoc`.
+priv fn collect_doc_comments(doc: YamlDoc) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in move comment_lines(doc.comment_before) {
+        out.push(move l)
+    }
+    for l in move comment_lines(doc.comment) {
+        out.push(move l)
+    }
+    if doc.contents is .Some(root) {
+        collect_node_comments(root, mut out)
+    }
+    out.sort()
+    out
+}
+
+// ============================================================================
+// Alias Resolution & Value Validation
+// ============================================================================
+
+priv enum ResolvedValue {
+    Null
+    Str(str)
+    List(Vec<ResolvedValue>)
+    Map(Vec<ResolvedEntry>)
+}
+
+priv struct ResolvedEntry {
+    key: str
+    value: ResolvedValue
+}
+
+priv fn resolve_node(
+    node: YamlNode,
+    mut anchors: Map<str, ResolvedValue>,
+    depth: u64,
+) -> ResolvedValue fails { FrontmatterError } {
+    if depth > 128 {
+        fail FrontmatterError.Unsupported {
+            message: "frontmatter nesting depth exceeded"
+        }
+    }
+    let resolved = match node.kind {
+        .Null => ResolvedValue.Null
+        .Scalar { value, .. } => ResolvedValue.Str(value.clone())
+        .Alias { name } => {
+            let .Some(found) = anchors.get_view(name) else {
+                fail FrontmatterError.Unsupported {
+                    message: "Unresolved alias (the anchor must be set before the alias): $name"
+                }
+            }
+            found.to_owned()
+        }
+        .Seq { items, .. } => {
+            let out: Vec<ResolvedValue> = Vec.with_capacity(items.len())
+            for item in items {
+                out.push(resolve_node(item, mut anchors, depth + 1)?)
+            }
+            ResolvedValue.List(move out)
+        }
+        .Map { pairs, .. } => {
+            let out: Vec<ResolvedEntry> = Vec.with_capacity(pairs.len())
+            for pair in pairs {
+                let k = match pair.key.kind {
+                    .Scalar { value, .. } => value.clone()
+                    .Alias { name } => {
+                        let rk = resolve_node(pair.key, mut anchors, depth + 1)?
+                        match rk {
+                            .Str(s) => s
+                            _ => fail FrontmatterError.Unsupported {
+                                message: "frontmatter has a property name that is not a string"
+                            }
+                        }
+                    }
+                    _ => fail FrontmatterError.Unsupported {
+                        message: "frontmatter has a property name that is not a string"
+                    }
+                }
+                let v = if pair.has_value {
+                    resolve_node(pair.value, mut anchors, depth + 1)?
+                } else {
+                    ResolvedValue.Null
+                }
+                out.push(ResolvedEntry { key: k, value: v })
+            }
+            ResolvedValue.Map(move out)
+        }
+    }
+    if node.anchor is .Some(anc) {
+        anchors.insert(anc.clone(), resolved.clone())
+    }
+    resolved
+}
+
+priv fn invalid_resolved_reason(v: ResolvedValue) -> Option<str> {
+    match v {
+        .Null => .Some("a property or list item has no value")
+        .Str(_) => .None
+        .List(items) => {
+            for item in items {
+                if item is .Str(s) && s.is_empty() {
+                    return .Some("a list item is empty")
+                }
+            }
+            for item in items {
+                if invalid_resolved_reason(item) is .Some(reason) {
+                    return .Some(reason)
+                }
+            }
+            .None
+        }
+        .Map(entries) => {
+            for entry in entries {
+                if invalid_resolved_reason(entry.value) is .Some(reason) {
+                    return .Some(reason)
+                }
+            }
+            .None
+        }
+    }
+}
+
+priv fn invalid_property_value_reason(v: PropertyValue) -> Option<str> {
+    match v {
+        .Str(_) => .None
+        .List(items) => {
+            for item in items {
+                if item is .Str(s) && s.is_empty() {
+                    return .Some("a list item is empty")
+                }
+            }
+            for item in items {
+                if invalid_property_value_reason(item) is .Some(reason) {
+                    return .Some(reason)
+                }
+            }
+            .None
+        }
+        .Map(entries) => {
+            for entry in entries {
+                if invalid_property_value_reason(entry.value) is .Some(reason) {
+                    return .Some(reason)
+                }
+            }
+            .None
+        }
+    }
+}
+
+priv fn invalid_properties_reason(p: Properties) -> Option<str> {
+    for entry in p.entries {
+        if invalid_property_value_reason(entry.value) is .Some(reason) {
+            return .Some(reason)
+        }
+    }
+    .None
+}
+
+priv fn resolved_to_property_value(v: ResolvedValue) -> PropertyValue fails { FrontmatterError } {
+    match v {
+        .Null => fail FrontmatterError.Unsupported {
+            message: "frontmatter is not supported: a property or list item has no value"
+        }
+        .Str(s) => PropertyValue.Str(s.clone())
+        .List(items) => {
+            let out: Vec<PropertyValue> = Vec.with_capacity(items.len())
+            for item in items {
+                out.push(resolved_to_property_value(item)?)
+            }
+            PropertyValue.List(move out)
+        }
+        .Map(entries) => {
+            let out: Vec<PropertyEntry> = Vec.with_capacity(entries.len())
+            for entry in entries {
+                out.push(PropertyEntry {
+                    key: entry.key.clone()
+                    value: resolved_to_property_value(entry.value)?
+                })
+            }
+            PropertyValue.Map(move out)
+        }
+    }
+}
+
+/// Resolve a `YamlDoc` into `Properties`, rejecting null values / empty list items / unresolved aliases.
+priv fn doc_to_properties(doc: YamlDoc, refuse_prefix: bool) -> Properties fails { FrontmatterError } {
+    let .Some(root) = doc.contents else {
+        return Properties.new()
+    }
+    let anchors: Map<str, ResolvedValue> = Map.new()
+    let resolved = resolve_node(root, mut anchors, 0)?
+    if invalid_resolved_reason(resolved) is .Some(reason) {
+        let msg = if refuse_prefix {
+            "refusing to rewrite frontmatter: $reason"
+        } else {
+            "frontmatter is not supported: $reason"
+        }
+        fail FrontmatterError.Unsupported { message: msg }
+    }
+    match resolved {
+        .Map(entries) => {
+            let out: Vec<PropertyEntry> = Vec.with_capacity(entries.len())
+            for entry in entries {
+                out.push(PropertyEntry {
+                    key: entry.key.clone()
+                    value: resolved_to_property_value(entry.value)?
+                })
+            }
+            Properties.from_entries(move out)
+        }
+        _ => fail FrontmatterError.Unsupported {
+            message: "frontmatter is not a map of properties"
+        }
+    }
+}

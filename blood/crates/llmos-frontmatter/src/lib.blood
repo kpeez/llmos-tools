@@ -1,0 +1,536 @@
+namespace llmos_frontmatter
+
+// ============================================================================
+// Public Frontmatter API
+// Exact port of `cli/src/frontmatter.ts`.
+// ============================================================================
+
+pub struct Parsed {
+    pub properties: Properties
+    pub body: str
+}
+
+pub struct LenientParsed {
+    pub properties: Properties
+    pub body: str
+    pub error: Option<FrontmatterError>
+}
+
+pub struct Frontmatter {
+    priv doc: YamlDoc
+    priv source: Option<str>
+    pub body: str
+    priv changed: Set<str>
+    priv original: Properties
+    priv original_comments: Vec<str>
+}
+
+priv fn assert_mutable(key: str) fails { FrontmatterError } {
+    if key == "created" {
+        fail FrontmatterError.Immutable {
+            key: key.clone()
+            message: "$key is immutable and is never rewritten"
+        }
+    }
+}
+
+priv fn json_quote_key(key: str) -> str {
+    let w = std.json.Writer.new()
+    w.str(key)
+    w.finish()
+}
+
+priv fn assert_no_anchor(key: str, node: YamlNode) fails { FrontmatterError } {
+    if node_has_anchor(node) {
+        fail FrontmatterError.Unsupported {
+            message: "property ${json_quote_key(key)} holds a YAML anchor; refusing to replace or remove it"
+        }
+    }
+}
+
+priv fn parse_block(source: str) -> YamlDoc fails { FrontmatterError } {
+    let doc = parse_yaml_document(source)?
+    if doc.contents is .Some(root) {
+        match root.kind {
+            .Map { pairs, .. } => {
+                for pair in pairs {
+                    if !(pair.key.kind is .Scalar { .. }) {
+                        fail FrontmatterError.Unsupported {
+                            message: "frontmatter has a property name that is not a string"
+                        }
+                    }
+                }
+            }
+            _ => fail FrontmatterError.Unsupported {
+                message: "frontmatter is not a map of properties"
+            }
+        }
+    }
+    let _ = doc_to_properties(doc, false)?
+    doc
+}
+
+/// Parse a note into a mutable `Frontmatter` document.
+pub fn Frontmatter.parse(text: str) -> Frontmatter fails { FrontmatterError } {
+    let split = split_frontmatter(text)?
+    let source = "${split.block}\n"
+    let doc = parse_block(source)?
+    let original = doc_to_properties(doc, false)?
+    let original_comments = collect_doc_comments(doc)
+    Frontmatter {
+        doc
+        source: .Some(move source)
+        body: split.body
+        changed: Set.new()
+        original
+        original_comments
+    }
+}
+
+/// Create a new `Frontmatter` document in memory from properties and body.
+pub fn Frontmatter.create(properties: Properties, body: str) -> Frontmatter {
+    let doc = doc_from_properties(properties)
+    let original = properties.clone()
+    let original_comments: Vec<str> = []
+    Frontmatter {
+        doc
+        source: .None
+        body: body.clone()
+        changed: Set.new()
+        original
+        original_comments
+    }
+}
+
+/// Current resolved properties (failsafe schema: every scalar is a string).
+pub fn Frontmatter.properties(fm: Frontmatter) -> Properties fails { FrontmatterError } {
+    doc_to_properties(fm.doc, false)?
+}
+
+priv fn ensure_root_map(mut doc: YamlDoc) {
+    if doc.contents.is_none() {
+        doc.contents = .Some(make_map([], false))
+    }
+}
+
+/// Set a top-level string property, preserving comments and rejecting anchors and immutable keys.
+pub fn Frontmatter.set_scalar(mut fm: Frontmatter, key: str, value: str) fails { FrontmatterError } {
+    assert_mutable(key)?
+    ensure_root_map(mut fm.doc)
+    let root = std.mem.replace(mut fm.doc.contents, .None)
+    let .Some(root_node) = move root else { return }
+    let kind = std.mem.replace(mut root_node.kind, .Null)
+    let next_kind = match move kind {
+        .Map { pairs, flow } => {
+            let next_pairs = pairs
+            let found_idx: Option<u64> = for i in 0..next_pairs.len() {
+                if pair_key_str(next_pairs[i]) is .Some(k) && k == key {
+                    break .Some(i)
+                }
+            } else { .None }
+            match found_idx {
+                .Some(idx) => {
+                    if next_pairs[idx].has_value && node_has_anchor(next_pairs[idx].value) {
+                        root_node.kind = YamlNodeKind.Map { pairs: move next_pairs, flow }
+                        fm.doc.contents = .Some(move root_node)
+                        fail FrontmatterError.Unsupported {
+                            message: "property ${json_quote_key(key)} holds a YAML anchor; refusing to replace or remove it"
+                        }
+                    }
+                    let scalar = make_scalar(value.clone(), .Unset)
+                    if next_pairs[idx].has_value && next_pairs[idx].value.kind is .Scalar { .. } {
+                        scalar.comment = next_pairs[idx].value.comment.clone()
+                        next_pairs[idx].value.comment = .None
+                    }
+                    let detached: Vec<str> = []
+                    if next_pairs[idx].has_value {
+                        detach_comments(mut next_pairs[idx].value, mut detached)
+                    }
+                    prepend_comments_before(mut next_pairs[idx].key, detached)
+                    next_pairs[idx].value = move scalar
+                    next_pairs[idx].has_value = true
+                }
+                .None => {
+                    next_pairs.push(YamlPair {
+                        key: make_scalar(key.clone(), .Unset)
+                        value: make_scalar(value.clone(), .Unset)
+                        has_value: true
+                    })
+                }
+            }
+            YamlNodeKind.Map { pairs: move next_pairs, flow }
+        }
+        other => other
+    }
+    root_node.kind = move next_kind
+    fm.doc.contents = .Some(move root_node)
+    let _ = fm.changed.insert(key.clone())
+}
+
+/// Set `key` to a string inside the map property `parent`, adding the map when missing;
+/// a new key goes first. Throws `Unsupported` if `parent` is not a map.
+pub fn Frontmatter.set_in_map(
+    mut fm: Frontmatter,
+    parent: str,
+    key: str,
+    value: str,
+) fails { FrontmatterError } {
+    assert_mutable(parent)?
+    ensure_root_map(mut fm.doc)
+    let root = std.mem.replace(mut fm.doc.contents, .None)
+    let .Some(root_node) = move root else { return }
+    let kind = std.mem.replace(mut root_node.kind, .Null)
+    let err: Option<FrontmatterError> = .None
+    let next_kind = match move kind {
+        .Map { pairs, flow } => {
+            let next_pairs = pairs
+            let found_idx: Option<u64> = for i in 0..next_pairs.len() {
+                if pair_key_str(next_pairs[i]) is .Some(k) && k == parent {
+                    break .Some(i)
+                }
+            } else { .None }
+            match found_idx {
+                .None => {
+                    let inner_pairs: Vec<YamlPair> = [
+                        YamlPair {
+                            key: make_scalar(key.clone(), .Unset)
+                            value: make_scalar(value.clone(), .Unset)
+                            has_value: true
+                        }
+                    ]
+                    next_pairs.push(YamlPair {
+                        key: make_scalar(parent.clone(), .Unset)
+                        value: make_map(move inner_pairs, false)
+                        has_value: true
+                    })
+                }
+                .Some(idx) => {
+                    if !next_pairs[idx].has_value || !(next_pairs[idx].value.kind is .Map { .. }) {
+                        err = .Some(FrontmatterError.Unsupported {
+                            message: "property ${json_quote_key(parent)} is not a map"
+                        })
+                    } else {
+                        let inner_kind = std.mem.replace(mut next_pairs[idx].value.kind, .Null)
+                        next_pairs[idx].value.kind = match move inner_kind {
+                            .Map { pairs: in_pairs, flow: in_flow } => {
+                                let mut_in = in_pairs
+                                let in_idx: Option<u64> = for j in 0..mut_in.len() {
+                                    if pair_key_str(mut_in[j]) is .Some(ik) && ik == key {
+                                        break .Some(j)
+                                    }
+                                } else { .None }
+                                match in_idx {
+                                    .None => {
+                                        // Unshift new key to the front
+                                        let shifted: Vec<YamlPair> = Vec.with_capacity(mut_in.len() + 1)
+                                        shifted.push(YamlPair {
+                                            key: make_scalar(key.clone(), .Unset)
+                                            value: make_scalar(value.clone(), .Unset)
+                                            has_value: true
+                                        })
+                                        for p in move mut_in {
+                                            shifted.push(move p)
+                                        }
+                                        YamlNodeKind.Map { pairs: move shifted, flow: in_flow }
+                                    }
+                                    .Some(j) => {
+                                        if mut_in[j].has_value && node_has_anchor(mut_in[j].value) {
+                                            err = .Some(FrontmatterError.Unsupported {
+                                                message: "property ${json_quote_key("$parent.$key")} holds a YAML anchor; refusing to replace or remove it"
+                                            })
+                                        } else {
+                                            mut_in[j].value = make_scalar(value.clone(), .Unset)
+                                            mut_in[j].has_value = true
+                                        }
+                                        YamlNodeKind.Map { pairs: move mut_in, flow: in_flow }
+                                    }
+                                }
+                            }
+                            other => other
+                        }
+                    }
+                }
+            }
+            YamlNodeKind.Map { pairs: move next_pairs, flow }
+        }
+        other => other
+    }
+    root_node.kind = move next_kind
+    fm.doc.contents = .Some(move root_node)
+    if err is .Some(e) {
+        fail e
+    }
+    let _ = fm.changed.insert(parent.clone())
+}
+
+/// Add `value` to the list property `key` unless already present.
+/// A string property becomes a list keeping the string (empty string counts as no value).
+pub fn Frontmatter.append_unique(mut fm: Frontmatter, key: str, value: str) fails { FrontmatterError } {
+    assert_mutable(key)?
+    ensure_root_map(mut fm.doc)
+    let root = std.mem.replace(mut fm.doc.contents, .None)
+    let .Some(root_node) = move root else { return }
+    let kind = std.mem.replace(mut root_node.kind, .Null)
+    let err: Option<FrontmatterError> = .None
+    let next_kind = match move kind {
+        .Map { pairs, flow } => {
+            let next_pairs = pairs
+            let found_idx: Option<u64> = for i in 0..next_pairs.len() {
+                if pair_key_str(next_pairs[i]) is .Some(k) && k == key {
+                    break .Some(i)
+                }
+            } else { .None }
+            match found_idx {
+                .None => {
+                    next_pairs.push(YamlPair {
+                        key: make_scalar(key.clone(), .Unset)
+                        value: make_seq([make_scalar(value.clone(), .Unset)], false)
+                        has_value: true
+                    })
+                }
+                .Some(idx) => {
+                    if next_pairs[idx].has_value && next_pairs[idx].value.kind is .Seq { .. } {
+                        let seq_kind = std.mem.replace(mut next_pairs[idx].value.kind, .Null)
+                        next_pairs[idx].value.kind = match move seq_kind {
+                            .Seq { items, flow: seq_flow } => {
+                                let next_items = items
+                                let present = for item in next_items {
+                                    if item.kind is .Scalar { value: iv, .. } && iv == value {
+                                        break true
+                                    }
+                                } else { false }
+                                if !present {
+                                    next_items.push(make_scalar(value.clone(), .Unset))
+                                }
+                                YamlNodeKind.Seq { items: move next_items, flow: seq_flow }
+                            }
+                            other => other
+                        }
+                    } else if next_pairs[idx].has_value && next_pairs[idx].value.kind is .Scalar { value: current, .. } {
+                        if node_has_anchor(next_pairs[idx].value) {
+                            err = .Some(FrontmatterError.Unsupported {
+                                message: "property ${json_quote_key(key)} holds a YAML anchor; refusing to replace or remove it"
+                            })
+                        } else {
+                            let cur_val = current.clone()
+                            let new_items: Vec<YamlNode> = if cur_val.is_empty() || cur_val == value {
+                                [make_scalar(value.clone(), .Unset)]
+                            } else {
+                                [make_scalar(move cur_val, .Unset), make_scalar(value.clone(), .Unset)]
+                            }
+                            let detached: Vec<str> = []
+                            detach_comments(mut next_pairs[idx].value, mut detached)
+                            prepend_comments_before(mut next_pairs[idx].key, detached)
+                            next_pairs[idx].value = make_seq(move new_items, false)
+                        }
+                    } else {
+                        err = .Some(FrontmatterError.Unsupported {
+                            message: "property ${json_quote_key(key)} is not a list"
+                        })
+                    }
+                }
+            }
+            YamlNodeKind.Map { pairs: move next_pairs, flow }
+        }
+        other => other
+    }
+    root_node.kind = move next_kind
+    fm.doc.contents = .Some(move root_node)
+    if err is .Some(e) {
+        fail e
+    }
+    let _ = fm.changed.insert(key.clone())
+}
+
+/// Remove a property. Comments on the removed property move above the next property
+/// (or to the end of the map). Returns whether the key existed.
+pub fn Frontmatter.delete(mut fm: Frontmatter, key: str) -> bool fails { FrontmatterError } {
+    assert_mutable(key)?
+    ensure_root_map(mut fm.doc)
+    let root = std.mem.replace(mut fm.doc.contents, .None)
+    let .Some(root_node) = move root else { return false }
+    let kind = std.mem.replace(mut root_node.kind, .Null)
+    let err: Option<FrontmatterError> = .None
+    let existed = false
+    let next_kind = match move kind {
+        .Map { pairs, flow } => {
+            let found_idx: Option<u64> = for i in 0..pairs.len() {
+                if pair_key_str(pairs[i]) is .Some(k) && k == key {
+                    break .Some(i)
+                }
+            } else { .None }
+            match found_idx {
+                .None => YamlNodeKind.Map { pairs: move pairs, flow }
+                .Some(idx) => {
+                    if pairs[idx].has_value && node_has_anchor(pairs[idx].value) {
+                        err = .Some(FrontmatterError.Unsupported {
+                            message: "property ${json_quote_key(key)} holds a YAML anchor; refusing to replace or remove it"
+                        })
+                        YamlNodeKind.Map { pairs: move pairs, flow }
+                    } else {
+                        existed = true
+                        let kept: Vec<YamlPair> = Vec.with_capacity(pairs.len() - 1)
+                        let moved: Vec<str> = []
+                        let i: u64 = 0
+                        for pair in move pairs {
+                            if i == idx {
+                                let rem = pair
+                                detach_comments(mut rem.key, mut moved)
+                                if rem.has_value {
+                                    detach_comments(mut rem.value, mut moved)
+                                }
+                            } else {
+                                kept.push(move pair)
+                            }
+                            i += 1
+                        }
+                        if idx < kept.len() {
+                            prepend_comments_before(mut kept[idx].key, moved)
+                        } else if !moved.is_empty() {
+                            root_node.comment = append_comments_after(root_node.comment, moved)
+                        }
+                        YamlNodeKind.Map { pairs: move kept, flow }
+                    }
+                }
+            }
+        }
+        other => other
+    }
+    root_node.kind = move next_kind
+    fm.doc.contents = .Some(move root_node)
+    if err is .Some(e) {
+        fail e
+    }
+    if existed {
+        let _ = fm.changed.insert(key.clone())
+    }
+    existed
+}
+
+priv fn join_lines_lf(lines: Vec<str>) -> str {
+    let b = std.text.Builder.new()
+    for i in 0..lines.len() {
+        if i > 0 {
+            b.push_byte('\n')
+        }
+        b.push_str(lines[i])
+    }
+    b.finish()
+}
+
+/// Emit the note in canonical form, self-verifying round-trip value equality,
+/// unchanged properties, comment preservation, and idempotence before returning.
+pub fn Frontmatter.to_string(fm: Frontmatter) -> str fails { FrontmatterError } {
+    let current = try {
+        doc_to_properties(fm.doc, true)?
+    } catch {
+        FrontmatterError.Unsupported { message } => {
+            if message.starts_with("refusing to rewrite frontmatter:") {
+                fail FrontmatterError.Unsupported { message }
+            }
+            fail FrontmatterError.Unsupported {
+                message: "refusing to rewrite frontmatter: the properties do not resolve ($message)"
+            }
+        }
+        e => fail FrontmatterError.Unsupported {
+            message: "refusing to rewrite frontmatter: the properties do not resolve (${e.message()})"
+        }
+    }
+    if invalid_properties_reason(current) is .Some(reason) {
+        fail FrontmatterError.Unsupported {
+            message: "refusing to rewrite frontmatter: $reason"
+        }
+    }
+    let lines = block_lines(fm.doc, fm.source, fm.changed)
+    let joined_once = join_lines_lf(lines)
+    let written = "$joined_once\n"
+    let reread = try {
+        parse_yaml_document(written)?
+    } catch {
+        _ => fail FrontmatterError.Unsupported {
+            message: "refusing to rewrite frontmatter: the output is not valid YAML"
+        }
+    }
+    let reread_props = try {
+        doc_to_properties(reread, true)?
+    } catch {
+        e => fail FrontmatterError.Unsupported {
+            message: "refusing to rewrite frontmatter: the output does not read back (${e.message()})"
+        }
+    }
+    if !Properties.deep_eq(reread_props, current) {
+        fail FrontmatterError.Unsupported {
+            message: "refusing to rewrite frontmatter: a value would change"
+        }
+    }
+    for entry in fm.original.entries {
+        if !fm.changed.contains(entry.key) {
+            let unchanged = match reread_props.get_view(entry.key) {
+                .Some(rv) => PropertyValue.deep_eq(rv, entry.value)
+                .None => false
+            }
+            if !unchanged {
+                fail FrontmatterError.Unsupported {
+                    message: "refusing to rewrite frontmatter: property ${json_quote_key(entry.key)} would change although it was not set"
+                }
+            }
+        }
+    }
+    let reread_comments = collect_doc_comments(reread)
+    if reread_comments != fm.original_comments {
+        fail FrontmatterError.Unsupported {
+            message: "refusing to rewrite frontmatter: a comment would be lost"
+        }
+    }
+    let second_lines = block_lines(reread, .Some(written), Set.new())
+    if join_lines_lf(second_lines) != joined_once {
+        fail FrontmatterError.Unsupported {
+            message: "refusing to rewrite frontmatter: the output would change again when normalized"
+        }
+    }
+    assemble(lines, fm.body)
+}
+
+/// Split `text` into properties and body.
+pub fn parse(text: str) -> Parsed fails { FrontmatterError } {
+    let fm = Frontmatter.parse(text)?
+    let properties = fm.properties()?
+    Parsed { properties, body: fm.body }
+}
+
+/// Read a note leniently for read-only walks: missing block gives empty properties and
+/// full text as body; unsupported/invalid block gives empty properties and body after block.
+pub fn read_lenient(text: str) -> LenientParsed {
+    try {
+        let p = parse(text)?
+        LenientParsed { properties: p.properties, body: p.body, error: .None }
+    } catch {
+        FrontmatterError.Missing { message } => LenientParsed {
+            properties: Properties.new()
+            body: text.clone()
+            error: .Some(FrontmatterError.Missing { message })
+        }
+        e => {
+            let body = try {
+                split_frontmatter(text)?.body
+            } catch {
+                FrontmatterError.Missing { .. } | FrontmatterError.Unsupported { .. } | FrontmatterError.InvalidYaml { .. } | FrontmatterError.Immutable { .. } => text.clone()
+            }
+            LenientParsed {
+                properties: Properties.new()
+                body
+                error: .Some(e)
+            }
+        }
+    }
+}
+
+/// Parse then re-serialize `text` in canonical form (idempotent).
+pub fn normalize(text: str) -> str fails { FrontmatterError } {
+    Frontmatter.parse(text)?.to_string()?
+}
+
+/// Serialize plain properties and body into canonical note text.
+pub fn serialize(properties: Properties, body: str) -> str fails { FrontmatterError } {
+    Frontmatter.create(properties, body).to_string()?
+}

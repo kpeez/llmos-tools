@@ -1,0 +1,9 @@
+Package {
+    name: "fm-oracle"
+    version: "0.1.0"
+    entry: "fm_oracle.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: [
+        Dep { name: "llmos-frontmatter", source: .Path { path: ".." } }
+    ]
+}

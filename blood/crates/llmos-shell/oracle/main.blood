@@ -1,0 +1,231 @@
+namespace shell_oracle;
+
+priv fn follow_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    let cur = path.clone()
+    for _ in 0..41 {
+        let st = try {
+            std.sys.Fs.lstat(cur)?
+        } catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if st.kind != std.sys.FileKind.Symlink {
+            return .Some(st)
+        }
+        let target = try {
+            std.sys.Fs.read_link(cur)?
+        } catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if target.starts_with("/") {
+            cur = move target
+        } else {
+            cur = llmos_shell.join_path(llmos_shell.path_dirname(cur), target)
+        }
+    }
+    .None
+}
+
+priv layer HostShellFs: llmos_shell.ShellFs needs { std.sys.Fs, std.sys.Env } {
+    fn is_symlink(path: str) -> bool {
+        try {
+            let st = std.sys.Fs.lstat(path)?
+            st.kind == std.sys.FileKind.Symlink
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+
+    fn read_link(path: str) -> Option<str> {
+        try {
+            .Some(std.sys.Fs.read_link(path)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+    }
+
+    fn is_dir(path: str) -> bool {
+        if follow_stat(path) is .Some(st) {
+            st.kind == std.sys.FileKind.Dir
+        } else {
+            false
+        }
+    }
+
+    fn read_dir(path: str) -> Option<Vec<llmos_shell.FsEntry>> {
+        let raw = try {
+            std.sys.Fs.list(path)?
+        } catch {
+            std.sys.IoError { .. } => return .None
+        }
+        let out: Vec<llmos_shell.FsEntry> = Vec.with_capacity(raw.len())
+        for e in raw {
+            out.push(llmos_shell.FsEntry {
+                name: e.name.clone(),
+                is_dir: e.kind == std.sys.FileKind.Dir,
+                is_file: e.kind == std.sys.FileKind.File,
+            })
+        }
+        .Some(move out)
+    }
+
+    fn read_file_bounded(path: str, max_bytes: u64) -> Option<str> {
+        let .Some(st) = follow_stat(path) else {
+            return .None
+        }
+        if st.len > max_bytes {
+            return .None
+        }
+        try {
+            .Some(std.sys.Fs.read_text(path)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+    }
+
+    fn home_dir() -> str {
+        std.sys.Env.var("HOME") ?? ""
+    }
+}
+
+@derive(std.Json)
+priv struct ShlexResult {
+    ok: bool,
+    tokens: Vec<str>,
+    error: Option<str>,
+}
+
+@derive(std.Json)
+priv struct ShlexResponse {
+    split: ShlexResult,
+    split_with_operators: ShlexResult,
+    split_shell_lines: ShlexResult,
+}
+
+@derive(std.Json)
+priv struct InvocationsResponse {
+    invocations: Vec<llmos_shell.Invocation>,
+}
+
+@derive(std.Json)
+priv struct GuardResponse {
+    denial: Option<str>,
+}
+
+@derive(std.Json)
+priv struct RealpathResponse {
+    path: str,
+}
+
+priv fn shlex_err_name(e: llmos_shell.ShlexError) -> str {
+    match e {
+        .UnterminatedQuote => "No closing quotation",
+        .TrailingEscape => "No escaped character",
+    }
+}
+
+priv fn wrap_shlex(move r: Result<Vec<str>, llmos_shell.ShlexError>) -> ShlexResult {
+    match move r {
+        .Ok(tokens) => ShlexResult { ok: true, tokens, error: .None },
+        .Err(e) => ShlexResult { ok: false, tokens: [], error: .Some(shlex_err_name(e)) },
+    }
+}
+
+priv fn handle_line(line: str) -> str needs { llmos_shell.ShellFs } {
+    let cur = std.json.Cursor.new(std.bytes.of_str(line).view_of())
+    let op = try {
+        cur.field("op")?.as_str()?
+    } catch {
+        std.json.Bad { .. } => return "{\"error\":\"bad_json\"}"
+    }
+    if op == "shlex" {
+        let input = try {
+            cur.field("input")?.as_str()?
+        } catch {
+            std.json.Bad { .. } => return "{\"error\":\"missing_input\"}"
+        }
+        let resp = ShlexResponse {
+            split: wrap_shlex(move (try llmos_shell.shlex_split(input))),
+            split_with_operators: wrap_shlex(move (try llmos_shell.shlex_split_with_operators(input))),
+            split_shell_lines: wrap_shlex(move (try llmos_shell.shlex_split_shell_lines(input))),
+        }
+        return std.json.encode(resp)
+    }
+    if op == "invocations" {
+        let input = try {
+            cur.field("input")?.as_str()?
+        } catch {
+            std.json.Bad { .. } => return "{\"error\":\"missing_input\"}"
+        }
+        let resp = InvocationsResponse {
+            invocations: llmos_shell.invocations(input),
+        }
+        return std.json.encode(resp)
+    }
+    if op == "guard" {
+        let command = try {
+            cur.field("command")?.as_str()?
+        } catch {
+            std.json.Bad { .. } => return "{\"error\":\"missing_command\"}"
+        }
+        let cwd: Option<str> = try {
+            cur.field("cwd")?.decode<Option<str>>()?
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        let roots: Vec<str> = try {
+            cur.field("roots")?.decode<Vec<str>>()?
+        } catch {
+            std.json.Bad { .. } => []
+        }
+        let denial = llmos_shell.check_command(command, cwd, roots.view_of())
+        let resp = GuardResponse { denial }
+        return std.json.encode(resp)
+    }
+    if op == "realpath" {
+        let path = try {
+            cur.field("path")?.as_str()?
+        } catch {
+            std.json.Bad { .. } => return "{\"error\":\"missing_path\"}"
+        }
+        let resp = RealpathResponse {
+            path: llmos_shell.realpath(path),
+        }
+        return std.json.encode(resp)
+    }
+    "{\"error\":\"unknown_op\"}"
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+    let raw = std.bytes.Bytes.new()
+    let read_ok = try {
+        while std.sys.Stdio.read_in(mut raw)? > 0 {}
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !read_ok {
+        return 1
+    }
+    let text = try {
+        raw.to_str()?
+    } catch {
+        std.Malformed { .. } => return 1
+    }
+    let out = std.bytes.Bytes.new()
+    provide { HostShellFs } {
+        for line in text.lines() {
+            if line.is_empty() {
+                continue
+            }
+            out.push_str(handle_line(line))
+            out.push_byte(10)
+        }
+    }
+    try {
+        std.sys.Stdio.write_out(out.view_of())?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}

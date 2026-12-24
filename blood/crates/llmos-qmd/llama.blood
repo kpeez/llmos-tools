@@ -1,0 +1,143 @@
+namespace llmos_qmd
+
+/// Low-level C ABI bindings to `csrc/llmos_llama.c` (`libllama` + Metal/CPU backends).
+pub extern service LlamaRaw {
+    fn init(explicit_lib: std.ffi.CStr) -> i32 = "llmos_llama_init"
+    fn last_error() -> std.ffi.CStr = "llmos_llama_last_error"
+    fn lib_path() -> std.ffi.CStr = "llmos_llama_lib_path"
+    fn embedder_load(model_path: std.ffi.CStr, n_ctx: u32, n_gpu_layers: i32, mut out_handle: u64) -> i32 = "llmos_llama_embedder_load"
+    fn embedder_dims(handle: u64) -> i32 = "llmos_llama_embedder_dims"
+    fn embedder_pooling(handle: u64) -> i32 = "llmos_llama_embedder_pooling"
+    fn embedder_embed(handle: u64, text: [u8], mut out_vec: [f32]) -> i32 = "llmos_llama_embedder_embed"
+    fn embedder_free(handle: u64) = "llmos_llama_embedder_free"
+    fn shutdown() = "llmos_llama_shutdown"
+}
+
+/// Linear handle to a loaded llama.cpp GGUF embedding model + context.
+/// Must be consumed by `LlamaEmbedder.close(move emb)` so Metal/GGML memory is freed cleanly.
+pub linear struct LlamaEmbedder {
+    priv handle: u64
+    priv n_embd: u64
+    priv pooling: i32
+}
+
+priv fn llama_err() -> QmdError needs { LlamaRaw } {
+    let msg = LlamaRaw.last_error().to_str() ?? "unknown llama error"
+    QmdError.Llama { message: msg }
+}
+
+/// Returns true if `model_uri` uses Qwen3-Embedding instruction formatting.
+pub fn is_qwen3_embedding_model(model_uri: str) -> bool {
+    let lower = to_ascii_lower(model_uri)
+    lower.contains("qwen") && lower.contains("embed")
+}
+
+/// Formats a search query for embedding, matching qmd 2.9.0 `formatQueryForEmbedding`.
+pub fn format_query_for_embedding(query: str, model_uri: str) -> str {
+    if model_uri.starts_with("remote-openai:") || model_uri.starts_with("http://") || model_uri.starts_with("https://") {
+        return query.clone()
+    }
+    if is_qwen3_embedding_model(model_uri) {
+        return "Instruct: Retrieve relevant documents for the given query\nQuery: $query"
+    }
+    "task: search result | query: $query"
+}
+
+/// Formats a document chunk for embedding, matching qmd 2.9.0 `formatDocForEmbedding`.
+pub fn format_doc_for_embedding(text: str, title: str, model_uri: str) -> str {
+    if model_uri.starts_with("remote-openai:") || model_uri.starts_with("http://") || model_uri.starts_with("https://") {
+        return if title.is_empty() { text.clone() } else { "$title\n$text" }
+    }
+    if is_qwen3_embedding_model(model_uri) {
+        return if title.is_empty() { text.clone() } else { "$title\n$text" }
+    }
+    let effective_title = if title.is_empty() { "none" } else { title }
+    "title: $effective_title | text: $text"
+}
+
+/// Initializes the `libllama` runtime (setting macOS Metal residency guard before `dlopen`).
+/// Pass `""` to auto-discover `libllama`.
+pub fn llama_init(explicit_lib: str) -> str needs { LlamaRaw } fails { QmdError } {
+    let rc: i32 = provide { std.mem.Arena } {
+        let clib = try { std.ffi.CStr.from_str(explicit_lib)? } catch {
+            std.Malformed { .. } => fail QmdError.InvalidInput { message: "lib path contains NUL byte" }
+        }
+        LlamaRaw.init(clib)
+    }
+    if rc != 0 {
+        fail llama_err()
+    }
+    LlamaRaw.lib_path().to_str() ?? ""
+}
+
+/// Shuts down the `libllama` backend cleanly once all embedders are closed.
+pub fn llama_shutdown() needs { LlamaRaw } {
+    LlamaRaw.shutdown()
+}
+
+/// Loads a GGUF embedding model from `model_path` (read-only).
+/// Pass `n_ctx = 2048` and `n_gpu_layers = 999` (full Metal offload; `-1` also means full offload).
+pub fn LlamaEmbedder.load(model_path: str, n_ctx: u32, n_gpu_layers: i32) -> LlamaEmbedder needs { LlamaRaw } fails { QmdError } {
+    let handle: u64 = 0
+    let rc: i32 = provide { std.mem.Arena } {
+        let cpath = try { std.ffi.CStr.from_str(model_path)? } catch {
+            std.Malformed { .. } => fail QmdError.InvalidInput { message: "model path contains NUL byte" }
+        }
+        LlamaRaw.embedder_load(cpath, n_ctx, n_gpu_layers, mut handle)
+    }
+    if rc != 0 || handle == 0 {
+        fail llama_err()
+    }
+    let dims = LlamaRaw.embedder_dims(handle)
+    if dims <= 0 {
+        LlamaRaw.embedder_free(handle)
+        fail QmdError.Llama { message: "invalid model n_embd_out ($dims)" }
+    }
+    let pooling = LlamaRaw.embedder_pooling(handle)
+    LlamaEmbedder {
+        handle,
+        n_embd: dims.to_u64(),
+        pooling,
+    }
+}
+
+/// Returns the output embedding dimension (`llama_model_n_embd_out`).
+pub fn LlamaEmbedder.dims(emb: LlamaEmbedder) -> u64 {
+    emb.n_embd
+}
+
+/// Returns the llama.cpp pooling type enum value (`1 = MEAN`, `2 = CLS`, `3 = LAST`, `4 = RANK`).
+pub fn LlamaEmbedder.pooling_type(emb: LlamaEmbedder) -> i32 {
+    emb.pooling
+}
+
+/// Computes the raw embedding vector for `text` (already formatted by the caller).
+pub fn LlamaEmbedder.embed_raw(emb: LlamaEmbedder, text: str) -> Vec<f32> needs { LlamaRaw } fails { QmdError } {
+    let out: Vec<f32> = Vec.with_capacity(emb.n_embd)
+    for _ in 0u64..emb.n_embd {
+        out.push(0.0)
+    }
+    let got = LlamaRaw.embedder_embed(emb.handle, text, mut out.view_of_mut())
+    if got <= 0 || got.to_u64() != emb.n_embd {
+        fail llama_err()
+    }
+    out
+}
+
+/// Formats `query` with qmd's prompt prefix for `model_uri` and computes its embedding vector.
+pub fn LlamaEmbedder.embed_query(emb: LlamaEmbedder, query: str, model_uri: str) -> Vec<f32> needs { LlamaRaw } fails { QmdError } {
+    let formatted = format_query_for_embedding(query, model_uri)
+    emb.embed_raw(formatted)?
+}
+
+/// Formats a document chunk with qmd's prompt prefix for `model_uri` and computes its embedding vector.
+pub fn LlamaEmbedder.embed_document(emb: LlamaEmbedder, text: str, title: str, model_uri: str) -> Vec<f32> needs { LlamaRaw } fails { QmdError } {
+    let formatted = format_doc_for_embedding(text, title, model_uri)
+    emb.embed_raw(formatted)?
+}
+
+/// Frees the llama.cpp context and model in strict dependency order.
+pub fn LlamaEmbedder.close(move emb: LlamaEmbedder) needs { LlamaRaw } {
+    let LlamaEmbedder { handle, n_embd: _, pooling: _ } = move emb
+    LlamaRaw.embedder_free(handle)
+}

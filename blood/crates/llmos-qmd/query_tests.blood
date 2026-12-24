@@ -1,0 +1,79 @@
+namespace llmos_qmd
+
+test "build_fts5_query matches qmd 2.9.0 syntax rules" {
+    assert build_fts5_query("zebrafish") == .Some("\"zebrafish\"*")
+    assert build_fts5_query("sqlite lock") == .Some("\"sqlite\"* AND \"lock\"*")
+    assert build_fts5_query("\"daily digest\"") == .Some("\"daily digest\"")
+    assert build_fts5_query("multi-agent memory") == .Some("\"multi agent\" AND \"memory\"*")
+    assert build_fts5_query("DEC-0054") == .Some("\"dec 0054\"")
+    assert build_fts5_query("src/lib/i18n.ts") == .Some("\"src lib i18n ts\"")
+    assert build_fts5_query("performance -sports") == .Some("\"performance\"* NOT \"sports\"*")
+    assert build_fts5_query("memory -multi-agent") == .Some("\"memory\"* NOT \"multi agent\"")
+    assert build_fts5_query("apply_secrets") == .Some("\"apply_secrets\"*")
+    assert build_fts5_query("-onlyneg") == .None
+    assert build_fts5_query("   ") == .None
+}
+
+test "format_query_for_embedding and format_doc_for_embedding match qmd 2.9.0" {
+    let gemma = "hf:ggml-org/embeddinggemma-2-GGUF/embeddinggemma-2-Q8_0.gguf"
+    assert format_query_for_embedding("how does digest work", gemma)
+        == "task: search result | query: how does digest work"
+    assert format_doc_for_embedding("hello", "My Note", gemma)
+        == "title: My Note | text: hello"
+    assert format_doc_for_embedding("hello", "", gemma)
+        == "title: none | text: hello"
+
+    let qwen = "hf:Qwen/Qwen3-Embedding-0.6B-GGUF/Qwen3-Embedding-0.6B-Q8_0.gguf"
+    assert format_query_for_embedding("how does digest work", qwen)
+        == "Instruct: Retrieve relevant documents for the given query\nQuery: how does digest work"
+    assert format_doc_for_embedding("hello", "My Note", qwen)
+        == "My Note\nhello"
+}
+
+test "bm25_to_score and round2 match qmd formula" {
+    let s10 = bm25_to_score(-10.0)
+    assert std.f64.abs(s10 - (10.0 / 11.0)) < 1e-12
+    assert round2(s10) == 0.91
+    assert bm25_to_score(0.0) == 0.0
+}
+
+test "extract_snippet finds best line and formats diff header" {
+    let body = "# Alpha\n\nIntro line.\nThe zebrafish tank needs a heater.\nClosing line."
+    let sn = extract_snippet(body, "zebrafish heater", 300, .None)
+    assert sn.line == 4
+    assert sn.snippet.starts_with("@@ -3,3 @@ (2 before, 0 after)\n")
+    assert sn.snippet.contains("zebrafish tank")
+}
+
+test "vector math normalization and cosine similarity" {
+    let v: Vec<f32> = [3.0, 4.0, 0.0]
+    assert std.f64.abs(l2_norm(v.view_of()) - 5.0) < 1e-6
+    assert l2_normalize_in_place(mut v.view_of_mut())
+    assert std.f64.abs(v[0].to_f64() - 0.6) < 1e-6
+    assert std.f64.abs(v[1].to_f64() - 0.8) < 1e-6
+    let other: Vec<f32> = [0.6, 0.8, 0.0]
+    assert std.f64.abs(cosine_similarity(v.view_of(), other.view_of()) - 1.0) < 1e-6
+    let ortho: Vec<f32> = [-0.8, 0.6, 0.0]
+    assert std.f64.abs(cosine_similarity(v.view_of(), ortho.view_of())) < 1e-6
+}
+
+test "rrf_fuse applies weights and top-rank bonuses" {
+    let l1: Vec<RrfItem> = [
+        RrfItem { file: "a.md", title: "A", score: 0.9 },
+        RrfItem { file: "b.md", title: "B", score: 0.7 },
+    ]
+    let l2: Vec<RrfItem> = [
+        RrfItem { file: "b.md", title: "B", score: 0.8 },
+        RrfItem { file: "c.md", title: "C", score: 0.6 },
+    ]
+    let lists: Vec<Vec<RrfItem>> = [move l1, move l2]
+    let weights: Vec<f64> = [2.0, 1.0]
+    let fused = rrf_fuse(lists.view_of(), weights.view_of(), 60.0)
+    assert fused.len() == 3
+    // a.md: 2/61 + 0.05 = 0.082787; b.md: 2/62 + 1/61 + 0.05 = 0.098651
+    assert fused[0].file == "b.md"
+    assert fused[1].file == "a.md"
+    assert fused[2].file == "c.md"
+    assert std.f64.abs(fused[0].score - (2.0 / 62.0 + 1.0 / 61.0 + 0.05)) < 1e-9
+    assert std.f64.abs(fused[1].score - (2.0 / 61.0 + 0.05)) < 1e-9
+}

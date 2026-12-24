@@ -1,0 +1,466 @@
+namespace llmos_frontmatter
+
+priv fn make_note(block: str, body: str) -> str {
+    "---\n$block---\n$body"
+}
+
+priv fn default_note(block: str) -> str {
+    make_note(block, "# Body\n")
+}
+
+// ============================================================================
+// Canonical Normalization Tests (from cli/test/frontmatter.test.ts)
+// ============================================================================
+
+test "canonical form sorts keys converts flow list quotes wikilink trims body" {
+    let input = make_note(
+        "updated: 2026-07-17\ntopics: [b, '[[A]]']\ncreated: '2026-07-16'\n",
+        "# T \t\n\n\n",
+    )
+    let expected = "---\ncreated: 2026-07-16\ntopics:\n  - b\n  - \"[[A]]\"\nupdated: 2026-07-17\n---\n\n# T\n"
+    let once = normalize(input)?
+    assert once == expected
+    let twice = normalize(once)?
+    assert twice == expected
+}
+
+test "literal block scalar survives byte for byte including trailing spaces" {
+    let input = default_note("updated: 2026-10-01\nmethod: |\n  first line  \n\n  third [[x]]\nb: y\n")
+    let out = normalize(input)?
+    let expected = "---\nb: y\nmethod: |\n  first line  \n\n  third [[x]]\nupdated: 2026-10-01\n---\n\n# Body\n"
+    assert out == expected
+    let parsed = parse(out)?
+    let .Some(m) = parsed.properties.get_view("method") else { assert false; return }
+    assert m == PropertyValue.Str("first line  \n\nthird [[x]]\n")
+}
+
+test "comments stay with their property when keys are sorted" {
+    let input = default_note("# about b\nb: x # inline\n# about a\na:\n  - one # first\n  - two\n# end\n")
+    let out = normalize(input)?
+    assert out == "---\n# about a\na:\n  - one # first\n  - two\n# about b\nb: x # inline\n# end\n---\n\n# Body\n"
+}
+
+test "nested maps keep their values and source layout" {
+    let input = default_note("source:\n  url: https://example.org\n  links: [\"[[A]]\", b]\ntopics: [claude]\n")
+    let out = normalize(input)?
+    assert out == "---\nsource:\n  url: https://example.org\n  links: [\"[[A]]\", b]\ntopics:\n  - claude\n---\n\n# Body\n"
+    let parsed = parse(out)?
+    let expected_src = PropertyValue.Map([
+        PropertyEntry { key: "url", value: .Str("https://example.org") }
+        PropertyEntry { key: "links", value: .List([.Str("[[A]]"), .Str("b")]) }
+    ])
+    let .Some(src) = parsed.properties.get_view("source") else { assert false; return }
+    assert PropertyValue.deep_eq(src, expected_src)
+}
+
+test "copied properties lose trailing spaces outside block scalars" {
+    let out = normalize(default_note("n:   \n  k: v   \n"))?
+    assert out == "---\nn:\n  k: v\n---\n\n# Body\n"
+}
+
+test "body lines keep CommonMark hard line breaks and trim other Python whitespace" {
+    let input = make_note(
+        "a: x\n",
+        "two  \nthree   \none \ntab\t\ntab then two\t  \ntwo then tab  \t\nnbsp\u{00a0}\n   \nback\\\ncrlf  \r\nend  \n",
+    )
+    let once = normalize(input)?
+    let expected = "---\na: x\n---\n\ntwo  \nthree   \none\ntab\ntab then two  \ntwo then tab\nnbsp\n\nback\\\ncrlf  \nend  \n"
+    assert once == expected
+    assert normalize(once)? == once
+}
+
+// ============================================================================
+// Rejection & Error Classification Tests
+// ============================================================================
+
+test "invalid and unsupported blocks are rejected with exact categories" {
+    let dup = try normalize(default_note("a: x\na: y\n"))
+    assert dup is .Err(.InvalidYaml { line: 2, column: 1, .. })
+
+    let not_map = try normalize(default_note("- a\n- b\n"))
+    assert not_map is .Err(.Unsupported { .. })
+
+    let empty_item = try normalize(default_note("a:\n  -\n  - x\n"))
+    assert empty_item is .Err(.Unsupported { .. })
+
+    let no_fm = try normalize("# Title\n")
+    assert no_fm is .Err(.Missing { .. })
+
+    let unclosed = try normalize("---\na: b\n")
+    assert unclosed is .Err(.Missing { .. })
+
+    let alias_reorder = try normalize(default_note("z: &x one\na: *x\n"))
+    assert alias_reorder is .Err(.Unsupported { .. })
+
+    let broken_colon = try normalize("---\ncreated: 2026-07-01\ndescription: Rule: quote values with colons\n---\n# T\n")
+    assert broken_colon is .Err(.InvalidYaml { line: 2, column: 14, .. })
+}
+
+test "edge vault frontmatter shapes match contract snapshots" {
+    assert normalize("---\n\n---\n\n# Empty block\n")? == "---\n---\n\n# Empty block\n"
+    assert normalize("---\n---\n# Never closed\n")? == "---\n---\n\n# Never closed\n"
+    assert normalize("---\n---\nstatus: draft\n---\n# Double marker\n")? == "---\n---\n\nstatus: draft\n---\n# Double marker\n"
+    assert (try normalize("\u{feff}---\ncreated: 2026-07-01\n---\n\n# BOM\n")) is .Err(.Missing { .. })
+    assert normalize(default_note("a:\tb\n"))? == "---\na: b\n---\n\n# Body\n"
+    assert normalize(default_note("flag: \"true\"\n"))? == "---\nflag: \"true\"\n---\n\n# Body\n"
+    assert normalize(default_note("project: [[X]]\n"))? == "---\nproject: [[X]]\n---\n\n# Body\n"
+    assert normalize(default_note("a: \"x\\ny\"\n"))? == "---\na: \"x\\ny\"\n---\n\n# Body\n"
+    assert normalize(default_note("\"null\": y\na: x\n"))? == "---\na: x\n\"null\": y\n---\n\n# Body\n"
+    assert normalize(default_note("z: >-\n  a long\n  paragraph\ntopics:\n  - gardening\n"))? == "---\ntopics:\n  - gardening\nz: >-\n  a long\n  paragraph\n---\n\n# Body\n"
+    assert normalize(default_note("title: one\n  two\n"))? == "---\ntitle: one two\n---\n\n# Body\n"
+    assert normalize(default_note("tags:\n- top\n"))? == "---\ntags:\n  - top\n---\n\n# Body\n"
+    assert (try normalize(default_note("a: [x]\n  - y\n"))) is .Err(.InvalidYaml { line: 2, column: 1, .. })
+    assert (try normalize(default_note("a: x\u{2028}b: y\n"))) is .Err(.InvalidYaml { line: 1, column: 4, .. })
+}
+
+// ============================================================================
+// Property Mutation & Serialization Tests
+// ============================================================================
+
+test "stamping keeps comments and block scalars elsewhere" {
+    let fm = Frontmatter.parse(default_note("created: 2026-01-01\nmethod: |\n  kept\n# who\ntopics: [claude]\nupdated: 2026-01-02\n"))?
+    fm.set_scalar("updated", "2026-10-07")?
+    fm.append_unique("topics", "codex")?
+    assert fm.to_string()? == "---\ncreated: 2026-01-01\nmethod: |\n  kept\n# who\ntopics:\n  - claude\n  - codex\nupdated: 2026-10-07\n---\n\n# Body\n"
+}
+
+test "append_unique deduplicates and created is immutable" {
+    let fm = Frontmatter.parse(default_note("topics: claude\ncreated: 2026-01-01\n"))?
+    fm.append_unique("topics", "claude")?
+    fm.append_unique("topics", "codex")?
+    let props = fm.properties()?
+    let .Some(topics) = props.get_view("topics") else { assert false; return }
+    assert PropertyValue.deep_eq(topics, .List([.Str("claude"), .Str("codex")]))
+    assert (try fm.set_scalar("created", "2026-10-07")) is .Err(.Immutable { .. })
+    assert (try fm.delete("created")) is .Err(.Immutable { .. })
+    let props2 = fm.properties()?
+    let .Some(created) = props2.get_view("created") else { assert false; return }
+    assert created == PropertyValue.Str("2026-01-01")
+}
+
+test "setting an anchored property is refused" {
+    let fm = Frontmatter.parse(default_note("a: &d 2026-01-01\ncreated: *d\n"))?
+    assert (try fm.set_scalar("a", "x")) is .Err(.Unsupported { .. })
+}
+
+test "comments on removed or replaced values move above a property" {
+    let removed = Frontmatter.parse(default_note("# header\na: x # why\nb: y\n"))?
+    assert removed.delete("a")?
+    assert removed.to_string()? == "---\n# header\n# why\nb: y\n---\n\n# Body\n"
+
+    let replaced = Frontmatter.parse(default_note("topics: claude # first\n"))?
+    replaced.append_unique("topics", "codex")?
+    assert replaced.to_string()? == "---\n# first\ntopics:\n  - claude\n  - codex\n---\n\n# Body\n"
+}
+
+test "set_in_map inserts new key first and preserves flow siblings" {
+    let fm = Frontmatter.parse(default_note("source:\n  url: https://a.com\n  links: [\"[[A]]\", b]\n"))?
+    fm.set_in_map("source", "title", "Hello: World")?
+    assert fm.to_string()? == "---\nsource:\n  title: \"Hello: World\"\n  url: https://a.com\n  links: [\"[[A]]\", b]\n---\n\n# Body\n"
+}
+
+test "serialize writes canonical form and rejects empty list items" {
+    let bad = Properties.from_entries([
+        PropertyEntry { key: "a", value: .List([.Str("x"), .Str("")]) }
+    ])
+    assert (try serialize(bad, "")) is .Err(.Unsupported { .. })
+
+    let good = Properties.from_entries([
+        PropertyEntry { key: "topics", value: .List([.Str("[[A]]")]) }
+        PropertyEntry { key: "status", value: .Str("active") }
+        PropertyEntry { key: "none", value: .List([]) }
+    ])
+    assert serialize(good, "# T\n")? == "---\nnone: []\nstatus: active\ntopics:\n  - \"[[A]]\"\n---\n\n# T\n"
+}
+
+test "code point key ordering puts BMP U+FF00 before astral U+1D518" {
+    let props = Properties.from_entries([
+        PropertyEntry { key: "\u{1d518}", value: .Str("astral") }
+        PropertyEntry { key: "\u{ff00}", value: .Str("bmp") }
+        PropertyEntry { key: "a", value: .Str("ascii") }
+    ])
+    let out = serialize(props, "# B\n")?
+    assert out == "---\na: ascii\n\u{ff00}: bmp\n\u{1d518}: astral\n---\n\n# B\n"
+}
+
+test "multiline scalars with single newline or trailing space-only lines match TS byte for byte" {
+    let fm1 = Frontmatter.parse("---\na: old\n---\nBody\n")?
+    fm1.set_scalar("a", "\n")?
+    assert fm1.to_string()? == "---\na: |+\n  \n---\n\nBody\n"
+    assert parse(fm1.to_string()?)?.properties.get_cloned("a") == .Some(.Str("\n"))
+
+    let fm2 = Frontmatter.parse("---\na: old\n---\nBody\n")?
+    fm2.set_scalar("a", "hello\n  \n")?
+    assert fm2.to_string()? == "---\na: |+\n  hello\n    \n---\n\nBody\n"
+    assert parse(fm2.to_string()?)?.properties.get_cloned("a") == .Some(.Str("hello\n  \n"))
+
+    let fm3 = Frontmatter.parse("---\na: old\n---\nBody\n")?
+    fm3.set_scalar("a", "hello\n  ")?
+    assert fm3.to_string()? == "---\na: \"hello\\n  \"\n---\n\nBody\n"
+    assert parse(fm3.to_string()?)?.properties.get_cloned("a") == .Some(.Str("hello\n  "))
+
+    let fm4 = Frontmatter.parse("---\na: old\n---\nBody\n")?
+    fm4.set_scalar("a", " \n ")?
+    assert fm4.to_string()? == "---\na: \"\\ \\n \"\n---\n\nBody\n"
+    assert parse(fm4.to_string()?)?.properties.get_cloned("a") == .Some(.Str(" \n "))
+
+    let fm5 = Frontmatter.parse("---\na: old\n---\nBody\n")?
+    fm5.set_scalar("a", "hello\n\n  \n")?
+    assert fm5.to_string()? == "---\na: |+\n  hello\n\n    \n---\n\nBody\n"
+
+    let fm6 = Frontmatter.parse("---\na: old\n---\nBody\n")?
+    fm6.set_scalar("a", "\nhello")?
+    assert fm6.to_string()? == "---\na: |-\n  \n  hello\n---\n\nBody\n"
+
+    let fm7 = Frontmatter.parse("---\na: old\n---\nBody\n")?
+    fm7.set_scalar("a", "a\n\t\n")?
+    assert fm7.to_string()? == "---\na: |+\n  a\n  \t\n---\n\nBody\n"
+
+    let fm8 = Frontmatter.parse("---\na: old\n---\nBody\n")?
+    fm8.set_scalar("a", "\t\n")?
+    assert fm8.to_string()? == "---\na: |+\n  \t\n---\n\nBody\n"
+}
+
+test "read_lenient handles missing invalid and valid blocks" {
+    let m = read_lenient("# Plain\n")
+    assert m.properties.is_empty()
+    assert m.body == "# Plain\n"
+    assert m.error is .Some(.Missing { .. })
+
+    let bad = read_lenient("---\na: x\na: y\n---\n\n# After\n")
+    assert bad.properties.is_empty()
+    assert bad.body == "# After\n"
+    assert bad.error is .Some(.InvalidYaml { .. })
+
+    let ok = read_lenient("---\na: 1\n---\n\n# Good\n")
+    assert ok.error.is_none()
+    assert ok.body == "# Good\n"
+    assert ok.properties.len() == 1
+}
+
+// ============================================================================
+// std.Tape Property & Fuzz Tests (`blood test --fuzz 30s`)
+// ============================================================================
+
+priv fn draw_key(mut t: std.Tape) -> str {
+    let choices: Vec<str> = [
+        "a", "b", "c", "status", "topics", "updated", "source", "note",
+        "key with space", "caf\u{00e9}", "\u{ff00}k", "\u{1d518}k", "true", "null", "123",
+    ]
+    if t.bool() {
+        choices[t.pick(choices.len())].clone()
+    } else {
+        let raw = t.ascii(10)
+        if raw.is_empty() { "k" } else { raw }
+    }
+}
+
+priv fn draw_scalar_str(mut t: std.Tape) -> str {
+    let choices: Vec<str> = [
+        "", "word", "42", "3.50", "true", "false", "null", "~", "yes", "no", "on", "off",
+        "0x1f", "0o77", "0b101", ".inf", "-.Inf", ".nan", "1:23:45",
+        "[[Some Note]]", "[[A|B]] and text", "x: y", "x #y", "- x", "-", "end:",
+        "  leading", "trailing  ", "`code`", "@at", "a, b", "say \"hi\" \\ there",
+        "it's fine", "caf\u{00e9} \u{1f600}", "2026-07-17",
+        "\n", "hello\n  \n", "hello\n  ", " \n ", "\n ", "  \n  ", "hello\n ",
+        "line1\nline2", "line1\nline2\n", "  lead\nline2", "  lead\nline2\n",
+        "\nhello", "\n\nhello\n", "hello\n\n  \n", "\t\n", "a\n\t\n", "a\n\t",
+        "tab\there", "hi\u{0000}there", "a\r\nb", "...\nfoo", "%YAML\nfoo",
+    ]
+    if t.pick(4) < 3 {
+        choices[t.pick(choices.len())].clone()
+    } else {
+        t.utf8(16)
+    }
+}
+
+/// True when `s` hits the known TS `yamlLines` trailing-newline strip refusal
+/// (block-emittable multiline string ending in `\n\n` or leading spaces+`\n` with no other content).
+priv fn is_ts_yaml_lines_refused_multiline(s: str) -> bool {
+    if !s.contains("\n") || has_non_printable_for_block(s) || ends_with_newline_then_hspace(s) {
+        return false
+    }
+    if s.ends_with("\n\n") {
+        return true
+    }
+    if s.ends_with("\n") && s.len() > 1 {
+        let has_non_ws = for i in 0..(s.len() - 1) {
+            let c = s.byte(i)
+            if c != ' ' && c != '\t' && c != '\n' {
+                break true
+            }
+        } else { false }
+        if !has_non_ws {
+            // `\t\n` succeeds (tab starts content), whereas leading space(s) before `\n` (e.g. ` \n`, ` \t\n`) is refused.
+            return s.byte(0) == ' ' || s.byte(0) == '\n'
+        }
+    }
+    false
+}
+
+priv fn draw_body(mut t: std.Tape) -> str {
+    let choices: Vec<str> = [
+        "", "# Body\n", "\n\n# Lead\n\nline  \nthree   \none \ntab\t\n",
+        "a\r\nb  \r\nc\u{2028}d\u{000c}e\u{001c}f\u{00a0}\n",
+        "   \n\t\n", "tab then two\t  \ntwo then tab  \t\n",
+    ]
+    if t.bool() {
+        choices[t.pick(choices.len())].clone()
+    } else {
+        t.utf8(24)
+    }
+}
+
+test "fuzz arbitrary utf8 never traps and preserves invariants" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw = if t.bool() {
+        let block = t.utf8(64)
+        let body = draw_body(mut t)
+        "---\n$block\n---\n$body"
+    } else {
+        t.utf8(80)
+    }
+    let lenient = read_lenient(raw)
+    let parsed_res = try parse(raw)
+    assert lenient.error.is_none() == parsed_res.is_ok()
+    if parsed_res is .Ok(parsed) {
+        assert Properties.deep_eq(parsed.properties, lenient.properties)
+        assert parsed.body == lenient.body
+    }
+    match (try normalize(raw)) {
+        .Ok(once) => {
+            let twice = normalize(once)?
+            assert twice == once
+            let before = parse(raw)?
+            let after = parse(once)?
+            assert Properties.deep_eq(before.properties, after.properties)
+        }
+        .Err(_) => ()
+    }
+}
+
+priv fn draw_serializable_scalar(mut t: std.Tape) -> str {
+    let s = draw_scalar_str(mut t)
+    if is_ts_yaml_lines_refused_multiline(s) {
+        "hello\n  \n"
+    } else {
+        s
+    }
+}
+
+test "fuzz serialize roundtrip and idempotence" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let count = t.uint_span(0, 6)
+    let entries: Vec<PropertyEntry> = []
+    let used: Set<str> = Set.new()
+    for _ in 0..count {
+        let k = draw_key(mut t)
+        if used.contains(k) {
+            continue
+        }
+        let _ = used.insert(k.clone())
+        let kind_pick = t.pick(3)
+        let val = if kind_pick == 0 {
+            PropertyValue.Str(draw_serializable_scalar(mut t))
+        } else if kind_pick == 1 {
+            let n = t.uint_span(0, 4)
+            let items: Vec<PropertyValue> = []
+            for _ in 0..n {
+                let s = draw_serializable_scalar(mut t)
+                if !s.is_empty() {
+                    items.push(.Str(move s))
+                }
+            }
+            PropertyValue.List(move items)
+        } else {
+            let n = t.uint_span(0, 3)
+            let sub: Vec<PropertyEntry> = []
+            let sub_used: Set<str> = Set.new()
+            for _ in 0..n {
+                let sk = draw_key(mut t)
+                if !sub_used.contains(sk) {
+                    let _ = sub_used.insert(sk.clone())
+                    sub.push(PropertyEntry { key: move sk, value: .Str(draw_serializable_scalar(mut t)) })
+                }
+            }
+            PropertyValue.Map(move sub)
+        }
+        entries.push(PropertyEntry { key: move k, value: move val })
+    }
+    let props = Properties.from_entries(move entries)
+    let body = draw_body(mut t)
+    let out = serialize(props, body)?
+    let reread = parse(out)?
+    assert Properties.deep_eq(reread.properties, props)
+    assert normalize(out)? == out
+}
+
+test "fuzz structured yaml normalize and mutate invariants" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let keys: Vec<str> = ["a", "b", "created", "topics", "source", "updated", "\"null\"", "'true'"]
+    let vals: Vec<str> = [
+        "word", "42", "true", "null", "\"[[Link]]\"", "[]", "[x, '[[Y]]']",
+        "{k: v}", "|\n  line1  \n  line2\n", ">-\n  fold1\n  fold2\n",
+        "\n  - one\n  - two # c", "val # inline", "", "\"\"", "multi\n  line",
+    ]
+    let comments: Vec<str> = ["", "# c1\n", "# c1\n# c2\n", "# before\n\n", "#\n"]
+    let b = std.text.Builder.new()
+    b.push_str(comments[t.pick(comments.len())])
+    let n = t.uint_span(1, 5)
+    let seen: Set<str> = Set.new()
+    for _ in 0..n {
+        let k = keys[t.pick(keys.len())]
+        if seen.contains(k) {
+            continue
+        }
+        let _ = seen.insert(k.clone())
+        if t.bool() {
+            b.push_str(comments[t.pick(comments.len())])
+        }
+        let v = vals[t.pick(vals.len())]
+        b.push_str(k)
+        b.push_str(": ")
+        b.push_str(v)
+        if !v.ends_with("\n") {
+            b.push_byte('\n')
+        }
+    }
+    if t.bool() {
+        b.push_str("# eof\n")
+    }
+    let text = make_note(b.finish(), draw_body(mut t))
+    let lenient = read_lenient(text)
+    let norm_res = try normalize(text)
+    assert lenient.error.is_none() || norm_res.is_err()
+
+    // Normalization idempotence + value preservation
+    if norm_res is .Ok(once) {
+        assert normalize(once)? == once
+        assert Properties.deep_eq(parse(text)?.properties, parse(once)?.properties)
+    }
+
+    // Mutation invariants
+    if (try Frontmatter.parse(text)) is .Ok(fm) {
+        // created is always immutable
+        assert (try fm.set_scalar("created", "2099-01-01")) is .Err(.Immutable { .. })
+        assert (try fm.delete("created")) is .Err(.Immutable { .. })
+        let op = t.pick(4)
+        if op == 0 {
+            let r = try fm.set_scalar("updated", "2026-12-24")
+            assert r is .Ok(_) | .Err(.Unsupported { .. })
+        } else if op == 1 {
+            let r = try fm.append_unique("topics", "blood")
+            assert r is .Ok(_) | .Err(.Unsupported { .. })
+        } else if op == 2 {
+            let r = try fm.set_in_map("meta", "lang", "blood")
+            assert r is .Ok(_) | .Err(.Unsupported { .. })
+        } else {
+            let r = try fm.delete("b")
+            assert r is .Ok(_) | .Err(.Unsupported { .. })
+        }
+        if (try fm.to_string()) is .Ok(mutated) {
+            assert normalize(mutated)? == mutated
+            assert Properties.deep_eq(parse(mutated)?.properties, fm.properties()?)
+        }
+    }
+}

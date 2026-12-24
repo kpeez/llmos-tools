@@ -1,0 +1,2103 @@
+namespace llmos_shell;
+
+pub const MAX_PARSE_DEPTH: u64 = 48
+
+pub struct ShellScript {
+    pub statements: Vec<ShellStatement>,
+}
+
+pub struct ShellStatement {
+    pub and_or: Vec<ShellPipeline>,
+}
+
+pub struct ShellPipeline {
+    pub commands: Vec<ShellCommand>,
+}
+
+pub struct ShellWord {
+    pub value: str,
+    pub quoted: bool,
+    pub scripts: Vec<ShellScript>,
+}
+
+pub struct ShellRedirect {
+    pub op: str,
+    pub target: Option<ShellWord>,
+    pub heredoc_body: Option<str>,
+    pub heredoc_scripts: Vec<ShellScript>,
+}
+
+pub struct ShellSimple {
+    pub name: Option<ShellWord>,
+    pub prefix_words: Vec<ShellWord>,
+    pub prefix_redirects: Vec<ShellRedirect>,
+    pub suffix_words: Vec<ShellWord>,
+    pub suffix_assigns: Vec<ShellWord>,
+    pub suffix_redirects: Vec<ShellRedirect>,
+}
+
+pub enum ShellCommand {
+    Simple(ShellSimple),
+    Group { body: Vec<ShellStatement>, redirects: Vec<ShellRedirect> },
+    If {
+        clauses: Vec<Vec<ShellStatement>>,
+        bodies: Vec<Vec<ShellStatement>>,
+        else_body: Vec<ShellStatement>,
+        redirects: Vec<ShellRedirect>,
+    },
+    While {
+        clause: Vec<ShellStatement>,
+        body: Vec<ShellStatement>,
+        redirects: Vec<ShellRedirect>,
+    },
+    For {
+        wordlist: Vec<ShellWord>,
+        body: Vec<ShellStatement>,
+        redirects: Vec<ShellRedirect>,
+    },
+    Case {
+        word: ShellWord,
+        patterns: Vec<ShellWord>,
+        bodies: Vec<Vec<ShellStatement>>,
+        redirects: Vec<ShellRedirect>,
+    },
+    Test {
+        words: Vec<ShellWord>,
+        redirects: Vec<ShellRedirect>,
+    },
+    Arith {
+        redirects: Vec<ShellRedirect>,
+    },
+}
+
+priv struct PendingHeredoc {
+    delim: str,
+    strip_tabs: bool,
+    quoted: bool,
+    body_text: str,
+    body_scripts: Vec<ShellScript>,
+    resolved: bool,
+}
+
+@derive(std.Eq, Copy)
+priv enum TokKind {
+    Eof,
+    Newline,
+    Semi,
+    Amp,
+    Pipe,
+    PipeAmp,
+    AndIf,
+    OrIf,
+    LParen,
+    RParen,
+    DSemi,
+    SemiAmp,
+    DSemiAmp,
+    Redir,
+    Word,
+}
+
+priv struct Token {
+    kind: TokKind,
+    text: str,
+    word: Option<ShellWord>,
+    /// True if this token was immediately adjacent (no whitespace) to the following redirect op.
+    io_number: bool,
+}
+
+priv struct Parser {
+    src: str,
+    pos: u64,
+    depth: u64,
+    heredocs: Vec<PendingHeredoc>,
+    peeked: Option<Token>,
+}
+
+priv fn is_hspace(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+}
+
+priv fn is_ident_char(b: u8) -> bool {
+    is_ident_start(b) || is_digit(b)
+}
+
+priv fn is_meta_byte(b: u8) -> bool {
+    b == 32 || b == 9 || b == 13 || b == 10 || b == 59 || b == 38 || b == 124 || b == 40 || b == 41 || b == 60 || b == 62
+}
+
+priv fn is_decl_cmd(name: str) -> bool {
+    name == "export" || name == "declare" || name == "local" || name == "readonly" || name == "typeset"
+}
+
+/// Whether raw unquoted prefix of `raw` looks like `NAME=`, `NAME+=`, or `NAME[...]=`.
+priv fn is_assignment_raw(raw: str) -> bool {
+    let n = raw.len()
+    if n < 2 || !is_ident_start(raw.byte(0)) {
+        return false
+    }
+    let i: u64 = 1
+    while i < n && is_ident_char(raw.byte(i)) {
+        i += 1
+    }
+    if i < n && raw.byte(i) == 91 {
+        // Optional [index]
+        i += 1
+        let depth: u64 = 1
+        while i < n && depth > 0 {
+            let b = raw.byte(i)
+            if b == 92 && i + 1 < n {
+                i += 2
+                continue
+            }
+            if b == 91 {
+                depth += 1
+            } else if b == 93 {
+                depth -= 1
+            }
+            i += 1
+        }
+        if depth != 0 {
+            return false
+        }
+    }
+    if i < n && raw.byte(i) == 43 {
+        i += 1
+    }
+    i < n && raw.byte(i) == 61
+}
+
+priv fn is_all_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        if !is_digit(s.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn hex_val(b: u8) -> Option<u32> {
+    if b >= 48 && b <= 57 {
+        return .Some((b - 48).to_u32())
+    }
+    if b >= 65 && b <= 70 {
+        return .Some((b - 55).to_u32())
+    }
+    if b >= 97 && b <= 102 {
+        return .Some((b - 87).to_u32())
+    }
+    .None
+}
+
+priv fn push_codepoint(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 128 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        out.push_byte((192 | (cp >> 6)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    } else if cp < 65536 {
+        if cp >= 55296 && cp <= 57343 {
+            // Surrogate -> U+FFFD
+            out.push_byte(239)
+            out.push_byte(191)
+            out.push_byte(189)
+        } else {
+            out.push_byte((224 | (cp >> 12)).to_u8())
+            out.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+            out.push_byte((128 | (cp & 63)).to_u8())
+        }
+    } else if cp <= 1114111 {
+        out.push_byte((240 | (cp >> 18)).to_u8())
+        out.push_byte((128 | ((cp >> 12) & 63)).to_u8())
+        out.push_byte((128 | ((cp >> 6) & 63)).to_u8())
+        out.push_byte((128 | (cp & 63)).to_u8())
+    }
+}
+
+priv fn empty_word() -> ShellWord {
+    ShellWord { value: "", quoted: false, scripts: [] }
+}
+
+priv fn skip_line_cont(src: str, start: u64) -> u64 {
+    let pos = start
+    let n = src.len()
+    while pos + 1 < n && src.byte(pos) == 92 && src.byte(pos + 1) == 10 {
+        pos += 2
+    }
+    pos
+}
+
+/// Skip whitespace, line continuations, and `#` comments (stopping before `\n`).
+priv fn skip_hspace_and_comments(mut p: Parser) {
+    let n = p.src.len()
+    loop {
+        while p.pos < n && is_hspace(p.src.byte(p.pos)) {
+            p.pos += 1
+        }
+        if p.pos + 1 < n && p.src.byte(p.pos) == 92 && p.src.byte(p.pos + 1) == 10 {
+            p.pos += 2
+            continue
+        }
+        if p.pos < n && p.src.byte(p.pos) == 35 {
+            while p.pos < n && p.src.byte(p.pos) != 10 {
+                p.pos += 1
+            }
+        }
+        break
+    }
+}
+
+/// Read all queued heredoc bodies starting at current `p.pos` (just after `\n`).
+priv fn read_pending_heredocs(mut p: Parser) {
+    let hcount = p.heredocs.len()
+    if hcount == 0 {
+        return
+    }
+    let n = p.src.len()
+    for idx in 0..hcount {
+        if p.heredocs[idx].resolved {
+            continue
+        }
+        let delim = p.heredocs[idx].delim.clone()
+        let strip_tabs = p.heredocs[idx].strip_tabs
+        let quoted = p.heredocs[idx].quoted
+        let body = std.bytes.Bytes.new()
+
+        while p.pos < n {
+            let line_start = p.pos
+            while p.pos < n && p.src.byte(p.pos) != 10 {
+                p.pos += 1
+            }
+            let line_end = p.pos
+            let has_nl = p.pos < n && p.src.byte(p.pos) == 10
+            if has_nl {
+                p.pos += 1
+            }
+            let content_start = line_start
+            if strip_tabs {
+                while content_start < line_end && p.src.byte(content_start) == 9 {
+                    content_start += 1
+                }
+            }
+            let line_view: view str = p.src[content_start..line_end]
+            if line_view == delim {
+                break
+            }
+            body.push_str(line_view)
+            if has_nl {
+                body.push_byte(10)
+            }
+        }
+
+        let body_text = body.to_str() ?? ""
+        let scripts: Vec<ShellScript> = []
+        if !quoted && p.depth < MAX_PARSE_DEPTH {
+            scan_heredoc_expansions(body_text, p.depth + 1, mut scripts)
+        }
+        p.heredocs[idx].body_text = move body_text
+        p.heredocs[idx].body_scripts = move scripts
+        p.heredocs[idx].resolved = true
+    }
+}
+
+/// Scan an unquoted heredoc body for `$(...)`, `` `...` ``, and `${...}`.
+priv fn scan_heredoc_expansions(body: str, depth: u64, mut scripts: Vec<ShellScript>) {
+    if depth >= MAX_PARSE_DEPTH {
+        return
+    }
+    let n = body.len()
+    let i: u64 = 0
+    while i < n {
+        let b = body.byte(i)
+        if b == 92 {
+            // Backslash escapes $, `, \, newline in unquoted heredoc
+            if i + 1 < n {
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if b == 96 {
+            let (end_pos, inner) = scan_backtick(body, i, false)
+            if depth < MAX_PARSE_DEPTH {
+                scripts.push(parse_script_depth(inner, depth + 1))
+            }
+            i = end_pos
+            continue
+        }
+        if b == 36 && i + 1 < n {
+            let after_cont = skip_line_cont(body, i + 1)
+            if after_cont < n && body.byte(after_cont) == 40 {
+                if after_cont + 1 < n && body.byte(after_cont + 1) == 40 {
+                    // $(( ... ))
+                    let end_pos = scan_arith_parens(body, after_cont + 2)
+                    i = end_pos
+                    continue
+                }
+                let (end_pos, inner) = scan_cmd_subst(body, after_cont + 1)
+                if depth < MAX_PARSE_DEPTH {
+                    scripts.push(parse_script_depth(inner, depth + 1))
+                }
+                i = end_pos
+                continue
+            }
+            if i + 1 < n && body.byte(i + 1) == 123 {
+                let end_pos = scan_param_expansion(body, i + 2, depth, mut scripts)
+                i = end_pos
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+/// Scan `$( ... )` starting just after `(`. Returns `(pos_after_rparen, inner_text)`.
+/// Respects quotes, comments, nested parens, `case ... in pat) ... esac`, backticks, `${...}`.
+priv fn scan_cmd_subst(src: str, start: u64) -> (u64, str) {
+    let n = src.len()
+    let i = start
+    let paren_depth: u64 = 1
+    let in_case_depth: u64 = 0
+    let case_expect_in = false
+    let case_in_pattern = false
+    let word_start = true
+
+    while i < n && paren_depth > 0 {
+        let b = src.byte(i)
+        if b == 92 {
+            if i + 1 < n {
+                i += 2
+            } else {
+                i += 1
+            }
+            word_start = false
+            continue
+        }
+        if b == 39 {
+            // Single quote
+            i += 1
+            while i < n && src.byte(i) != 39 {
+                i += 1
+            }
+            if i < n {
+                i += 1
+            }
+            word_start = false
+            continue
+        }
+        if b == 34 {
+            // Double quote
+            i = skip_double_quote_raw(src, i)
+            word_start = false
+            continue
+        }
+        if b == 96 {
+            let (end_bt, _) = scan_backtick(src, i, false)
+            i = end_bt
+            word_start = false
+            continue
+        }
+        if b == 35 && word_start {
+            // Comment until newline
+            while i < n && src.byte(i) != 10 {
+                i += 1
+            }
+            continue
+        }
+        if b == 36 && i + 1 < n {
+            let nb = src.byte(i + 1)
+            if nb == 39 {
+                // $'...'
+                i = skip_ansi_c_raw(src, i)
+                word_start = false
+                continue
+            }
+            if nb == 34 {
+                i = skip_double_quote_raw(src, i + 1)
+                word_start = false
+                continue
+            }
+            if nb == 123 {
+                // ${...}
+                let dummy: Vec<ShellScript> = []
+                i = scan_param_expansion(src, i + 2, MAX_PARSE_DEPTH, mut dummy)
+                word_start = false
+                continue
+            }
+            if nb == 40 {
+                if i + 2 < n && src.byte(i + 2) == 40 {
+                    i = scan_arith_parens(src, i + 3)
+                    word_start = false
+                    continue
+                }
+                paren_depth += 1
+                i += 2
+                word_start = true
+                continue
+            }
+        }
+        if b == 40 {
+            paren_depth += 1
+            i += 1
+            word_start = true
+            continue
+        }
+        if b == 41 {
+            if in_case_depth > 0 && case_in_pattern && paren_depth == 1 {
+                case_in_pattern = false
+                i += 1
+                word_start = true
+                continue
+            }
+            paren_depth -= 1
+            if paren_depth == 0 {
+                let inner: view str = src[start..i]
+                return (i + 1, inner.to_owned())
+            }
+            i += 1
+            word_start = true
+            continue
+        }
+        if b == 59 && i + 1 < n && src.byte(i + 1) == 59 {
+            // ;; inside case starts next pattern
+            if in_case_depth > 0 {
+                case_in_pattern = true
+            }
+            i += 2
+            word_start = true
+            continue
+        }
+        if is_meta_byte(b) {
+            i += 1
+            word_start = true
+            continue
+        }
+        if word_start && is_ident_start(b) {
+            let ws = i
+            while i < n && is_ident_char(src.byte(i)) {
+                i += 1
+            }
+            let at_end = i >= n || is_meta_byte(src.byte(i))
+            if at_end {
+                let w: view str = src[ws..i]
+                if w == "case" {
+                    in_case_depth += 1
+                    case_expect_in = true
+                } else if w == "in" && case_expect_in {
+                    case_expect_in = false
+                    case_in_pattern = true
+                } else if w == "esac" && in_case_depth > 0 {
+                    in_case_depth -= 1
+                    case_in_pattern = false
+                    case_expect_in = false
+                }
+            }
+            word_start = false
+            continue
+        }
+        i += 1
+        word_start = false
+    }
+
+    // Unclosed $( ... : tolerant recovery returns everything up to EOF.
+    let inner: view str = src[start..n]
+    (n, inner.to_owned())
+}
+
+priv fn skip_ansi_c_raw(src: str, dollar_pos: u64) -> u64 {
+    let n = src.len()
+    let i = dollar_pos + 2
+    while i < n {
+        let b = src.byte(i)
+        if b == 92 && i + 1 < n {
+            i += 2
+            continue
+        }
+        if b == 39 {
+            return i + 1
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn skip_double_quote_raw(src: str, quote_pos: u64) -> u64 {
+    let n = src.len()
+    let i = quote_pos + 1
+    while i < n {
+        let b = src.byte(i)
+        if b == 92 {
+            if i + 1 < n {
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if b == 34 {
+            return i + 1
+        }
+        if b == 96 {
+            let (end_bt, _) = scan_backtick(src, i, true)
+            i = end_bt
+            continue
+        }
+        if b == 36 && i + 1 < n {
+            let nb = src.byte(i + 1)
+            if nb == 40 {
+                if i + 2 < n && src.byte(i + 2) == 40 {
+                    i = scan_arith_parens(src, i + 3)
+                    continue
+                }
+                let (end_cs, _) = scan_cmd_subst(src, i + 2)
+                i = end_cs
+                continue
+            }
+            if nb == 123 {
+                let dummy: Vec<ShellScript> = []
+                i = scan_param_expansion(src, i + 2, MAX_PARSE_DEPTH, mut dummy)
+                continue
+            }
+        }
+        i += 1
+    }
+    n
+}
+
+/// Scan `` `...` `` starting AT the opening backtick.
+/// Returns `(pos_after_closing_bt, decoded_inner_script)`.
+priv fn scan_backtick(src: str, bt_pos: u64, in_double_quote: bool) -> (u64, str) {
+    let n = src.len()
+    let i = bt_pos + 1
+    let inner = std.bytes.Bytes.new()
+    while i < n {
+        let b = src.byte(i)
+        if b == 96 {
+            return (i + 1, inner.to_str() ?? "")
+        }
+        if b == 92 {
+            if i + 1 < n {
+                let nb = src.byte(i + 1)
+                if nb == 10 {
+                    // Line continuation inside backticks
+                    i += 2
+                    continue
+                }
+                if nb == 36 || nb == 96 || nb == 92 || (in_double_quote && nb == 34) {
+                    inner.push_byte(nb)
+                    i += 2
+                    continue
+                }
+                inner.push_byte(92)
+                inner.push_byte(nb)
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+        inner.push_byte(b)
+        i += 1
+    }
+    (n, inner.to_str() ?? "")
+}
+
+/// Scan `$(( ... ))` or `(( ... ))` starting just after `((`.
+priv fn scan_arith_parens(src: str, start: u64) -> u64 {
+    let n = src.len()
+    let i = start
+    let depth: u64 = 0
+    while i < n {
+        let b = src.byte(i)
+        if b == 92 && i + 1 < n {
+            i += 2
+            continue
+        }
+        if b == 39 {
+            i += 1
+            while i < n && src.byte(i) != 39 {
+                i += 1
+            }
+            if i < n {
+                i += 1
+            }
+            continue
+        }
+        if b == 34 {
+            i = skip_double_quote_raw(src, i)
+            continue
+        }
+        if b == 96 {
+            let (end_bt, _) = scan_backtick(src, i, false)
+            i = end_bt
+            continue
+        }
+        if b == 40 {
+            depth += 1
+            i += 1
+            continue
+        }
+        if b == 41 {
+            if depth == 0 {
+                if i + 1 < n && src.byte(i + 1) == 41 {
+                    return i + 2
+                }
+                return i + 1
+            }
+            depth -= 1
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    n
+}
+
+/// Scan `${ ... }` starting just after `{`. Collects nested `$(...)`, `` `...` ``, `<(...)`, `>(...)`.
+priv fn scan_param_expansion(src: str, start: u64, depth: u64, mut scripts: Vec<ShellScript>) -> u64 {
+    let n = src.len()
+    let i = start
+    let brace_depth: u64 = 1
+    while i < n && brace_depth > 0 {
+        let b = src.byte(i)
+        if b == 92 {
+            if i + 1 < n {
+                i += 2
+            } else {
+                i += 1
+            }
+            continue
+        }
+        if b == 39 {
+            i += 1
+            while i < n && src.byte(i) != 39 {
+                i += 1
+            }
+            if i < n {
+                i += 1
+            }
+            continue
+        }
+        if b == 34 {
+            let (end_dq, _) = scan_double_quote(src, i, depth, mut scripts)
+            i = end_dq
+            continue
+        }
+        if b == 96 {
+            let (end_bt, inner) = scan_backtick(src, i, false)
+            if depth < MAX_PARSE_DEPTH {
+                scripts.push(parse_script_depth(inner, depth + 1))
+            }
+            i = end_bt
+            continue
+        }
+        if b == 36 && i + 1 < n {
+            let nb = src.byte(i + 1)
+            if nb == 39 {
+                i = skip_ansi_c_raw(src, i)
+                continue
+            }
+            if nb == 34 {
+                let (end_dq, _) = scan_double_quote(src, i + 1, depth, mut scripts)
+                i = end_dq
+                continue
+            }
+            if nb == 40 {
+                if i + 2 < n && src.byte(i + 2) == 40 {
+                    i = scan_arith_parens(src, i + 3)
+                    continue
+                }
+                let (end_cs, inner) = scan_cmd_subst(src, i + 2)
+                if depth < MAX_PARSE_DEPTH {
+                    scripts.push(parse_script_depth(inner, depth + 1))
+                }
+                i = end_cs
+                continue
+            }
+            if nb == 123 {
+                brace_depth += 1
+                i += 2
+                continue
+            }
+        }
+        if (b == 60 || b == 62) && i + 1 < n && src.byte(i + 1) == 40 {
+            let (end_ps, inner) = scan_cmd_subst(src, i + 2)
+            if depth < MAX_PARSE_DEPTH {
+                scripts.push(parse_script_depth(inner, depth + 1))
+            }
+            i = end_ps
+            continue
+        }
+        if b == 125 {
+            brace_depth -= 1
+            i += 1
+            continue
+        }
+        i += 1
+    }
+    i
+}
+
+/// Scan `"..."` starting AT opening `"`. Returns `(pos_after_closing_quote, dequoted_value)`.
+priv fn scan_double_quote(src: str, quote_pos: u64, depth: u64, mut scripts: Vec<ShellScript>) -> (u64, str) {
+    let n = src.len()
+    let i = quote_pos + 1
+    let val = std.bytes.Bytes.new()
+    while i < n {
+        let b = src.byte(i)
+        if b == 34 {
+            return (i + 1, val.to_str() ?? "")
+        }
+        if b == 92 {
+            if i + 1 < n {
+                let nb = src.byte(i + 1)
+                if nb == 10 {
+                    i += 2
+                    continue
+                }
+                if nb == 34 || nb == 92 || nb == 36 || nb == 96 {
+                    val.push_byte(nb)
+                    i += 2
+                    continue
+                }
+                val.push_byte(92)
+                val.push_byte(nb)
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+        if b == 96 {
+            let (end_bt, inner) = scan_backtick(src, i, true)
+            let raw: view str = src[i..end_bt]
+            val.push_str(raw)
+            if depth < MAX_PARSE_DEPTH {
+                scripts.push(parse_script_depth(inner, depth + 1))
+            }
+            i = end_bt
+            continue
+        }
+        if b == 36 && i + 1 < n {
+            let after_cont = skip_line_cont(src, i + 1)
+            if after_cont < n && src.byte(after_cont) == 40 {
+                if after_cont + 1 < n && src.byte(after_cont + 1) == 40 {
+                    let end_ar = scan_arith_parens(src, after_cont + 2)
+                    let raw: view str = src[i..end_ar]
+                    val.push_str(raw)
+                    i = end_ar
+                    continue
+                }
+                let (end_cs, inner) = scan_cmd_subst(src, after_cont + 1)
+                let raw: view str = src[i..end_cs]
+                val.push_str(raw)
+                if depth < MAX_PARSE_DEPTH {
+                    scripts.push(parse_script_depth(inner, depth + 1))
+                }
+                i = end_cs
+                continue
+            }
+            if i + 1 < n && src.byte(i + 1) == 123 {
+                let end_pe = scan_param_expansion(src, i + 2, depth, mut scripts)
+                let raw: view str = src[i..end_pe]
+                val.push_str(raw)
+                i = end_pe
+                continue
+            }
+        }
+        val.push_byte(b)
+        i += 1
+    }
+    (n, val.to_str() ?? "")
+}
+
+/// Scan `$'...'` starting AT `$`. Returns `(pos_after_quote, decoded_value)`.
+priv fn scan_ansi_c(src: str, dollar_pos: u64) -> (u64, str) {
+    let n = src.len()
+    let i = dollar_pos + 2
+    let val = std.bytes.Bytes.new()
+    while i < n {
+        let b = src.byte(i)
+        if b == 39 {
+            return (i + 1, val.to_str() ?? "")
+        }
+        if b == 92 && i + 1 < n {
+            let nb = src.byte(i + 1)
+            i += 2
+            if nb == 97 { val.push_byte(7) }
+            else if nb == 98 { val.push_byte(8) }
+            else if nb == 101 || nb == 69 { val.push_byte(27) }
+            else if nb == 102 { val.push_byte(12) }
+            else if nb == 110 { val.push_byte(10) }
+            else if nb == 114 { val.push_byte(13) }
+            else if nb == 116 { val.push_byte(9) }
+            else if nb == 118 { val.push_byte(11) }
+            else if nb == 92 { val.push_byte(92) }
+            else if nb == 39 { val.push_byte(39) }
+            else if nb == 34 { val.push_byte(34) }
+            else if nb == 63 { val.push_byte(63) }
+            else if nb == 120 {
+                // \xHH (1-2 hex)
+                let acc: u32 = 0
+                let count: u64 = 0
+                while count < 2 && i < n {
+                    if hex_val(src.byte(i)) is .Some(h) {
+                        acc = (acc << 4) | h
+                        i += 1
+                        count += 1
+                    } else {
+                        break
+                    }
+                }
+                if count > 0 {
+                    val.push_byte(acc.to_u8())
+                } else {
+                    val.push_byte(92)
+                    val.push_byte(120)
+                }
+            } else if nb == 117 || nb == 85 {
+                let max_d: u64 = if nb == 117 { 4 } else { 8 }
+                let acc: u32 = 0
+                let count: u64 = 0
+                while count < max_d && i < n {
+                    if hex_val(src.byte(i)) is .Some(h) {
+                        acc = (acc << 4) | h
+                        i += 1
+                        count += 1
+                    } else {
+                        break
+                    }
+                }
+                if count > 0 {
+                    push_codepoint(mut val, acc)
+                } else {
+                    val.push_byte(92)
+                    val.push_byte(nb)
+                }
+            } else if nb >= 48 && nb <= 55 {
+                let acc: u32 = (nb - 48).to_u32()
+                let count: u64 = 1
+                while count < 3 && i < n && src.byte(i) >= 48 && src.byte(i) <= 55 {
+                    acc = (acc << 3) | (src.byte(i) - 48).to_u32()
+                    i += 1
+                    count += 1
+                }
+                val.push_byte((acc & 255).to_u8())
+            } else if nb == 99 && i < n {
+                let ctrl = src.byte(i)
+                i += 1
+                val.push_byte(ctrl & 31)
+            } else {
+                val.push_byte(92)
+                val.push_byte(nb)
+            }
+            continue
+        }
+        val.push_byte(b)
+        i += 1
+    }
+    (n, val.to_str() ?? "")
+}
+
+/// Lex a single shell word starting at `p.pos`.
+priv fn lex_word(mut p: Parser, stop_at_rparen_only: bool) -> Token {
+    let src = p.src
+    let n = src.len()
+    let start = p.pos
+    let val = std.bytes.Bytes.new()
+    let scripts: Vec<ShellScript> = []
+    let quoted = false
+
+    while p.pos < n {
+        let b = src.byte(p.pos)
+        if stop_at_rparen_only {
+            if b == 41 || b == 32 || b == 9 || b == 13 || b == 10 {
+                break
+            }
+        } else if is_meta_byte(b) {
+            // Process substitution `<(` or `>(` only starts a new word (cannot glue mid-word).
+            if p.pos == start && (b == 60 || b == 62) && p.pos + 1 < n && src.byte(p.pos + 1) == 40 {
+                let (end_ps, inner) = scan_cmd_subst(src, p.pos + 2)
+                let raw: view str = src[p.pos..end_ps]
+                val.push_str(raw)
+                if p.depth < MAX_PARSE_DEPTH {
+                    scripts.push(parse_script_depth(inner, p.depth + 1))
+                }
+                p.pos = end_ps
+                continue
+            }
+            break
+        }
+
+        // Extglob: @(...), !(...), *(...), +(...), ?(...)
+        if (b == 64 || b == 33 || b == 42 || b == 43 || b == 63) && p.pos + 1 < n {
+            let after_c = skip_line_cont(src, p.pos + 1)
+            if after_c < n && src.byte(after_c) == 40 {
+                let (end_eg, _) = scan_cmd_subst(src, after_c + 1)
+                val.push_byte(b)
+                let tail: view str = src[after_c..end_eg]
+                val.push_str(tail)
+                // Also scan inner for any $(...) / `...`
+                let inner_slice: view str = src[after_c + 1..end_eg]
+                if p.depth < MAX_PARSE_DEPTH {
+                    scan_nested_in_slice(inner_slice, p.depth, mut scripts)
+                }
+                p.pos = end_eg
+                continue
+            }
+        }
+
+        if b == 92 {
+            // Backslash escape
+            if p.pos + 1 < n {
+                let nb = src.byte(p.pos + 1)
+                if nb == 10 {
+                    // Line continuation: drop both (not considered quoting if alone? Actually in bash \EOF is quoted, \<LF> is line continuation)
+                    p.pos += 2
+                    continue
+                }
+                quoted = true
+                // Decode full UTF-8 char after backslash
+                let d = std.text.decode_char(src, p.pos + 1)
+                let ch_slice: view str = src[p.pos + 1..p.pos + 1 + d.len]
+                val.push_str(ch_slice)
+                p.pos += 1 + d.len
+                continue
+            }
+            val.push_byte(92)
+            p.pos += 1
+            continue
+        }
+
+        if b == 39 {
+            // Single quote
+            quoted = true
+            p.pos += 1
+            let qs = p.pos
+            while p.pos < n && src.byte(p.pos) != 39 {
+                p.pos += 1
+            }
+            let inner: view str = src[qs..p.pos]
+            val.push_str(inner)
+            if p.pos < n {
+                p.pos += 1
+            }
+            continue
+        }
+
+        if b == 34 {
+            // Double quote
+            quoted = true
+            let (end_dq, dq_val) = scan_double_quote(src, p.pos, p.depth, mut scripts)
+            val.push_str(dq_val)
+            p.pos = end_dq
+            continue
+        }
+
+        if b == 96 {
+            let (end_bt, inner) = scan_backtick(src, p.pos, false)
+            let raw: view str = src[p.pos..end_bt]
+            val.push_str(raw)
+            if p.depth < MAX_PARSE_DEPTH {
+                scripts.push(parse_script_depth(inner, p.depth + 1))
+            }
+            p.pos = end_bt
+            continue
+        }
+
+        if b == 36 && p.pos + 1 < n {
+            let nb = src.byte(p.pos + 1)
+            if nb == 36 {
+                // Special parameter `$$`: consume both `$` so `$$(` is `$$` then `(`.
+                val.push_byte(36)
+                val.push_byte(36)
+                p.pos += 2
+                continue
+            }
+            if nb == 39 {
+                quoted = true
+                let (end_ac, ac_val) = scan_ansi_c(src, p.pos)
+                val.push_str(ac_val)
+                p.pos = end_ac
+                continue
+            }
+            if nb == 34 {
+                quoted = true
+                let (end_dq, dq_val) = scan_double_quote(src, p.pos + 1, p.depth, mut scripts)
+                val.push_str(dq_val)
+                p.pos = end_dq
+                continue
+            }
+            let after_cont = skip_line_cont(src, p.pos + 1)
+            if after_cont < n && src.byte(after_cont) == 40 {
+                if after_cont + 1 < n && src.byte(after_cont + 1) == 40 {
+                    let end_ar = scan_arith_parens(src, after_cont + 2)
+                    val.push_byte(36)
+                    let tail: view str = src[after_cont..end_ar]
+                    val.push_str(tail)
+                    p.pos = end_ar
+                    continue
+                }
+                let (end_cs, inner) = scan_cmd_subst(src, after_cont + 1)
+                val.push_byte(36)
+                let tail: view str = src[after_cont..end_cs]
+                val.push_str(tail)
+                if p.depth < MAX_PARSE_DEPTH {
+                    scripts.push(parse_script_depth(inner, p.depth + 1))
+                }
+                p.pos = end_cs
+                continue
+            }
+            if nb == 123 {
+                let end_pe = scan_param_expansion(src, p.pos + 2, p.depth, mut scripts)
+                let raw: view str = src[p.pos..end_pe]
+                val.push_str(raw)
+                p.pos = end_pe
+                continue
+            }
+        }
+
+        val.push_byte(b)
+        p.pos += 1
+    }
+
+    let raw_slice: view str = src[start..p.pos]
+    let raw_text = raw_slice.to_owned()
+    let val_str = val.to_str() ?? ""
+    // Check if this is an IO_NUMBER (all digits, unquoted, immediately followed by < or >)
+    let io_num = !quoted
+        && is_all_digits(raw_text)
+        && p.pos < n
+        && (src.byte(p.pos) == 60 || src.byte(p.pos) == 62)
+        && !(p.pos + 1 < n && src.byte(p.pos + 1) == 40)
+
+    Token {
+        kind: TokKind.Word,
+        text: raw_text,
+        word: .Some(ShellWord { value: val_str, quoted, scripts }),
+        io_number: io_num,
+    }
+}
+
+priv fn scan_nested_in_slice(s: view str, depth: u64, mut scripts: Vec<ShellScript>) {
+    if depth >= MAX_PARSE_DEPTH {
+        return
+    }
+    let owned = s.to_owned()
+    let n = owned.len()
+    let i: u64 = 0
+    while i < n {
+        let b = owned.byte(i)
+        if b == 92 && i + 1 < n {
+            i += 2
+            continue
+        }
+        if b == 39 {
+            i += 1
+            while i < n && owned.byte(i) != 39 {
+                i += 1
+            }
+            if i < n {
+                i += 1
+            }
+            continue
+        }
+        if b == 34 {
+            let (end_dq, _) = scan_double_quote(owned, i, depth, mut scripts)
+            i = end_dq
+            continue
+        }
+        if b == 96 {
+            let (end_bt, inner) = scan_backtick(owned, i, false)
+            scripts.push(parse_script_depth(inner, depth + 1))
+            i = end_bt
+            continue
+        }
+        if b == 36 && i + 1 < n {
+            let nb = owned.byte(i + 1)
+            if nb == 40 {
+                if i + 2 < n && owned.byte(i + 2) == 40 {
+                    i = scan_arith_parens(owned, i + 3)
+                    continue
+                }
+                let (end_cs, inner) = scan_cmd_subst(owned, i + 2)
+                scripts.push(parse_script_depth(inner, depth + 1))
+                i = end_cs
+                continue
+            }
+            if nb == 123 {
+                i = scan_param_expansion(owned, i + 2, depth, mut scripts)
+                continue
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn next_token_raw(mut p: Parser) -> Token {
+    skip_hspace_and_comments(mut p)
+    let n = p.src.len()
+    if p.pos >= n {
+        return Token { kind: TokKind.Eof, text: "", word: .None, io_number: false }
+    }
+    let b = p.src.byte(p.pos)
+    if b == 10 {
+        p.pos += 1
+        read_pending_heredocs(mut p)
+        return Token { kind: TokKind.Newline, text: "\n", word: .None, io_number: false }
+    }
+    if b == 59 {
+        // ;  ;;  ;&  ;;&
+        if p.pos + 1 < n && p.src.byte(p.pos + 1) == 59 {
+            if p.pos + 2 < n && p.src.byte(p.pos + 2) == 38 {
+                p.pos += 3
+                return Token { kind: TokKind.DSemiAmp, text: ";;&", word: .None, io_number: false }
+            }
+            p.pos += 2
+            return Token { kind: TokKind.DSemi, text: ";;", word: .None, io_number: false }
+        }
+        if p.pos + 1 < n && p.src.byte(p.pos + 1) == 38 {
+            p.pos += 2
+            return Token { kind: TokKind.SemiAmp, text: ";&", word: .None, io_number: false }
+        }
+        p.pos += 1
+        return Token { kind: TokKind.Semi, text: ";", word: .None, io_number: false }
+    }
+    if b == 38 {
+        // &&  &>>  &>  &
+        if p.pos + 1 < n {
+            let nb = p.src.byte(p.pos + 1)
+            if nb == 38 {
+                p.pos += 2
+                return Token { kind: TokKind.AndIf, text: "&&", word: .None, io_number: false }
+            }
+            if nb == 62 {
+                if p.pos + 2 < n && p.src.byte(p.pos + 2) == 62 {
+                    p.pos += 3
+                    return Token { kind: TokKind.Redir, text: "&>>", word: .None, io_number: false }
+                }
+                p.pos += 2
+                return Token { kind: TokKind.Redir, text: "&>", word: .None, io_number: false }
+            }
+        }
+        p.pos += 1
+        return Token { kind: TokKind.Amp, text: "&", word: .None, io_number: false }
+    }
+    if b == 124 {
+        // ||  |&  |
+        if p.pos + 1 < n {
+            let nb = p.src.byte(p.pos + 1)
+            if nb == 124 {
+                p.pos += 2
+                return Token { kind: TokKind.OrIf, text: "||", word: .None, io_number: false }
+            }
+            if nb == 38 {
+                p.pos += 2
+                return Token { kind: TokKind.PipeAmp, text: "|&", word: .None, io_number: false }
+            }
+        }
+        p.pos += 1
+        return Token { kind: TokKind.Pipe, text: "|", word: .None, io_number: false }
+    }
+    if b == 40 {
+        p.pos += 1
+        return Token { kind: TokKind.LParen, text: "(", word: .None, io_number: false }
+    }
+    if b == 41 {
+        p.pos += 1
+        return Token { kind: TokKind.RParen, text: ")", word: .None, io_number: false }
+    }
+    if b == 60 {
+        // <( is process substitution (a Word!), otherwise redirection
+        if p.pos + 1 < n && p.src.byte(p.pos + 1) == 40 {
+            return lex_word(mut p, false)
+        }
+        if p.pos + 1 < n {
+            let nb = p.src.byte(p.pos + 1)
+            if nb == 60 {
+                if p.pos + 2 < n && p.src.byte(p.pos + 2) == 60 {
+                    p.pos += 3
+                    return Token { kind: TokKind.Redir, text: "<<<", word: .None, io_number: false }
+                }
+                if p.pos + 2 < n && p.src.byte(p.pos + 2) == 45 {
+                    p.pos += 3
+                    return Token { kind: TokKind.Redir, text: "<<-", word: .None, io_number: false }
+                }
+                p.pos += 2
+                return Token { kind: TokKind.Redir, text: "<<", word: .None, io_number: false }
+            }
+            if nb == 38 {
+                p.pos += 2
+                return Token { kind: TokKind.Redir, text: "<&", word: .None, io_number: false }
+            }
+            if nb == 62 {
+                p.pos += 2
+                return Token { kind: TokKind.Redir, text: "<>", word: .None, io_number: false }
+            }
+        }
+        p.pos += 1
+        return Token { kind: TokKind.Redir, text: "<", word: .None, io_number: false }
+    }
+    if b == 62 {
+        // >( is process substitution (a Word!), otherwise redirection
+        if p.pos + 1 < n && p.src.byte(p.pos + 1) == 40 {
+            return lex_word(mut p, false)
+        }
+        if p.pos + 1 < n {
+            let nb = p.src.byte(p.pos + 1)
+            if nb == 62 {
+                p.pos += 2
+                return Token { kind: TokKind.Redir, text: ">>", word: .None, io_number: false }
+            }
+            if nb == 38 {
+                p.pos += 2
+                return Token { kind: TokKind.Redir, text: ">&", word: .None, io_number: false }
+            }
+            if nb == 124 {
+                p.pos += 2
+                return Token { kind: TokKind.Redir, text: ">|", word: .None, io_number: false }
+            }
+        }
+        p.pos += 1
+        return Token { kind: TokKind.Redir, text: ">", word: .None, io_number: false }
+    }
+    lex_word(mut p, false)
+}
+
+priv fn peek_tok_kind(mut p: Parser) -> TokKind {
+    if p.peeked is .Some(t) {
+        return t.kind
+    }
+    let tok = next_token_raw(mut p)
+    let k = tok.kind
+    p.peeked = .Some(move tok)
+    k
+}
+
+priv fn peek_tok_is_io_number(mut p: Parser) -> bool {
+    if p.peeked is .None {
+        let tok = next_token_raw(mut p)
+        p.peeked = .Some(move tok)
+    }
+    if p.peeked is .Some(t) {
+        return t.io_number
+    }
+    false
+}
+
+priv fn peek_tok_is_bare_word(mut p: Parser, expected: str) -> bool {
+    if p.peeked is .None {
+        let tok = next_token_raw(mut p)
+        p.peeked = .Some(move tok)
+    }
+    if p.peeked is .Some(t) {
+        if t.kind != TokKind.Word {
+            return false
+        }
+        if t.word is .Some(w) {
+            return !w.quoted && w.value == expected
+        }
+    }
+    false
+}
+
+priv fn take_tok(mut p: Parser) -> Token {
+    let prev = std.mem.replace(mut p.peeked, .None)
+    if prev is .Some(t) {
+        return t
+    }
+    next_token_raw(mut p)
+}
+
+priv fn skip_newlines(mut p: Parser) {
+    while peek_tok_kind(mut p) == TokKind.Newline {
+        let _ = take_tok(mut p)
+    }
+}
+
+priv fn is_list_stop(mut p: Parser, stop_rparen: bool, stop_rbrace: bool, stop_case: bool) -> bool {
+    let k = peek_tok_kind(mut p)
+    if k == TokKind.Eof {
+        return true
+    }
+    if stop_rparen && k == TokKind.RParen {
+        return true
+    }
+    if stop_case && (k == TokKind.DSemi || k == TokKind.SemiAmp || k == TokKind.DSemiAmp) {
+        return true
+    }
+    if k == TokKind.Word {
+        if peek_tok_is_bare_word(mut p, "}")
+            || peek_tok_is_bare_word(mut p, "then")
+            || peek_tok_is_bare_word(mut p, "elif")
+            || peek_tok_is_bare_word(mut p, "else")
+            || peek_tok_is_bare_word(mut p, "fi")
+            || peek_tok_is_bare_word(mut p, "do")
+            || peek_tok_is_bare_word(mut p, "done")
+            || peek_tok_is_bare_word(mut p, "esac") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_redirect(mut p: Parser) -> ShellRedirect {
+    // Optional IO number already checked by caller or consumed here
+    if peek_tok_is_io_number(mut p) {
+        let _ = take_tok(mut p)
+    }
+    let op_tok = take_tok(mut p)
+    let op = op_tok.text
+    if op == "<<" || op == "<<-" {
+        let strip_tabs = op == "<<-"
+        let delim = ""
+        let quoted = false
+        if peek_tok_kind(mut p) == TokKind.Word {
+            let dt = take_tok(mut p)
+            if dt.word is .Some(w) {
+                delim = w.value
+                quoted = w.quoted
+            }
+        }
+        let hidx = p.heredocs.len()
+        p.heredocs.push(PendingHeredoc {
+            delim,
+            strip_tabs,
+            quoted,
+            body_text: "",
+            body_scripts: [],
+            resolved: false,
+        })
+        // Encode heredoc index in op suffix? No: we resolve heredocs after parsing statements,
+        // or store hidx cleanly via a marker! Let's encode hidx in target.value as marker
+        // and resolve after `parse_script_depth` finishes!
+        let marker = std.text.show(hidx)
+        return ShellRedirect {
+            op,
+            target: .Some(ShellWord { value: marker, quoted, scripts: [] }),
+            heredoc_body: .None,
+            heredoc_scripts: [],
+        }
+    }
+    let target: Option<ShellWord> = if peek_tok_kind(mut p) == TokKind.Word {
+        let tt = take_tok(mut p)
+        tt.word
+    } else {
+        .None
+    }
+    ShellRedirect {
+        op,
+        target,
+        heredoc_body: .None,
+        heredoc_scripts: [],
+    }
+}
+
+priv fn is_redirect_start(mut p: Parser) -> bool {
+    let k = peek_tok_kind(mut p)
+    k == TokKind.Redir || peek_tok_is_io_number(mut p)
+}
+
+priv fn parse_trailing_redirects(mut p: Parser) -> Vec<ShellRedirect> {
+    let out: Vec<ShellRedirect> = []
+    while is_redirect_start(mut p) {
+        out.push(parse_redirect(mut p))
+    }
+    out
+}
+
+/// Parse an array assignment tail `( elem1 elem2 ... )` when `(` immediately follows `NAME=`.
+priv fn parse_array_elems(mut p: Parser, mut into: Vec<ShellWord>) {
+    // `(` has already been seen; consume it
+    let _ = take_tok(mut p)
+    while p.pos < p.src.len() {
+        skip_hspace_and_comments(mut p)
+        if p.pos >= p.src.len() {
+            break
+        }
+        let b = p.src.byte(p.pos)
+        if b == 10 {
+            p.pos += 1
+            read_pending_heredocs(mut p)
+            continue
+        }
+        if b == 41 {
+            p.pos += 1
+            break
+        }
+        let tok = lex_word(mut p, true)
+        if tok.word is .Some(w) {
+            into.push(move w)
+        } else {
+            p.pos += 1
+        }
+    }
+}
+
+priv fn is_recoverable_terminator(mut p: Parser) -> bool {
+    let k = peek_tok_kind(mut p)
+    if k == TokKind.RParen || k == TokKind.DSemi || k == TokKind.SemiAmp || k == TokKind.DSemiAmp {
+        return true
+    }
+    if k == TokKind.Word {
+        return peek_tok_is_bare_word(mut p, "}")
+            || peek_tok_is_bare_word(mut p, "then")
+            || peek_tok_is_bare_word(mut p, "elif")
+            || peek_tok_is_bare_word(mut p, "else")
+            || peek_tok_is_bare_word(mut p, "fi")
+            || peek_tok_is_bare_word(mut p, "do")
+            || peek_tok_is_bare_word(mut p, "done")
+            || peek_tok_is_bare_word(mut p, "esac")
+            || peek_tok_is_bare_word(mut p, "in")
+    }
+    false
+}
+
+priv fn parse_compound_list(
+    mut p: Parser,
+    stop_rparen: bool,
+    stop_rbrace: bool,
+    stop_case: bool,
+) -> Vec<ShellStatement> {
+    let stmts: Vec<ShellStatement> = []
+    if p.depth >= MAX_PARSE_DEPTH {
+        return stmts
+    }
+    p.depth += 1
+    loop {
+        skip_newlines(mut p)
+        if is_list_stop(mut p, stop_rparen, stop_rbrace, stop_case) {
+            break
+        }
+        let k = peek_tok_kind(mut p)
+        if k == TokKind.Semi || k == TokKind.Amp || k == TokKind.Pipe || k == TokKind.PipeAmp
+            || k == TokKind.AndIf || k == TokKind.OrIf || k == TokKind.RParen
+            || k == TokKind.DSemi || k == TokKind.SemiAmp || k == TokKind.DSemiAmp {
+            break
+        }
+        let .Some(stmt) = parse_and_or(mut p) else {
+            break
+        }
+        stmts.push(move stmt)
+        let nk = peek_tok_kind(mut p)
+        if nk == TokKind.Semi || nk == TokKind.Amp || nk == TokKind.Newline {
+            let _ = take_tok(mut p)
+        } else {
+            break
+        }
+    }
+    p.depth -= 1
+    stmts
+}
+
+priv fn parse_and_or(mut p: Parser) -> Option<ShellStatement> {
+    let .Some(first) = parse_pipeline(mut p) else {
+        return .None
+    }
+    let list: Vec<ShellPipeline> = [move first]
+    loop {
+        let k = peek_tok_kind(mut p)
+        if k == TokKind.AndIf || k == TokKind.OrIf {
+            let _ = take_tok(mut p)
+            skip_newlines(mut p)
+            if parse_pipeline(mut p) is .Some(next) {
+                list.push(move next)
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    .Some(ShellStatement { and_or: list })
+}
+
+priv fn parse_pipeline(mut p: Parser) -> Option<ShellPipeline> {
+    // Optional `!` or `time [-p] [--]` prefixes
+    let had_prefix = false
+    loop {
+        if peek_tok_is_bare_word(mut p, "!") {
+            let _ = take_tok(mut p)
+            had_prefix = true
+            continue
+        }
+        if peek_tok_is_bare_word(mut p, "time") {
+            let _ = take_tok(mut p)
+            had_prefix = true
+            if peek_tok_is_bare_word(mut p, "-p") {
+                let _ = take_tok(mut p)
+            }
+            if peek_tok_is_bare_word(mut p, "--") {
+                let _ = take_tok(mut p)
+            }
+            continue
+        }
+        break
+    }
+
+    let .Some(first) = parse_command(mut p) else {
+        if had_prefix {
+            return .Some(ShellPipeline { commands: [] })
+        }
+        return .None
+    }
+    let cmds: Vec<ShellCommand> = [move first]
+    loop {
+        let k = peek_tok_kind(mut p)
+        if k == TokKind.Pipe || k == TokKind.PipeAmp {
+            let _ = take_tok(mut p)
+            skip_newlines(mut p)
+            if parse_command(mut p) is .Some(next) {
+                cmds.push(move next)
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    .Some(ShellPipeline { commands: cmds })
+}
+
+priv fn parse_command(mut p: Parser) -> Option<ShellCommand> {
+    if p.depth >= MAX_PARSE_DEPTH {
+        return .None
+    }
+    let k = peek_tok_kind(mut p)
+    if k == TokKind.Eof || k == TokKind.Newline || k == TokKind.Semi || k == TokKind.Amp
+        || k == TokKind.Pipe || k == TokKind.PipeAmp || k == TokKind.AndIf || k == TokKind.OrIf
+        || k == TokKind.RParen || k == TokKind.DSemi || k == TokKind.SemiAmp || k == TokKind.DSemiAmp {
+        return .None
+    }
+
+    // Subshell `( ... )` or arithmetic command `(( ... ))`
+    if k == TokKind.LParen {
+        // Check if `((` with no space between them!
+        // Note: if p.peeked was `(`, `p.pos` is right after the first `(`.
+        let _ = take_tok(mut p)
+        if p.pos < p.src.len() && p.src.byte(p.pos) == 40 {
+            p.pos += 1
+            p.pos = scan_arith_parens(p.src, p.pos)
+            let redirects = parse_trailing_redirects(mut p)
+            return .Some(ShellCommand.Arith { redirects })
+        }
+        let body = parse_compound_list(mut p, true, false, false)
+        if peek_tok_kind(mut p) == TokKind.RParen {
+            let _ = take_tok(mut p)
+        }
+        let redirects = parse_trailing_redirects(mut p)
+        return .Some(ShellCommand.Group { body, redirects })
+    }
+
+    // Reserved word `!` is only valid as a pipeline prefix, not after `|`.
+    if peek_tok_is_bare_word(mut p, "!") {
+        return .None
+    }
+
+    // Compound reserved words
+    if peek_tok_is_bare_word(mut p, "{") {
+        let _ = take_tok(mut p)
+        let body = parse_compound_list(mut p, false, true, false)
+        if peek_tok_is_bare_word(mut p, "}") {
+            let _ = take_tok(mut p)
+        }
+        let redirects = parse_trailing_redirects(mut p)
+        return .Some(ShellCommand.Group { body, redirects })
+    }
+    if peek_tok_is_bare_word(mut p, "if") {
+        return .Some(parse_if(mut p))
+    }
+    if peek_tok_is_bare_word(mut p, "while") || peek_tok_is_bare_word(mut p, "until") {
+        return .Some(parse_while(mut p))
+    }
+    if peek_tok_is_bare_word(mut p, "for") || peek_tok_is_bare_word(mut p, "select") {
+        return .Some(parse_for(mut p))
+    }
+    if peek_tok_is_bare_word(mut p, "case") {
+        return .Some(parse_case(mut p))
+    }
+    if peek_tok_is_bare_word(mut p, "[[") {
+        return .Some(parse_test_cmd(mut p))
+    }
+    if peek_tok_is_bare_word(mut p, "function") {
+        return parse_function_kw(mut p)
+    }
+    if peek_tok_is_bare_word(mut p, "coproc") {
+        return parse_coproc(mut p)
+    }
+
+    parse_simple_or_funcdef(mut p)
+}
+
+priv fn parse_if(mut p: Parser) -> ShellCommand {
+    let _ = take_tok(mut p) // `if`
+    let clauses: Vec<Vec<ShellStatement>> = []
+    let bodies: Vec<Vec<ShellStatement>> = []
+    let else_body: Vec<ShellStatement> = []
+
+    clauses.push(parse_compound_list(mut p, false, false, false))
+    if peek_tok_is_bare_word(mut p, "then") {
+        let _ = take_tok(mut p)
+        bodies.push(parse_compound_list(mut p, false, false, false))
+    }
+    while peek_tok_is_bare_word(mut p, "elif") {
+        let _ = take_tok(mut p)
+        clauses.push(parse_compound_list(mut p, false, false, false))
+        if peek_tok_is_bare_word(mut p, "then") {
+            let _ = take_tok(mut p)
+            bodies.push(parse_compound_list(mut p, false, false, false))
+        }
+    }
+    if peek_tok_is_bare_word(mut p, "else") {
+        let _ = take_tok(mut p)
+        else_body = parse_compound_list(mut p, false, false, false)
+    }
+    if peek_tok_is_bare_word(mut p, "fi") {
+        let _ = take_tok(mut p)
+    }
+    let redirects = parse_trailing_redirects(mut p)
+    ShellCommand.If { clauses, bodies, else_body, redirects }
+}
+
+priv fn parse_while(mut p: Parser) -> ShellCommand {
+    let _ = take_tok(mut p) // `while` or `until`
+    let clause = parse_compound_list(mut p, false, false, false)
+    let body: Vec<ShellStatement> = []
+    if peek_tok_is_bare_word(mut p, "do") {
+        let _ = take_tok(mut p)
+        body = parse_compound_list(mut p, false, false, false)
+    }
+    if peek_tok_is_bare_word(mut p, "done") {
+        let _ = take_tok(mut p)
+    }
+    let redirects = parse_trailing_redirects(mut p)
+    ShellCommand.While { clause, body, redirects }
+}
+
+priv fn parse_for(mut p: Parser) -> ShellCommand {
+    let _ = take_tok(mut p) // `for` or `select`
+    let wordlist: Vec<ShellWord> = []
+    // Arithmetic for: `for (( ... ))`
+    if peek_tok_kind(mut p) == TokKind.LParen {
+        let _ = take_tok(mut p)
+        if p.pos < p.src.len() && p.src.byte(p.pos) == 40 {
+            p.pos += 1
+            p.pos = scan_arith_parens(p.src, p.pos)
+        }
+        if peek_tok_kind(mut p) == TokKind.Semi || peek_tok_kind(mut p) == TokKind.Newline {
+            let _ = take_tok(mut p)
+        }
+    } else {
+        // Variable name
+        if peek_tok_kind(mut p) == TokKind.Word {
+            let _ = take_tok(mut p)
+        }
+        skip_newlines(mut p)
+        if peek_tok_is_bare_word(mut p, "in") {
+            let _ = take_tok(mut p)
+            while peek_tok_kind(mut p) == TokKind.Word {
+                let wt = take_tok(mut p)
+                if wt.word is .Some(w) {
+                    wordlist.push(move w)
+                }
+            }
+            if peek_tok_kind(mut p) == TokKind.Semi || peek_tok_kind(mut p) == TokKind.Newline {
+                let _ = take_tok(mut p)
+            }
+        } else if peek_tok_kind(mut p) == TokKind.Semi || peek_tok_kind(mut p) == TokKind.Newline {
+            let _ = take_tok(mut p)
+        }
+    }
+    skip_newlines(mut p)
+    let body: Vec<ShellStatement> = []
+    if peek_tok_is_bare_word(mut p, "do") {
+        let _ = take_tok(mut p)
+        body = parse_compound_list(mut p, false, false, false)
+    }
+    if peek_tok_is_bare_word(mut p, "done") {
+        let _ = take_tok(mut p)
+    }
+    let redirects = parse_trailing_redirects(mut p)
+    ShellCommand.For { wordlist, body, redirects }
+}
+
+priv fn parse_case(mut p: Parser) -> ShellCommand {
+    let _ = take_tok(mut p) // `case`
+    let word = if peek_tok_kind(mut p) == TokKind.Word {
+        let wt = take_tok(mut p)
+        wt.word ?? empty_word()
+    } else {
+        empty_word()
+    }
+    skip_newlines(mut p)
+    if peek_tok_is_bare_word(mut p, "in") {
+        let _ = take_tok(mut p)
+    }
+    let patterns: Vec<ShellWord> = []
+    let bodies: Vec<Vec<ShellStatement>> = []
+    loop {
+        skip_newlines(mut p)
+        if peek_tok_kind(mut p) == TokKind.Eof || peek_tok_is_bare_word(mut p, "esac") {
+            if peek_tok_is_bare_word(mut p, "esac") {
+                let _ = take_tok(mut p)
+            }
+            break
+        }
+        if peek_tok_kind(mut p) == TokKind.LParen {
+            let _ = take_tok(mut p)
+        }
+        // Pattern list separated by `|` until `)`
+        loop {
+            if peek_tok_kind(mut p) == TokKind.Word {
+                let pt = take_tok(mut p)
+                if pt.word is .Some(w) {
+                    patterns.push(move w)
+                }
+            }
+            if peek_tok_kind(mut p) == TokKind.Pipe {
+                let _ = take_tok(mut p)
+                continue
+            }
+            break
+        }
+        if peek_tok_kind(mut p) == TokKind.RParen {
+            let _ = take_tok(mut p)
+        } else {
+            // Malformed case item — avoid infinite loop
+            break
+        }
+        let body = parse_compound_list(mut p, false, false, true)
+        bodies.push(move body)
+        let tk = peek_tok_kind(mut p)
+        if tk == TokKind.DSemi || tk == TokKind.SemiAmp || tk == TokKind.DSemiAmp {
+            let _ = take_tok(mut p)
+        }
+    }
+    let redirects = parse_trailing_redirects(mut p)
+    ShellCommand.Case { word, patterns, bodies, redirects }
+}
+
+priv fn parse_test_cmd(mut p: Parser) -> ShellCommand {
+    let _ = take_tok(mut p) // `[[`
+    let words: Vec<ShellWord> = []
+    loop {
+        let k = peek_tok_kind(mut p)
+        if k == TokKind.Eof {
+            break
+        }
+        if peek_tok_is_bare_word(mut p, "]]") {
+            let _ = take_tok(mut p)
+            break
+        }
+        let tok = take_tok(mut p)
+        if tok.word is .Some(w) {
+            words.push(move w)
+        }
+    }
+    let redirects = parse_trailing_redirects(mut p)
+    ShellCommand.Test { words, redirects }
+}
+
+priv fn parse_function_kw(mut p: Parser) -> Option<ShellCommand> {
+    let _ = take_tok(mut p) // `function`
+    if peek_tok_kind(mut p) == TokKind.Word {
+        let _ = take_tok(mut p) // function name
+    }
+    if peek_tok_kind(mut p) == TokKind.LParen {
+        let _ = take_tok(mut p)
+        if peek_tok_kind(mut p) == TokKind.RParen {
+            let _ = take_tok(mut p)
+        }
+    }
+    skip_newlines(mut p)
+    parse_command(mut p)
+}
+
+priv fn parse_coproc(mut p: Parser) -> Option<ShellCommand> {
+    let _ = take_tok(mut p) // `coproc`
+    // Optional name before compound command (`coproc NAME { ...; }`)
+    if peek_tok_kind(mut p) == TokKind.Word
+        && !peek_tok_is_bare_word(mut p, "{")
+        && !peek_tok_is_bare_word(mut p, "if")
+        && !peek_tok_is_bare_word(mut p, "while")
+        && !peek_tok_is_bare_word(mut p, "until")
+        && !peek_tok_is_bare_word(mut p, "for")
+        && !peek_tok_is_bare_word(mut p, "select")
+        && !peek_tok_is_bare_word(mut p, "case") {
+        // Peek ahead: if next token starts a compound command, this word is the coproc NAME.
+        let first = take_tok(mut p)
+        if peek_tok_kind(mut p) == TokKind.LParen
+            || peek_tok_is_bare_word(mut p, "{")
+            || peek_tok_is_bare_word(mut p, "if")
+            || peek_tok_is_bare_word(mut p, "while")
+            || peek_tok_is_bare_word(mut p, "until")
+            || peek_tok_is_bare_word(mut p, "for")
+            || peek_tok_is_bare_word(mut p, "select")
+            || peek_tok_is_bare_word(mut p, "case") {
+            return parse_command(mut p)
+        }
+        // Otherwise it was a simple command (`coproc rm a.md`): put `first` back!
+        // Note: `peek_tok_*` already populated `p.peeked`; handle simple command starting with `first`.
+        return parse_simple_starting_with(mut p, move first)
+    }
+    parse_command(mut p)
+}
+
+priv fn parse_simple_or_funcdef(mut p: Parser) -> Option<ShellCommand> {
+    let prefix_words: Vec<ShellWord> = []
+    let prefix_redirects: Vec<ShellRedirect> = []
+    let name: Option<ShellWord> = .None
+    let suffix_words: Vec<ShellWord> = []
+    let suffix_assigns: Vec<ShellWord> = []
+    let suffix_redirects: Vec<ShellRedirect> = []
+    let decl_mode = false
+
+    // Prefix assignments and redirections
+    loop {
+        if is_redirect_start(mut p) {
+            prefix_redirects.push(parse_redirect(mut p))
+            continue
+        }
+        if peek_tok_kind(mut p) != TokKind.Word {
+            break
+        }
+        let tok = take_tok(mut p)
+        if is_assignment_raw(tok.text) {
+            if tok.word is .Some(w) {
+                prefix_words.push(move w)
+            }
+            // Check for array assignment `NAME=( ... )` immediately after `=`
+            if tok.text.ends_with("=") && p.pos < p.src.len() && p.src.byte(p.pos) == 40 && peek_tok_kind(mut p) == TokKind.LParen {
+                parse_array_elems(mut p, mut prefix_words)
+            }
+            continue
+        }
+        // Check for POSIX function definition `name() compound_cmd`
+        if prefix_words.is_empty() && prefix_redirects.is_empty() && peek_tok_kind(mut p) == TokKind.LParen {
+            let _ = take_tok(mut p) // `(`
+            if peek_tok_kind(mut p) == TokKind.RParen {
+                let _ = take_tok(mut p) // `)`
+                skip_newlines(mut p)
+                return parse_command(mut p)
+            }
+            // Malformed `name( ...` -> treat as simple command with `tok` as name
+        }
+        if tok.word is .Some(w) {
+            decl_mode = is_decl_cmd(w.value)
+            name = .Some(move w)
+        }
+        break
+    }
+
+    if name is .Some(_) {
+        parse_simple_suffix(mut p, decl_mode, mut suffix_words, mut suffix_assigns, mut suffix_redirects)
+    }
+
+    if name is .None && prefix_words.is_empty() && prefix_redirects.is_empty() {
+        return .None
+    }
+
+    .Some(ShellCommand.Simple(ShellSimple {
+        name,
+        prefix_words,
+        prefix_redirects,
+        suffix_words,
+        suffix_assigns,
+        suffix_redirects,
+    }))
+}
+
+priv fn parse_simple_starting_with(mut p: Parser, move first: Token) -> Option<ShellCommand> {
+    let name = first.word
+    let decl_mode = if name is .Some(w) { is_decl_cmd(w.value) } else { false }
+    let suffix_words: Vec<ShellWord> = []
+    let suffix_assigns: Vec<ShellWord> = []
+    let suffix_redirects: Vec<ShellRedirect> = []
+    parse_simple_suffix(mut p, decl_mode, mut suffix_words, mut suffix_assigns, mut suffix_redirects)
+    .Some(ShellCommand.Simple(ShellSimple {
+        name,
+        prefix_words: [],
+        prefix_redirects: [],
+        suffix_words,
+        suffix_assigns,
+        suffix_redirects,
+    }))
+}
+
+priv fn parse_simple_suffix(
+    mut p: Parser,
+    decl_mode: bool,
+    mut suffix_words: Vec<ShellWord>,
+    mut suffix_assigns: Vec<ShellWord>,
+    mut suffix_redirects: Vec<ShellRedirect>,
+) {
+    loop {
+        if is_redirect_start(mut p) {
+            suffix_redirects.push(parse_redirect(mut p))
+            continue
+        }
+        if peek_tok_kind(mut p) != TokKind.Word {
+            break
+        }
+        let tok = take_tok(mut p)
+        if decl_mode && is_assignment_raw(tok.text) {
+            if tok.word is .Some(w) {
+                suffix_assigns.push(move w)
+            }
+            if tok.text.ends_with("=") && p.pos < p.src.len() && p.src.byte(p.pos) == 40 && peek_tok_kind(mut p) == TokKind.LParen {
+                parse_array_elems(mut p, mut suffix_assigns)
+            }
+        } else if tok.word is .Some(w) {
+            suffix_words.push(move w)
+        }
+    }
+}
+
+priv fn resolve_heredocs_in_stmts(move stmts: Vec<ShellStatement>, mut heredocs: Vec<PendingHeredoc>) -> Vec<ShellStatement> {
+    let out: Vec<ShellStatement> = Vec.with_capacity(stmts.len())
+    for stmt in move stmts {
+        let new_and_or: Vec<ShellPipeline> = Vec.with_capacity(stmt.and_or.len())
+        for pipe in move stmt.and_or {
+            let new_cmds: Vec<ShellCommand> = Vec.with_capacity(pipe.commands.len())
+            for cmd in move pipe.commands {
+                new_cmds.push(resolve_heredocs_in_cmd(move cmd, mut heredocs))
+            }
+            new_and_or.push(ShellPipeline { commands: new_cmds })
+        }
+        out.push(ShellStatement { and_or: new_and_or })
+    }
+    out
+}
+
+priv fn attach_heredocs(mut redirects: Vec<ShellRedirect>, mut heredocs: Vec<PendingHeredoc>) {
+    for i in 0..redirects.len() {
+        if redirects[i].op == "<<" || redirects[i].op == "<<-" {
+            let idx_opt: Option<u64> = if redirects[i].target is .Some(t) {
+                (try std.num.parse_u64(t.value)).ok()
+            } else {
+                .None
+            }
+            if idx_opt is .Some(hidx) {
+                if hidx < heredocs.len() {
+                    redirects[i].heredoc_body = .Some(heredocs[hidx].body_text.clone())
+                    let taken = std.mem.take(mut heredocs[hidx].body_scripts)
+                    redirects[i].heredoc_scripts = move taken
+                }
+            }
+        }
+    }
+}
+
+priv fn resolve_heredocs_in_cmd(move cmd: ShellCommand, mut heredocs: Vec<PendingHeredoc>) -> ShellCommand {
+    match move cmd {
+        .Simple(s) => {
+            let simp = move s
+            attach_heredocs(mut simp.prefix_redirects, mut heredocs)
+            attach_heredocs(mut simp.suffix_redirects, mut heredocs)
+            ShellCommand.Simple(move simp)
+        },
+        .Group { body, redirects } => {
+            let b = resolve_heredocs_in_stmts(move body, mut heredocs)
+            let r = move redirects
+            attach_heredocs(mut r, mut heredocs)
+            ShellCommand.Group { body: b, redirects: r }
+        },
+        .If { clauses, bodies, else_body, redirects } => {
+            let nc: Vec<Vec<ShellStatement>> = Vec.with_capacity(clauses.len())
+            for cl in move clauses {
+                nc.push(resolve_heredocs_in_stmts(move cl, mut heredocs))
+            }
+            let nb: Vec<Vec<ShellStatement>> = Vec.with_capacity(bodies.len())
+            for bd in move bodies {
+                nb.push(resolve_heredocs_in_stmts(move bd, mut heredocs))
+            }
+            let ne = resolve_heredocs_in_stmts(move else_body, mut heredocs)
+            let r = move redirects
+            attach_heredocs(mut r, mut heredocs)
+            ShellCommand.If { clauses: nc, bodies: nb, else_body: ne, redirects: r }
+        },
+        .While { clause, body, redirects } => {
+            let nc = resolve_heredocs_in_stmts(move clause, mut heredocs)
+            let nb = resolve_heredocs_in_stmts(move body, mut heredocs)
+            let r = move redirects
+            attach_heredocs(mut r, mut heredocs)
+            ShellCommand.While { clause: nc, body: nb, redirects: r }
+        },
+        .For { wordlist, body, redirects } => {
+            let nb = resolve_heredocs_in_stmts(move body, mut heredocs)
+            let r = move redirects
+            attach_heredocs(mut r, mut heredocs)
+            ShellCommand.For { wordlist, body: nb, redirects: r }
+        },
+        .Case { word, patterns, bodies, redirects } => {
+            let nb: Vec<Vec<ShellStatement>> = Vec.with_capacity(bodies.len())
+            for bd in move bodies {
+                nb.push(resolve_heredocs_in_stmts(move bd, mut heredocs))
+            }
+            let r = move redirects
+            attach_heredocs(mut r, mut heredocs)
+            ShellCommand.Case { word, patterns, bodies: nb, redirects: r }
+        },
+        .Test { words, redirects } => {
+            let r = move redirects
+            attach_heredocs(mut r, mut heredocs)
+            ShellCommand.Test { words, redirects: r }
+        },
+        .Arith { redirects } => {
+            let r = move redirects
+            attach_heredocs(mut r, mut heredocs)
+            ShellCommand.Arith { redirects: r }
+        },
+    }
+}
+
+priv fn parse_script_depth(input: str, depth: u64) -> ShellScript {
+    if depth >= MAX_PARSE_DEPTH {
+        return ShellScript { statements: [] }
+    }
+    let p = Parser {
+        src: input.clone(),
+        pos: 0,
+        depth,
+        heredocs: [],
+        peeked: .None,
+    }
+    let statements = parse_compound_list(mut p, false, false, false)
+    // Top-level recovery matching unbash: if stopped on a stray terminator (e.g. `)`, `}`, `fi`)
+    // followed immediately by `;`, `&`, or `\n`, skip those separators and resume parsing.
+    while is_recoverable_terminator(mut p) {
+        let _ = take_tok(mut p)
+        let sep = peek_tok_kind(mut p)
+        if sep != TokKind.Semi && sep != TokKind.Newline && sep != TokKind.Amp {
+            break
+        }
+        while peek_tok_kind(mut p) == TokKind.Semi
+            || peek_tok_kind(mut p) == TokKind.Newline
+            || peek_tok_kind(mut p) == TokKind.Amp {
+            let _ = take_tok(mut p)
+        }
+        let more = parse_compound_list(mut p, false, false, false)
+        statements.append_move(move more)
+    }
+    // Drain any remaining heredocs if script ended without trailing newline
+    read_pending_heredocs(mut p)
+    let resolved = resolve_heredocs_in_stmts(move statements, mut p.heredocs)
+    ShellScript { statements: resolved }
+}
+
+/// Parse a POSIX/Bash command string into an AST (tolerant, pure, bounded).
+pub fn parse_script(input: str) -> ShellScript {
+    parse_script_depth(input, 0)
+}

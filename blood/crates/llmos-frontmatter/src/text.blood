@@ -1,0 +1,433 @@
+namespace llmos_frontmatter
+
+/// Exact Python `str.strip` whitespace character set (29 Unicode code points).
+/// Includes C0/NEL/Unicode spaces and \x1c-\x1f, excludes U+FEFF.
+pub fn is_python_whitespace(cp: u32) -> bool {
+    match cp {
+        0x0009 | 0x000A | 0x000B | 0x000C | 0x000D => true
+        0x001C | 0x001D | 0x001E | 0x001F | 0x0020 => true
+        0x0085 | 0x00A0 | 0x1680 => true
+        0x2000 | 0x2001 | 0x2002 | 0x2003 | 0x2004 | 0x2005 | 0x2006 | 0x2007 | 0x2008 | 0x2009 | 0x200A => true
+        0x2028 | 0x2029 | 0x202F | 0x205F | 0x3000 => true
+        _ => false
+    }
+}
+
+/// Exact Python `str.splitlines` single code point breaks (excluding \r\n handled separately).
+priv fn is_python_line_break_cp(cp: u32) -> bool {
+    match cp {
+        0x000A | 0x000B | 0x000C | 0x000D => true
+        0x001C | 0x001D | 0x001E => true
+        0x0085 | 0x2028 | 0x2029 => true
+        _ => false
+    }
+}
+
+/// Control characters disallowed in canonical simple single-line scalars:
+/// C0 (0x00..0x1F), DEL (0x7F), NEL (0x85), LS (0x2028), PS (0x2029).
+pub fn is_unrepresentable_cp(cp: u32) -> bool {
+    cp < 0x20 || cp == 0x7F || cp == 0x85 || cp == 0x2028 || cp == 0x2029
+}
+
+pub fn has_unrepresentable(s: str) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        if is_unrepresentable_cp(d.c) {
+            return true
+        }
+        i += d.len
+    }
+    false
+}
+
+/// Copy a UTF-8 substring into an owned `str`.
+pub fn slice_owned(s: str, a: u64, b: u64) -> str {
+    let v: view str = s[a..b]
+    v.to_owned()
+}
+
+/// Trim trailing Python whitespace.
+pub fn rstrip_py(s: str) -> str {
+    let n = s.len()
+    let i: u64 = 0
+    let end: u64 = 0
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        if !is_python_whitespace(d.c) {
+            end = i + d.len
+        }
+        i += d.len
+    }
+    slice_owned(s, 0, end)
+}
+
+/// Trim leading and trailing Python whitespace.
+pub fn strip_py(s: str) -> str {
+    let n = s.len()
+    let i: u64 = 0
+    let start: u64 = n
+    let end: u64 = 0
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        if !is_python_whitespace(d.c) {
+            if start == n {
+                start = i
+            }
+            end = i + d.len
+        }
+        i += d.len
+    }
+    if start == n {
+        ""
+    } else {
+        slice_owned(s, start, end)
+    }
+}
+
+/// Compare two UTF-8 strings by Unicode code point order.
+/// Unsigned UTF-8 byte order equals Unicode scalar value order.
+pub fn cmp_code_points(a: str, b: str) -> Ordering {
+    std.text.cmp(a, b)
+}
+
+/// Split text on Python line breaks (`\r\n` or `[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]`).
+pub fn split_python_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = s.len()
+    let i: u64 = 0
+    let line_start: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '\r' && i + 1 < n && s.byte(i + 1) == '\n' {
+            out.push(slice_owned(s, line_start, i))
+            i += 2
+            line_start = i
+        } else if b < 0x80 {
+            if is_python_line_break_cp(b.to_u32()) {
+                out.push(slice_owned(s, line_start, i))
+                i += 1
+                line_start = i
+            } else {
+                i += 1
+            }
+        } else {
+            let d = std.text.decode_char(s, i)
+            if is_python_line_break_cp(d.c) {
+                out.push(slice_owned(s, line_start, i))
+                i += d.len
+                line_start = i
+            } else {
+                i += d.len
+            }
+        }
+    }
+    out.push(slice_owned(s, line_start, n))
+    out
+}
+
+/// Trim trailing Python whitespace on a body line, keeping a trailing run of
+/// two or more ASCII spaces on a non-empty line (CommonMark hard line break).
+pub fn body_line(line: str) -> str {
+    let content = rstrip_py(line)
+    if content.is_empty() {
+        return ""
+    }
+    let spaces: u64 = 0
+    let j = line.len()
+    while j > 0 && line.byte(j - 1) == ' ' {
+        spaces += 1
+        j -= 1
+    }
+    if spaces >= 2 {
+        let b = std.text.Builder.new()
+        b.push_str(content)
+        for _ in 0..spaces {
+            b.push_byte(' ')
+        }
+        b.finish()
+    } else {
+        content
+    }
+}
+
+/// Assemble canonical frontmatter lines and body into full note text.
+pub fn assemble(lines: Vec<str>, body: str) -> str {
+    let raw_body = split_python_lines(body)
+    let body_lines: Vec<str> = Vec.with_capacity(raw_body.len())
+    for line in raw_body {
+        body_lines.push(body_line(line))
+    }
+    while body_lines.len() > 0 && body_lines[body_lines.len() - 1].is_empty() {
+        body_lines.truncate(body_lines.len() - 1)
+    }
+    let start: u64 = 0
+    while start < body_lines.len() && body_lines[start].is_empty() {
+        start += 1
+    }
+    let out = std.text.Builder.new()
+    out.push_str("---\n")
+    for line in lines {
+        out.push_str(line)
+        out.push_byte('\n')
+    }
+    out.push_str("---\n\n")
+    for idx in start..body_lines.len() {
+        out.push_str(body_lines[idx])
+        out.push_byte('\n')
+    }
+    out.finish()
+}
+
+pub struct SplitBlock {
+    pub block: str
+    pub body: str
+}
+
+/// Split a note into its raw frontmatter block (without surrounding `---` lines)
+/// and body (with leading newlines stripped).
+pub fn split_frontmatter(text: str) -> SplitBlock fails { FrontmatterError } {
+    if !text.starts_with("---\n") {
+        fail FrontmatterError.Missing {
+            message: "note has no frontmatter block (must start with '---')"
+        }
+    }
+    let block: str = ""
+    let body_start: u64 = 0
+    if text.starts_with("---\n---\n") {
+        block = ""
+        body_start = 8
+    } else {
+        let end = text.find_from("\n---\n", 4) catch {
+            NotFound => fail FrontmatterError.Missing {
+                message: "note's frontmatter block is never closed with '---'"
+            }
+        }
+        block = slice_owned(text, 4, end)
+        body_start = end + 5
+    }
+    while body_start < text.len() && text.byte(body_start) == '\n' {
+        body_start += 1
+    }
+    SplitBlock { block, body: slice_owned(text, body_start, text.len()) }
+}
+
+/// YAML indicators that cannot start a canonical plain scalar: `[]{}&*!|>'\"%@`#,?:`
+pub fn is_yaml_indicator(b: u8) -> bool {
+    match b {
+        '[' | ']' | '{' | '}' | '&' | '*' | '!' | '|' | '>' | '\'' | '"' | '%' | '@' | '`' | '#' | ',' | '?' | ':' => true
+        _ => false
+    }
+}
+
+/// Whether a canonical simple scalar must be double-quoted.
+pub fn needs_quotes(value: str) -> bool {
+    if value.is_empty() {
+        return true
+    }
+    if is_yaml_indicator(value.byte(0)) {
+        return true
+    }
+    if value == "-" || value.starts_with("- ") || value.ends_with(":") {
+        return true
+    }
+    if value != strip_py(value) {
+        return true
+    }
+    if value.contains(": ") || value.contains(" #") {
+        return true
+    }
+    false
+}
+
+/// Double-quote a simple single-line string (escaping `\` and `"`).
+pub fn double_quoted(value: str) -> str {
+    let b = std.text.Builder.new()
+    b.push_byte('"')
+    let n = value.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = value.byte(i)
+        if ch == '\\' {
+            b.push_str("\\\\")
+            i += 1
+        } else if ch == '"' {
+            b.push_str("\\\"")
+            i += 1
+        } else if ch < 0x80 {
+            b.push_byte(ch)
+            i += 1
+        } else {
+            let d = std.text.decode_char(value, i)
+            let _ = b.push_scalar(d.c)
+            i += d.len
+        }
+    }
+    b.push_byte('"')
+    b.finish()
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_oct_digit(b: u8) -> bool {
+    b >= '0' && b <= '7'
+}
+
+priv fn is_hex_digit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+/// Exact match for `TYPED_LOOKING` regex in `cli/src/frontmatter.ts`.
+/// Matches text that bare YAML 1.1 or 1.2 would read as null, bool, or number.
+pub fn is_typed_looking(value: str) -> bool {
+    match value {
+        "~" | "null" | "Null" | "NULL" => return true
+        "true" | "True" | "TRUE" | "false" | "False" | "FALSE" => return true
+        "y" | "Y" | "yes" | "Yes" | "YES" | "n" | "N" | "no" | "No" | "NO" => return true
+        "on" | "On" | "ON" | "off" | "Off" | "OFF" => return true
+        ".nan" | ".NaN" | ".NAN" => return true
+        _ => ()
+    }
+    let n = value.len()
+    if n == 0 {
+        return false
+    }
+    let start: u64 = 0
+    if value.byte(0) == '+' || value.byte(0) == '-' {
+        start = 1
+        if start >= n {
+            return false
+        }
+    }
+    let rest: view str = value[start..n]
+    if rest == ".inf" || rest == ".Inf" || rest == ".INF" {
+        return true
+    }
+    // 0o[0-7_]+ | 0x[0-9a-fA-F_]+ | 0b[01_]+
+    if rest.len() >= 3 && rest.byte(0) == '0' {
+        let base = rest.byte(1)
+        if base == 'o' {
+            let ok = for i in 2..rest.len() {
+                let c = rest.byte(i)
+                if !is_oct_digit(c) && c != '_' {
+                    break false
+                }
+            } else { true }
+            if ok { return true }
+        } else if base == 'x' {
+            let ok = for i in 2..rest.len() {
+                let c = rest.byte(i)
+                if !is_hex_digit(c) && c != '_' {
+                    break false
+                }
+            } else { true }
+            if ok { return true }
+        } else if base == 'b' {
+            let ok = for i in 2..rest.len() {
+                let c = rest.byte(i)
+                if c != '0' && c != '1' && c != '_' {
+                    break false
+                }
+            } else { true }
+            if ok { return true }
+        }
+    }
+    // Try sexagesimal: [0-9][0-9_]*(:[0-5]?[0-9])+(\.[0-9_]*)?
+    if is_ascii_digit(rest.byte(0)) {
+        let i: u64 = 1
+        while i < rest.len() && (is_ascii_digit(rest.byte(i)) || rest.byte(i) == '_') {
+            i += 1
+        }
+        // Plain integer: [0-9][0-9_]*
+        if i == rest.len() {
+            return true
+        }
+        // Sexagesimal if ':' follows
+        if rest.byte(i) == ':' {
+            let j = i
+            let groups: u64 = 0
+            let bad = false
+            while j < rest.len() && rest.byte(j) == ':' {
+                j += 1
+                if j >= rest.len() {
+                    bad = true
+                    break
+                }
+                let d1 = rest.byte(j)
+                if !is_ascii_digit(d1) {
+                    bad = true
+                    break
+                }
+                if j + 1 < rest.len() && is_ascii_digit(rest.byte(j + 1)) {
+                    if d1 > '5' {
+                        bad = true
+                        break
+                    }
+                    j += 2
+                } else {
+                    j += 1
+                }
+                groups += 1
+            }
+            if !bad && groups >= 1 {
+                if j == rest.len() {
+                    return true
+                }
+                if rest.byte(j) == '.' {
+                    j += 1
+                    while j < rest.len() && (is_ascii_digit(rest.byte(j)) || rest.byte(j) == '_') {
+                        j += 1
+                    }
+                    if j == rest.len() {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    // Float: (\.[0-9_]+|[0-9][0-9_]*(\.[0-9_]*)?)([eE][-+]?[0-9]+)?
+    let p: u64 = 0
+    if rest.byte(0) == '.' {
+        p = 1
+        let digits: u64 = 0
+        while p < rest.len() && (is_ascii_digit(rest.byte(p)) || rest.byte(p) == '_') {
+            p += 1
+            digits += 1
+        }
+        if digits == 0 {
+            return false
+        }
+    } else if is_ascii_digit(rest.byte(0)) {
+        p = 1
+        while p < rest.len() && (is_ascii_digit(rest.byte(p)) || rest.byte(p) == '_') {
+            p += 1
+        }
+        if p < rest.len() && rest.byte(p) == '.' {
+            p += 1
+            while p < rest.len() && (is_ascii_digit(rest.byte(p)) || rest.byte(p) == '_') {
+                p += 1
+            }
+        }
+    } else {
+        return false
+    }
+    if p == rest.len() {
+        return true
+    }
+    if rest.byte(p) == 'e' || rest.byte(p) == 'E' {
+        p += 1
+        if p < rest.len() && (rest.byte(p) == '+' || rest.byte(p) == '-') {
+            p += 1
+        }
+        let exp_digits: u64 = 0
+        while p < rest.len() && is_ascii_digit(rest.byte(p)) {
+            p += 1
+            exp_digits += 1
+        }
+        return exp_digits >= 1 && p == rest.len()
+    }
+    false
+}

@@ -1,3 +1,8 @@
 Workspace {
-    members: ["crates/*"]
+    members: [
+        "crates/*"
+        "crates/llmos-frontmatter/oracle"
+        "crates/llmos-shell/lib"
+        "crates/llmos-shell/oracle"
+    ]
 }

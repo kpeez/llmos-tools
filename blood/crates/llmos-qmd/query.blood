@@ -1,0 +1,564 @@
+namespace llmos_qmd
+
+/// ASCII lowercase conversion used by query sanitizers, model matchers, and snippet scoring.
+pub fn to_ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let bytes = std.bytes.of_str(s)
+    for b in bytes {
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => s.clone()
+    }
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}
+
+priv fn is_cjk_codepoint(cp: u32) -> bool {
+    // Han (CJK Unified Ideographs + Extensions A/B + Compatibility)
+    (cp >= 0x4E00 && cp <= 0x9FFF)
+        || (cp >= 0x3400 && cp <= 0x4DBF)
+        || (cp >= 0xF900 && cp <= 0xFAFF)
+        || (cp >= 0x20000 && cp <= 0x2CEAF)
+        // Hiragana & Katakana
+        || (cp >= 0x3040 && cp <= 0x309F)
+        || (cp >= 0x30A0 && cp <= 0x30FF)
+        || (cp >= 0x31F0 && cp <= 0x31FF)
+        // Hangul
+        || (cp >= 0xAC00 && cp <= 0xD7AF)
+        || (cp >= 0x1100 && cp <= 0x11FF)
+        || (cp >= 0x3130 && cp <= 0x318F)
+}
+
+priv fn is_fts_word_char(cp: u32) -> bool {
+    if cp < 128 {
+        (cp >= 0x30 && cp <= 0x39)
+            || (cp >= 0x41 && cp <= 0x5A)
+            || (cp >= 0x61 && cp <= 0x7A)
+            || cp == 0x27
+            || cp == 0x5F
+    } else {
+        // Non-ASCII letters/digits/CJK (exclude common Unicode punctuation/symbols blocks).
+        !((cp >= 0x2000 && cp <= 0x206F)
+            || (cp >= 0x3000 && cp <= 0x303F)
+            || (cp >= 0xFF00 && cp <= 0xFF0F)
+            || (cp >= 0xFF1A && cp <= 0xFF20)
+            || (cp >= 0xFF3B && cp <= 0xFF40)
+            || (cp >= 0xFF5B && cp <= 0xFF65))
+    }
+}
+
+priv fn push_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+priv fn contains_cjk(s: str) -> bool {
+    for cp in s.chars() {
+        if is_cjk_codepoint(cp) {
+            return true
+        }
+    }
+    false
+}
+
+/// Mirrors qmd 2.9.0 `normalizeCjkForFTS`: spaces every character in CJK runs so FTS5
+/// unicode61 indexes/searches CJK characters as adjacent tokens.
+pub fn normalize_cjk_for_fts(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let in_cjk = false
+    for cp in text.chars() {
+        if is_cjk_codepoint(cp) {
+            out.push_byte(' ')
+            push_utf8(mut out, cp)
+            in_cjk = true
+        } else {
+            if in_cjk {
+                out.push_byte(' ')
+                in_cjk = false
+            }
+            push_utf8(mut out, cp)
+        }
+    }
+    if in_cjk {
+        out.push_byte(' ')
+    }
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => text.clone()
+    }
+}
+
+/// Splits a term on FTS5 separator runs (`[^\p{L}\p{N}'_]+`) and lowercases each part,
+/// matching qmd 2.9.0 `splitFTS5CompoundTerm`.
+pub fn split_fts5_compound_term(term: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    for cp in term.chars() {
+        if is_fts_word_char(cp) {
+            let lower_cp: u32 = if cp >= 0x41u32 && cp <= 0x5Au32 { cp + 32u32 } else { cp }
+            push_utf8(mut cur, lower_cp)
+        } else if !cur.is_empty() {
+            let part = std.text.from_utf8_lossy(cur.view_of())
+            if !part.is_empty() {
+                parts.push(move part)
+            }
+            cur.clear()
+        }
+    }
+    if !cur.is_empty() {
+        let part = std.text.from_utf8_lossy(cur.view_of())
+        if !part.is_empty() {
+            parts.push(move part)
+        }
+    }
+    parts
+}
+
+priv fn sanitize_fts5_phrase(phrase: str) -> str {
+    let normalized = normalize_cjk_for_fts(phrase)
+    let all_parts: Vec<str> = []
+    let raw_words = normalized.split(" ")
+    for w in raw_words {
+        let trimmed = w.trim()
+        if !trimmed.is_empty() {
+            let sub = split_fts5_compound_term(trimmed)
+            for p in sub {
+                all_parts.push(p.clone())
+            }
+        }
+    }
+    std.text.join(all_parts, " ")
+}
+
+/// Builds an FTS5 MATCH expression matching qmd 2.9.0 `buildFTS5Query`:
+/// - `"exact phrase"` -> `"exact phrase"`
+/// - `-term` / `-"phrase"` -> `NOT ...`
+/// - Compound terms (`multi-agent`, `DEC-0054`, `src/lib/i18n.ts`) -> `"multi agent"`
+/// - Plain terms -> `"term"*` (prefix match)
+/// - Returns `.None` when empty or negation-only.
+pub fn build_fts5_query(query: str) -> Option<str> {
+    let s = query.trim()
+    let len = s.len()
+    let positive: Vec<str> = []
+    let negative: Vec<str> = []
+    let i: u64 = 0
+
+    while i < len {
+        while i < len && is_ascii_ws(s.byte(i)) {
+            i += 1
+        }
+        if i >= len {
+            break
+        }
+
+        let negated = s.byte(i) == '-'
+        if negated {
+            i += 1
+        }
+        if i >= len {
+            break
+        }
+
+        if s.byte(i) == '"' {
+            let start = i + 1
+            i += 1
+            while i < len && s.byte(i) != '"' {
+                i += 1
+            }
+            let phrase_slice: view str = s[start..i]
+            let phrase = phrase_slice.trim()
+            if i < len && s.byte(i) == '"' {
+                i += 1
+            }
+            if !phrase.is_empty() {
+                let sanitized = sanitize_fts5_phrase(phrase)
+                if !sanitized.is_empty() {
+                    let fts_phrase = "\"$sanitized\""
+                    if negated {
+                        negative.push(move fts_phrase)
+                    } else {
+                        positive.push(move fts_phrase)
+                    }
+                }
+            }
+        } else {
+            let start = i
+            while i < len && !is_ascii_ws(s.byte(i)) && s.byte(i) != '"' {
+                i += 1
+            }
+            let term_slice: view str = s[start..i]
+            let term = term_slice.to_owned()
+            if contains_cjk(term) {
+                let sanitized = sanitize_fts5_phrase(term)
+                if !sanitized.is_empty() {
+                    let fts_phrase = "\"$sanitized\""
+                    if negated {
+                        negative.push(move fts_phrase)
+                    } else {
+                        positive.push(move fts_phrase)
+                    }
+                }
+            } else {
+                let parts = split_fts5_compound_term(term)
+                if parts.len() > 1 {
+                    let joined = std.text.join(parts, " ")
+                    let fts_term = "\"$joined\""
+                    if negated {
+                        negative.push(move fts_term)
+                    } else {
+                        positive.push(move fts_term)
+                    }
+                } else if parts.len() == 1 {
+                    let p0 = parts[0].clone()
+                    let fts_term = "\"$p0\"*"
+                    if negated {
+                        negative.push(move fts_term)
+                    } else {
+                        positive.push(move fts_term)
+                    }
+                }
+            }
+        }
+    }
+
+    if positive.is_empty() {
+        return .None
+    }
+
+    let out = std.text.join(positive, " AND ")
+    for neg in negative {
+        out.push(" NOT ")
+        out.push(neg)
+    }
+    .Some(out)
+}
+
+/// Maps FTS5 BM25 raw score (negative; lower is stronger) to qmd's `[0..1)` score.
+pub fn bm25_to_score(bm25_raw: f64) -> f64 {
+    let mag = std.f64.abs(bm25_raw)
+    mag / (1.0 + mag)
+}
+
+/// Rounds a score to two decimal places, matching `cli/src/qmd.ts` `SearchHit.score`.
+pub fn round2(v: f64) -> f64 {
+    std.f64.round(v * 100.0) / 100.0
+}
+
+/// Snippet extracted from a document body with diff-style line context header.
+pub struct SnippetResult {
+    pub line: u64
+    pub snippet: str
+}
+
+priv fn count_newlines(s: str) -> u64 {
+    let n: u64 = 0
+    for b in std.bytes.of_str(s) {
+        if b == '\n' {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn split_lines_exact(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let len = s.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < len {
+        if s.byte(i) == '\n' {
+            let seg: view str = s[start..i]
+            out.push(seg.to_owned())
+            start = i + 1
+        }
+        i += 1
+    }
+    let tail: view str = s[start..len]
+    out.push(tail.to_owned())
+    out
+}
+
+priv fn split_query_terms(query: str) -> Vec<str> {
+    let lower = to_ascii_lower(query)
+    let out: Vec<str> = []
+    let len = lower.len()
+    let i: u64 = 0
+    while i < len {
+        while i < len && is_ascii_ws(lower.byte(i)) {
+            i += 1
+        }
+        let start = i
+        while i < len && !is_ascii_ws(lower.byte(i)) {
+            i += 1
+        }
+        if i > start {
+            let tok: view str = lower[start..i]
+            out.push(tok.to_owned())
+        }
+    }
+    out
+}
+
+priv fn utf16_len(s: str) -> u64 {
+    let units: u64 = 0
+    for cp in s.chars() {
+        units += if cp >= 0x10000u32 { 2 } else { 1 }
+    }
+    units
+}
+
+priv fn truncate_utf16(s: str, max_units: u64) -> str {
+    let units: u64 = 0
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for cp in s.chars() {
+        let w: u64 = if cp >= 0x10000u32 { 2 } else { 1 }
+        if units + w > max_units {
+            break
+        }
+        push_utf8(mut out, cp)
+        units += w
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Mirrors qmd 2.9.0 `extractSnippet(body, query, maxLen, chunkPos)`.
+pub fn extract_snippet(body: str, query: str, max_len: u64, chunk_pos: Option<u64>) -> SnippetResult {
+    let total_lines = count_newlines(body) + 1
+    let search_body = body.clone()
+    let line_offset: u64 = 0
+    let context_start: u64 = 0
+
+    if chunk_pos is .Some(cp) {
+        let raw_start = if cp > 100 { cp - 100 } else { 0 }
+        context_start = body.floor_char_boundary(raw_start)
+        let raw_end = cp + 3700
+        let clamped_end = if raw_end < body.len() { body.floor_char_boundary(raw_end) } else { body.len() }
+        let slice_view: view str = body[context_start..clamped_end]
+        search_body = slice_view.to_owned()
+        if context_start > 0 {
+            let prefix_view: view str = body[0..context_start]
+            line_offset = count_newlines(prefix_view.to_owned())
+        }
+    }
+
+    let lines = split_lines_exact(search_body)
+    let query_terms = split_query_terms(query)
+    let best_line: u64 = 0
+    let best_score: f64 = -1.0
+
+    for idx in 0u64..lines.len() {
+        let line_lower = to_ascii_lower(lines[idx])
+        let score: f64 = 0.0
+        for term in query_terms {
+            if line_lower.contains(term) {
+                score += 1.0
+            }
+        }
+        if score > best_score {
+            best_score = score
+            best_line = idx
+        }
+    }
+
+    if chunk_pos is .Some(cp) {
+        if best_score <= 0.0 {
+            if cp == 0 {
+                return extract_snippet(body, query, max_len, .None)
+            }
+            if cp > context_start {
+                let rel = cp - context_start
+                let safe_rel = if rel < search_body.len() { search_body.floor_char_boundary(rel) } else { search_body.len() }
+                let head_view: view str = search_body[0..safe_rel]
+                best_line = count_newlines(head_view.to_owned())
+            } else {
+                best_line = 0
+            }
+        }
+    }
+
+    let start = if best_line > 0 { best_line - 1 } else { 0 }
+    let end = if best_line + 3 < lines.len() { best_line + 3 } else { lines.len() }
+    let snippet_lines: Vec<str> = []
+    for j in start..end {
+        snippet_lines.push(lines[j].clone())
+    }
+    let snippet_text = std.text.join(snippet_lines, "\n")
+
+    if chunk_pos is .Some(cp) {
+        if cp > 0 && snippet_text.trim().is_empty() {
+            return extract_snippet(body, query, max_len, .None)
+        }
+    }
+
+    let final_text = if utf16_len(snippet_text) > max_len && max_len >= 3 {
+        let t = truncate_utf16(snippet_text, max_len - 3)
+        t.push("...")
+        t
+    } else {
+        snippet_text
+    }
+
+    let absolute_start = line_offset + start + 1
+    let snippet_line_count = end - start
+    let lines_before = absolute_start - 1
+    let last_shown = absolute_start + snippet_line_count - 1
+    let lines_after = if total_lines > last_shown { total_lines - last_shown } else { 0 }
+    let header = "@@ -$absolute_start,$snippet_line_count @@ ($lines_before before, $lines_after after)"
+
+    SnippetResult {
+        line: line_offset + best_line + 1,
+        snippet: "$header\n$final_text",
+    }
+}
+
+/// Computes the Euclidean (L2) norm of a Float32 vector using f64 accumulation.
+pub fn l2_norm(v: [f32]) -> f64 {
+    let sum_sq: f64 = 0.0
+    for x in v {
+        let xd = x.to_f64()
+        sum_sq += xd * xd
+    }
+    std.f64.sqrt(sum_sq)
+}
+
+/// L2-normalizes `v` in place. Returns `false` if the vector has zero length.
+pub fn l2_normalize_in_place(mut v: [f32]) -> bool {
+    let norm = l2_norm(v)
+    if norm == 0.0 {
+        return false
+    }
+    for elem in mut v {
+        elem = (elem.to_f64() / norm).to_f32()
+    }
+    true
+}
+
+/// Computes cosine similarity between two equal-length Float32 vectors.
+pub fn cosine_similarity(a: [f32], b: [f32]) -> f64 {
+    if a.len() != b.len() || a.is_empty() {
+        return 0.0
+    }
+    let dot: f64 = 0.0
+    let norm_a: f64 = 0.0
+    let norm_b: f64 = 0.0
+    for i in 0u64..a.len() {
+        let xa = a[i].to_f64()
+        let xb = b[i].to_f64()
+        dot += xa * xb
+        norm_a += xa * xa
+        norm_b += xb * xb
+    }
+    let denom = std.f64.sqrt(norm_a) * std.f64.sqrt(norm_b)
+    if denom == 0.0 { 0.0 } else { dot / denom }
+}
+
+/// Item in a ranked retrieval list input/output for Reciprocal Rank Fusion.
+pub struct RrfItem {
+    pub file: str
+    pub title: str
+    pub score: f64
+}
+
+priv struct RrfAccum {
+    file: str
+    title: str
+    rrf_score: f64
+    top_rank: u64
+}
+
+/// Mirrors qmd 2.9.0 `reciprocalRankFusion(resultLists, weights, k = 60)`:
+/// weighted `1 / (k + rank + 1)` plus top-rank bonuses (`+0.05` for rank 0, `+0.02` for rank 1-2).
+pub fn rrf_fuse(lists: [Vec<RrfItem>], weights: [f64], k: f64) -> Vec<RrfItem> {
+    let by_file: Map<str, u64> = Map.new()
+    let entries: Vec<RrfAccum> = []
+
+    for list_idx in 0u64..lists.len() {
+        let weight = if list_idx < weights.len() { weights[list_idx] } else { 1.0 }
+        let list = lists[list_idx]
+        for rank in 0u64..list.len() {
+            let item = list[rank]
+            let contrib = weight / (k + (rank + 1).to_f64())
+            if by_file.get_cloned(item.file) is .Some(slot) {
+                let prev = entries[slot]
+                let new_top = if rank < prev.top_rank { rank } else { prev.top_rank }
+                entries[slot] = RrfAccum {
+                    file: prev.file.clone(),
+                    title: prev.title.clone(),
+                    rrf_score: prev.rrf_score + contrib,
+                    top_rank: new_top,
+                }
+            } else {
+                let idx = entries.len()
+                by_file.insert(item.file.clone(), idx)
+                entries.push(RrfAccum {
+                    file: item.file.clone(),
+                    title: item.title.clone(),
+                    rrf_score: contrib,
+                    top_rank: rank,
+                })
+            }
+        }
+    }
+
+    for i in 0u64..entries.len() {
+        let prev = entries[i]
+        let bonus: f64 = if prev.top_rank == 0 {
+            0.05
+        } else if prev.top_rank <= 2 {
+            0.02
+        } else {
+            0.0
+        }
+        if bonus > 0.0 {
+            entries[i] = RrfAccum {
+                file: prev.file.clone(),
+                title: prev.title.clone(),
+                rrf_score: prev.rrf_score + bonus,
+                top_rank: prev.top_rank,
+            }
+        }
+    }
+
+    entries.sort_by({ a, b =>
+        if a.rrf_score > b.rrf_score {
+            std.Ordering.Less
+        } else if a.rrf_score < b.rrf_score {
+            std.Ordering.Greater
+        } else if a.file < b.file {
+            std.Ordering.Less
+        } else if a.file > b.file {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    })
+
+    let out: Vec<RrfItem> = Vec.with_capacity(entries.len())
+    for e in entries {
+        out.push(RrfItem {
+            file: e.file.clone(),
+            title: e.title.clone(),
+            score: e.rrf_score,
+        })
+    }
+    out
+}

@@ -1,0 +1,382 @@
+namespace fm_oracle
+
+// Differential testing CLI harness for `llmos-frontmatter`.
+// Subcommands:
+//   normalize             Read raw note text from stdin, emit JSON result
+//   parse                 Read raw note text from stdin, emit JSON result
+//   read-lenient          Read raw note text from stdin, emit JSON result
+//   batch-files [--crlf]  Read file paths (one per line) from stdin, emit JSONL
+//                         with both `parse` and `normalize` results for each path
+//   mutate                Read JSON op script from stdin:
+//                         {"text":"...","ops":[{"op":"set_scalar","key":"...","value":"..."},...]}
+
+priv fn read_all_stdin() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut b)? > 0 {}
+    b.to_str()?
+}
+
+priv fn normalize_line_endings(s: str) -> str {
+    if !s.contains("\r") {
+        return s.clone()
+    }
+    let b = std.text.Builder.new()
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = s.byte(i)
+        if ch == '\r' {
+            b.push_byte('\n')
+            if i + 1 < n && s.byte(i + 1) == '\n' {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else if ch < 0x80 {
+            b.push_byte(ch)
+            i += 1
+        } else {
+            let d = std.text.decode_char(s, i)
+            let _ = b.push_scalar(d.c)
+            i += d.len
+        }
+    }
+    b.finish()
+}
+
+priv fn write_error_fields(mut w: std.json.Writer, e: llmos_frontmatter.FrontmatterError) {
+    w.field_str("error", e.error_name())
+    w.field_str("message", e.message())
+    match e {
+        .Missing { .. } => w.field_str("kind", "missing")
+        .Unsupported { .. } => w.field_str("kind", "unsupported")
+        .InvalidYaml { code, detail, line, column, .. } => {
+            w.field_str("kind", "invalid_yaml")
+            w.field_str("code", code)
+            w.field_str("detail", detail)
+            w.field_u64("line", line)
+            w.field_u64("column", column)
+        }
+        .Immutable { key, .. } => {
+            w.field_str("kind", "immutable")
+            w.field_str("key", key)
+        }
+    }
+}
+
+priv fn cmd_normalize(text: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    try {
+        let out = llmos_frontmatter.normalize(text)?
+        w.field_bool("ok", true)
+        w.field_str("output", out)
+    } catch {
+        e => {
+            w.field_bool("ok", false)
+            write_error_fields(mut w, e)
+        }
+    }
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn cmd_parse(text: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    try {
+        let parsed = llmos_frontmatter.parse(text)?
+        w.field_bool("ok", true)
+        w.key("properties")
+        llmos_frontmatter.write_properties_json(mut w, parsed.properties)
+        w.field_str("body", parsed.body)
+    } catch {
+        e => {
+            w.field_bool("ok", false)
+            write_error_fields(mut w, e)
+        }
+    }
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn cmd_read_lenient(text: str) -> str {
+    let res = llmos_frontmatter.read_lenient(text)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("properties")
+    llmos_frontmatter.write_properties_json(mut w, res.properties)
+    w.field_str("body", res.body)
+    match res.error {
+        .None => w.field_null("error")
+        .Some(e) => {
+            w.key("error")
+            w.begin_object()
+            write_error_fields(mut w, e)
+            w.end_object()
+        }
+    }
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+@derive(Copy)
+priv struct BadReq {}
+
+priv fn json_to_property_value(v: std.json.Value) -> llmos_frontmatter.PropertyValue fails { BadReq } {
+    if v.as_str() is .Some(s) {
+        return .Str(s)
+    }
+    if v.is_array() {
+        let items: Vec<llmos_frontmatter.PropertyValue> = []
+        for i in 0..v.len() {
+            let .Some(el) = v.at_view(i) else { fail BadReq {} }
+            items.push(json_to_property_value(el.to_owned())?)
+        }
+        return .List(move items)
+    }
+    if v.is_object() {
+        let entries: Vec<llmos_frontmatter.PropertyEntry> = []
+        match v {
+            .Object { keys, values } => {
+                for i in 0..keys.len() {
+                    let key = keys[i].clone()
+                    let val = json_to_property_value(values[i].clone())?
+                    entries.push(llmos_frontmatter.PropertyEntry { key, value: val })
+                }
+            }
+            _ => ()
+        }
+        return .Map(move entries)
+    }
+    fail BadReq {}
+}
+
+priv fn cmd_mutate(input: str) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    let parsed_req = try {
+        std.json.Value.parse(input)?
+    } catch {
+        std.json.Bad { .. } => {
+            w.field_bool("ok", false)
+            w.field_str("error", "BadJson")
+            w.field_str("message", "invalid JSON request")
+            w.end_object()
+            w.newline()
+            return w.finish()
+        }
+    }
+    try {
+        let fm = if parsed_req.get_view("text") is .Some(tv) {
+            let .Some(text) = tv.as_str() else {
+                fail llmos_frontmatter.FrontmatterError.Unsupported { message: "bad text field" }
+            }
+            llmos_frontmatter.Frontmatter.parse(text)?
+        } else if parsed_req.get_view("create") is .Some(cv) {
+            let body = match parsed_req.get_view("body") {
+                .Some(bv) => bv.as_str() ?? ""
+                .None => ""
+            }
+            let props = try {
+                match json_to_property_value(cv.to_owned())? {
+                    .Map(entries) => llmos_frontmatter.Properties.from_entries(move entries)
+                    _ => llmos_frontmatter.Properties.new()
+                }
+            } catch {
+                BadReq {} => fail llmos_frontmatter.FrontmatterError.Unsupported { message: "bad create object" }
+            }
+            llmos_frontmatter.Frontmatter.create(props, body)
+        } else {
+            fail llmos_frontmatter.FrontmatterError.Unsupported { message: "missing text or create field" }
+        }
+        let deleted_results: Vec<bool> = []
+        if parsed_req.get_view("ops") is .Some(ops_v) {
+            for i in 0..ops_v.len() {
+                let .Some(op_obj) = ops_v.at_view(i) else { continue }
+                let op_name = match op_obj.get_view("op") {
+                    .Some(ov) => ov.as_str() ?? ""
+                    .None => ""
+                }
+                match op_name {
+                    "set_scalar" => {
+                        let key = match op_obj.get_view("key") {
+                            .Some(kv) => kv.as_str() ?? ""
+                            .None => ""
+                        }
+                        let val = match op_obj.get_view("value") {
+                            .Some(vv) => vv.as_str() ?? ""
+                            .None => ""
+                        }
+                        fm.set_scalar(key, val)?
+                    }
+                    "set_in_map" => {
+                        let parent = match op_obj.get_view("parent") {
+                            .Some(pv) => pv.as_str() ?? ""
+                            .None => ""
+                        }
+                        let key = match op_obj.get_view("key") {
+                            .Some(kv) => kv.as_str() ?? ""
+                            .None => ""
+                        }
+                        let val = match op_obj.get_view("value") {
+                            .Some(vv) => vv.as_str() ?? ""
+                            .None => ""
+                        }
+                        fm.set_in_map(parent, key, val)?
+                    }
+                    "append_unique" => {
+                        let key = match op_obj.get_view("key") {
+                            .Some(kv) => kv.as_str() ?? ""
+                            .None => ""
+                        }
+                        let val = match op_obj.get_view("value") {
+                            .Some(vv) => vv.as_str() ?? ""
+                            .None => ""
+                        }
+                        fm.append_unique(key, val)?
+                    }
+                    "delete" => {
+                        let key = match op_obj.get_view("key") {
+                            .Some(kv) => kv.as_str() ?? ""
+                            .None => ""
+                        }
+                        deleted_results.push(fm.delete(key)?)
+                    }
+                    _ => ()
+                }
+            }
+        }
+        let out = fm.to_string()?
+        let props = fm.properties()?
+        w.field_bool("ok", true)
+        w.field_str("output", out)
+        w.key("properties")
+        llmos_frontmatter.write_properties_json(mut w, props)
+        w.key("deleted")
+        w.begin_array()
+        for d in deleted_results {
+            w.bool(d)
+        }
+        w.end_array()
+    } catch {
+        e => {
+            w.field_bool("ok", false)
+            write_error_fields(mut w, e)
+        }
+    }
+    w.end_object()
+    w.newline()
+    w.finish()
+}
+
+priv fn cmd_batch_files(crlf: bool) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    let raw_list = try {
+        read_all_stdin()?
+    } catch {
+        std.sys.IoError { .. } => return 2
+        std.Malformed { .. } => return 2
+    }
+    let paths = raw_list.split("\n")
+    for path in paths {
+        if path.is_empty() {
+            continue
+        }
+        let w = std.json.Writer.new()
+        w.begin_object()
+        w.field_str("path", path)
+        let raw_text = try {
+            std.sys.Fs.read_text(path)?
+        } catch {
+            std.sys.IoError { .. } => {
+                w.field_bool("io_ok", false)
+                w.end_object()
+                w.newline()
+                try { std.sys.Stdio.write_out(w.finish())? } catch { std.sys.IoError { .. } => return 2 }
+                continue
+            }
+            std.Malformed { .. } => {
+                w.field_bool("io_ok", false)
+                w.field_str("io_error", "invalid_utf8")
+                w.end_object()
+                w.newline()
+                try { std.sys.Stdio.write_out(w.finish())? } catch { std.sys.IoError { .. } => return 2 }
+                continue
+            }
+        }
+        let text = if crlf { normalize_line_endings(raw_text) } else { raw_text }
+        w.field_bool("io_ok", true)
+        w.key("parse")
+        w.begin_object()
+        try {
+            let p = llmos_frontmatter.parse(text)?
+            w.field_bool("ok", true)
+            w.key("properties")
+            llmos_frontmatter.write_properties_json(mut w, p.properties)
+            w.field_str("body", p.body)
+        } catch {
+            e => {
+                w.field_bool("ok", false)
+                write_error_fields(mut w, e)
+            }
+        }
+        w.end_object()
+        w.key("normalize")
+        w.begin_object()
+        try {
+            let out = llmos_frontmatter.normalize(text)?
+            w.field_bool("ok", true)
+            w.field_str("output", out)
+        } catch {
+            e => {
+                w.field_bool("ok", false)
+                write_error_fields(mut w, e)
+            }
+        }
+        w.end_object()
+        w.end_object()
+        w.newline()
+        try { std.sys.Stdio.write_out(w.finish())? } catch { std.sys.IoError { .. } => return 2 }
+    }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: fm-oracle <normalize|parse|read-lenient|mutate|batch-files [--crlf]>")
+        return 2
+    }
+    let cmd = args[0]
+    if cmd == "batch-files" {
+        let crlf = args.len() > 1 && args[1] == "--crlf"
+        return cmd_batch_files(crlf)
+    }
+    let input = try {
+        read_all_stdin()?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("failed to read stdin")
+            return 2
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("stdin is not valid UTF-8")
+            return 2
+        }
+    }
+    let out = match cmd {
+        "normalize" => cmd_normalize(input)
+        "parse" => cmd_parse(input)
+        "read-lenient" => cmd_read_lenient(input)
+        "mutate" => cmd_mutate(input)
+        _ => {
+            std.sys.Stdio.eprintln("unknown command: $cmd")
+            return 2
+        }
+    }
+    try { std.sys.Stdio.write_out(out)? } catch { std.sys.IoError { .. } => return 2 }
+    0
+}
