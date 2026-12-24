@@ -1,0 +1,6 @@
+.blood/
+*.o
+*.dylib
+*.so
+*.a
+llmos-qmd

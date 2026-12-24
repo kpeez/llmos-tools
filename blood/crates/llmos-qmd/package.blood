@@ -1,5 +1,40 @@
 Package {
     name: "llmos_qmd"
     version: "0.1.0"
-    caps: [.Env, .Fs, .Clock]
+    entry: "llmos_qmd.main"
+    ffi: Ffi {
+        symbols: [
+            "llmos_sqlite_*",
+            "llmos_llama_*",
+        ]
+        common: Link {
+            c_sources: [
+                "csrc/llmos_sqlite.c",
+                "csrc/llmos_llama.c",
+            ]
+            include_dirs: [
+                "csrc/include",
+            ]
+            c_flags: [
+                "-std=c11",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+            ]
+        }
+        macos: Link {
+            ld_flags: [
+                "-Wl,-rpath,@loader_path",
+            ]
+        }
+        linux: Link {
+            libs: [
+                "dl",
+                "m",
+            ]
+            ld_flags: [
+                r"-Wl,-rpath,$ORIGIN",
+            ]
+        }
+    }
 }

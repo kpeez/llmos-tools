@@ -1,0 +1,493 @@
+namespace llmos_qmd
+
+@derive(std.Json)
+priv struct InfoReport {
+    sqlite_version: str
+    sqlite_lib: str
+    vec_version: str
+    vec_path: str
+    open_ms: f64
+    collections: Vec<str>
+    active_paths: u64
+    unembedded_in: u64
+}
+
+@derive(std.Json)
+priv struct LexReport {
+    collection: str
+    query: str
+    fts5_query: str
+    ms: f64
+    hits: Vec<SearchHit>
+}
+
+@derive(std.Json)
+priv struct DocVecSample {
+    path: str
+    dims: u64
+    first8: Vec<f64>
+}
+
+@derive(std.Json)
+priv struct DocVecsReport {
+    collection: str
+    count: u64
+    ms: f64
+    samples: Vec<DocVecSample>
+}
+
+@derive(std.Json)
+priv struct EmbedReport {
+    model_path: str
+    llama_lib: str
+    formatted_text: str
+    dims: u64
+    pooling: i32
+    load_ms: f64
+    embed_cold_ms: f64
+    embed_warm_ms: f64
+    repeat_cosine: f64
+    norm: f64
+    vector: Vec<f64>
+}
+
+@derive(std.Json)
+priv struct VecSearchReport {
+    collection: str
+    query: str
+    llama_lib: str
+    dims: u64
+    load_ms: f64
+    embed_cold_ms: f64
+    embed_warm_ms: f64
+    search_ms: f64
+    norm: f64
+    vector_first16: Vec<f64>
+    hits: Vec<SearchHit>
+}
+
+@derive(std.Json)
+priv struct RrfHit {
+    path: str
+    title: str
+    rrf_score: f64
+}
+
+@derive(std.Json)
+priv struct ProbeReport {
+    sqlite_version: str
+    vec_version: str
+    llama_lib: str
+    ro_open_ok: bool
+    rw_open_ok: bool
+    collections: Vec<str>
+    active_paths: u64
+    unembedded_in: u64
+    doc_vector_count: u64
+    doc_vector_ms: f64
+    lex_ms: f64
+    lex_hit_count: u64
+    llama_load_ms: f64
+    embed_cold_ms: f64
+    embed_warm_ms: f64
+    embed_repeat_cosine: f64
+    vec_search_ms: f64
+    embed_dims: u64
+    embed_norm: f64
+    vec_hits: Vec<SearchHit>
+    rrf_top: Vec<RrfHit>
+}
+
+priv fn elapsed_ms(t0: u64, t1: u64) -> f64 {
+    let dt = if t1 >= t0 { t1 - t0 } else { 0 }
+    std.f64.round((dt.to_f64() / 1000000.0) * 100.0) / 100.0
+}
+
+priv fn vec_to_f64_prefix(v: [f32], max_n: u64) -> Vec<f64> {
+    let take = if v.len() < max_n { v.len() } else { max_n }
+    let out: Vec<f64> = Vec.with_capacity(take)
+    for i in 0u64..take {
+        out.push(v[i].to_f64())
+    }
+    out
+}
+
+priv fn parse_u64_or(args: [str], idx: u64, fallback: u64) -> u64 {
+    if idx < args.len() {
+        (try std.num.parse_u64(args[idx])).ok() ?? fallback
+    } else {
+        fallback
+    }
+}
+
+priv fn write_json_line(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("$s\n")?
+}
+
+priv fn cmd_info(args: [str]) needs { SqliteRaw, std.sys.Stdio, std.sys.Clock } fails { QmdError, std.sys.IoError } {
+    if args.len() < 2 {
+        fail QmdError.InvalidInput { message: "usage: llmos-qmd info <db_path> [collection]" }
+    }
+    let db_path = args[1]
+    let collection = if args.len() >= 3 { args[2] } else { "llmos" }
+    let t0 = std.sys.Clock.now()
+    let db = QmdDb.open(db_path, OpenMode.ReadOnly)?
+    defer db.close()
+    let vec_ver = db.load_vec("")?
+    let t1 = std.sys.Clock.now()
+
+    let cols = list_collections(db)?
+    let paths_count = match indexed_paths(db, collection)? {
+        .Some(ps) => ps.len(),
+        .None => 0,
+    }
+    let unemb = unembedded_in(db, collection)?
+    let report = InfoReport {
+        sqlite_version: sqlite_version()?,
+        sqlite_lib: sqlite_lib_path(),
+        vec_version: vec_ver,
+        vec_path: sqlite_vec_path(),
+        open_ms: elapsed_ms(t0, t1),
+        collections: move cols,
+        active_paths: paths_count,
+        unembedded_in: unemb,
+    }
+    write_json_line(std.json.encode(report))?
+}
+
+priv fn cmd_paths(args: [str]) needs { SqliteRaw, std.sys.Stdio } fails { QmdError, std.sys.IoError } {
+    if args.len() < 3 {
+        fail QmdError.InvalidInput { message: "usage: llmos-qmd paths <db_path> <collection>" }
+    }
+    let db = QmdDb.open(args[1], OpenMode.ReadOnly)?
+    defer db.close()
+    let .Some(paths) = indexed_paths(db, args[2])? else {
+        fail QmdError.CollectionMissing { name: args[2].clone() }
+    }
+    write_json_line(std.json.encode(paths))?
+}
+
+priv fn cmd_lex(args: [str]) needs { SqliteRaw, std.sys.Stdio, std.sys.Clock } fails { QmdError, std.sys.IoError } {
+    if args.len() < 4 {
+        fail QmdError.InvalidInput { message: "usage: llmos-qmd lex <db_path> <collection> <query> [limit]" }
+    }
+    let db_path = args[1]
+    let collection = args[2]
+    let query = args[3]
+    let limit = parse_u64_or(args, 4, 10)
+
+    let db = QmdDb.open(db_path, OpenMode.ReadOnly)?
+    defer db.close()
+    let fts_q = build_fts5_query(query) ?? ""
+    let t0 = std.sys.Clock.now()
+    let hits = search_lex(db, collection, query, limit)?
+    let t1 = std.sys.Clock.now()
+
+    let report = LexReport {
+        collection: collection.clone(),
+        query: query.clone(),
+        fts5_query: fts_q,
+        ms: elapsed_ms(t0, t1),
+        hits: move hits,
+    }
+    write_json_line(std.json.encode(report))?
+}
+
+priv fn cmd_docvecs(args: [str]) needs { SqliteRaw, std.sys.Stdio, std.sys.Clock } fails { QmdError, std.sys.IoError } {
+    if args.len() < 3 {
+        fail QmdError.InvalidInput { message: "usage: llmos-qmd docvecs <db_path> <collection> [sample_count]" }
+    }
+    let db_path = args[1]
+    let collection = args[2]
+    let sample_n = parse_u64_or(args, 3, 5)
+
+    let db = QmdDb.open(db_path, OpenMode.ReadOnly)?
+    defer db.close()
+    let _ = db.load_vec("")?
+    let t0 = std.sys.Clock.now()
+    let .Some(vecs) = document_vectors(db, collection)? else {
+        fail QmdError.CollectionMissing { name: collection.clone() }
+    }
+    let t1 = std.sys.Clock.now()
+
+    let samples: Vec<DocVecSample> = []
+    let take = if vecs.len() < sample_n { vecs.len() } else { sample_n }
+    for i in 0u64..take {
+        let dv = vecs[i]
+        samples.push(DocVecSample {
+            path: dv.path.clone(),
+            dims: dv.vector.len(),
+            first8: vec_to_f64_prefix(dv.vector.view_of(), 8),
+        })
+    }
+
+    let report = DocVecsReport {
+        collection: collection.clone(),
+        count: vecs.len(),
+        ms: elapsed_ms(t0, t1),
+        samples: move samples,
+    }
+    write_json_line(std.json.encode(report))?
+}
+
+priv fn cmd_embed(args: [str]) needs { LlamaRaw, std.sys.Stdio, std.sys.Clock } fails { QmdError, std.sys.IoError } {
+    if args.len() < 3 {
+        fail QmdError.InvalidInput { message: "usage: llmos-qmd embed <model_path> <query> [--raw|--doc]" }
+    }
+    let model_path = args[1]
+    let query = args[2]
+    let mode_flag = if args.len() >= 4 { args[3] } else { "" }
+
+    let lib = llama_init("")?
+    defer llama_shutdown()
+
+    let t0 = std.sys.Clock.now()
+    let emb = LlamaEmbedder.load(model_path, 2048, 999)?
+    defer emb.close()
+    let t1 = std.sys.Clock.now()
+
+    let formatted = if mode_flag == "--raw" {
+        query.clone()
+    } else if mode_flag == "--doc" {
+        format_doc_for_embedding(query, "", model_path)
+    } else {
+        format_query_for_embedding(query, model_path)
+    }
+
+    let v1 = if mode_flag == "--doc" {
+        emb.embed_document(query, "", model_path)?
+    } else {
+        emb.embed_raw(formatted)?
+    }
+    let t2 = std.sys.Clock.now()
+    let v2 = emb.embed_raw(formatted)?
+    let t3 = std.sys.Clock.now()
+
+    let report = EmbedReport {
+        model_path: model_path.clone(),
+        llama_lib: lib,
+        formatted_text: formatted,
+        dims: emb.dims(),
+        pooling: emb.pooling_type(),
+        load_ms: elapsed_ms(t0, t1),
+        embed_cold_ms: elapsed_ms(t1, t2),
+        embed_warm_ms: elapsed_ms(t2, t3),
+        repeat_cosine: cosine_similarity(v1.view_of(), v2.view_of()),
+        norm: l2_norm(v1.view_of()),
+        vector: vec_to_f64_prefix(v1.view_of(), v1.len()),
+    }
+    write_json_line(std.json.encode(report))?
+}
+
+priv fn cmd_vec(args: [str]) needs { SqliteRaw, LlamaRaw, std.sys.Stdio, std.sys.Clock } fails { QmdError, std.sys.IoError } {
+    if args.len() < 5 {
+        fail QmdError.InvalidInput { message: "usage: llmos-qmd vec <db_path> <collection> <model_path> <query> [limit]" }
+    }
+    let db_path = args[1]
+    let collection = args[2]
+    let model_path = args[3]
+    let query = args[4]
+    let limit = parse_u64_or(args, 5, 10)
+
+    let db = QmdDb.open(db_path, OpenMode.ReadOnly)?
+    defer db.close()
+    let _ = db.load_vec("")?
+
+    let lib = llama_init("")?
+    defer llama_shutdown()
+
+    let t0 = std.sys.Clock.now()
+    let emb = LlamaEmbedder.load(model_path, 2048, 999)?
+    defer emb.close()
+    let t1 = std.sys.Clock.now()
+
+    let qvec = emb.embed_query(query, model_path)?
+    let t2 = std.sys.Clock.now()
+    let _ = emb.embed_query(query, model_path)?
+    let t3 = std.sys.Clock.now()
+
+    let hits = search_vec_by_embedding(db, collection, query, qvec.view_of(), limit)?
+    let t4 = std.sys.Clock.now()
+
+    let report = VecSearchReport {
+        collection: collection.clone(),
+        query: query.clone(),
+        llama_lib: lib,
+        dims: emb.dims(),
+        load_ms: elapsed_ms(t0, t1),
+        embed_cold_ms: elapsed_ms(t1, t2),
+        embed_warm_ms: elapsed_ms(t2, t3),
+        search_ms: elapsed_ms(t3, t4),
+        norm: l2_norm(qvec.view_of()),
+        vector_first16: vec_to_f64_prefix(qvec.view_of(), 16),
+        hits: move hits,
+    }
+    write_json_line(std.json.encode(report))?
+}
+
+priv fn cmd_probe(args: [str]) needs { SqliteRaw, LlamaRaw, std.sys.Stdio, std.sys.Clock } fails { QmdError, std.sys.IoError } {
+    if args.len() < 5 {
+        fail QmdError.InvalidInput { message: "usage: llmos-qmd probe <db_path> <collection> <model_path> <query>" }
+    }
+    let db_path = args[1]
+    let collection = args[2]
+    let model_path = args[3]
+    let query = args[4]
+
+    // Verify ReadOnly open first, then ReadWrite open (on scratch copy).
+    let vec_ver = ""
+    let cols: Vec<str> = []
+    let paths_count: u64 = 0
+    let unemb: u64 = 0
+    let dv_count: u64 = 0
+    let doc_vector_ms: f64 = 0.0
+    let lex_ms: f64 = 0.0
+    let lex_hits: Vec<SearchHit> = []
+    {
+        let ro_db = QmdDb.open(db_path, OpenMode.ReadOnly)?
+        defer ro_db.close()
+        vec_ver = ro_db.load_vec("")?
+        cols = list_collections(ro_db)?
+        paths_count = match indexed_paths(ro_db, collection)? {
+            .Some(ps) => ps.len(),
+            .None => 0,
+        }
+        unemb = unembedded_in(ro_db, collection)?
+        let t_dv0 = std.sys.Clock.now()
+        dv_count = match document_vectors(ro_db, collection)? {
+            .Some(vs) => vs.len(),
+            .None => 0,
+        }
+        let t_dv1 = std.sys.Clock.now()
+        doc_vector_ms = elapsed_ms(t_dv0, t_dv1)
+        let t_lex0 = std.sys.Clock.now()
+        lex_hits = search_lex(ro_db, collection, query, 10)?
+        let t_lex1 = std.sys.Clock.now()
+        lex_ms = elapsed_ms(t_lex0, t_lex1)
+    }
+
+    let rw_db = QmdDb.open(db_path, OpenMode.ReadWrite)?
+    defer rw_db.close()
+    let _ = rw_db.load_vec("")?
+
+    let lib = llama_init("")?
+    defer llama_shutdown()
+
+    let t_l0 = std.sys.Clock.now()
+    let emb = LlamaEmbedder.load(model_path, 2048, 999)?
+    defer emb.close()
+    let t_l1 = std.sys.Clock.now()
+
+    let qvec = emb.embed_query(query, model_path)?
+    let t_l2 = std.sys.Clock.now()
+    let qvec2 = emb.embed_query(query, model_path)?
+    let t_l3 = std.sys.Clock.now()
+
+    let vec_hits = search_vec_by_embedding(rw_db, collection, query, qvec.view_of(), 10)?
+    let t_l4 = std.sys.Clock.now()
+
+    let lex_list: Vec<RrfItem> = []
+    for h in lex_hits {
+        lex_list.push(RrfItem { file: h.path.clone(), title: h.title.clone(), score: h.raw_score })
+    }
+    let vec_list: Vec<RrfItem> = []
+    for h in vec_hits {
+        vec_list.push(RrfItem { file: h.path.clone(), title: h.title.clone(), score: h.raw_score })
+    }
+    let rrf_lists: Vec<Vec<RrfItem>> = [move lex_list, move vec_list]
+    let rrf_weights: Vec<f64> = [2.0, 2.0]
+    let fused = rrf_fuse(rrf_lists.view_of(), rrf_weights.view_of(), 60.0)
+    let rrf_top: Vec<RrfHit> = []
+    let rrf_take = if fused.len() < 5 { fused.len() } else { 5 }
+    for i in 0u64..rrf_take {
+        rrf_top.push(RrfHit {
+            path: fused[i].file.clone(),
+            title: fused[i].title.clone(),
+            rrf_score: fused[i].score,
+        })
+    }
+
+    let report = ProbeReport {
+        sqlite_version: sqlite_version()?,
+        vec_version: vec_ver,
+        llama_lib: lib,
+        ro_open_ok: true,
+        rw_open_ok: true,
+        collections: move cols,
+        active_paths: paths_count,
+        unembedded_in: unemb,
+        doc_vector_count: dv_count,
+        doc_vector_ms,
+        lex_ms,
+        lex_hit_count: lex_hits.len(),
+        llama_load_ms: elapsed_ms(t_l0, t_l1),
+        embed_cold_ms: elapsed_ms(t_l1, t_l2),
+        embed_warm_ms: elapsed_ms(t_l2, t_l3),
+        embed_repeat_cosine: cosine_similarity(qvec.view_of(), qvec2.view_of()),
+        vec_search_ms: elapsed_ms(t_l3, t_l4),
+        embed_dims: emb.dims(),
+        embed_norm: l2_norm(qvec.view_of()),
+        vec_hits: move vec_hits,
+        rrf_top: move rrf_top,
+    }
+    write_json_line(std.json.encode(report))?
+}
+
+priv fn dispatch(args: [str]) needs { SqliteRaw, LlamaRaw, std.sys.Stdio, std.sys.Clock } fails { QmdError, std.sys.IoError } {
+    if args.is_empty() {
+        fail QmdError.InvalidInput { message: "usage: llmos-qmd <info|paths|lex|docvecs|embed|vec|probe> ..." }
+    }
+    let cmd = args[0]
+    if cmd == "info" {
+        cmd_info(args)?
+    } else if cmd == "paths" {
+        cmd_paths(args)?
+    } else if cmd == "lex" {
+        cmd_lex(args)?
+    } else if cmd == "docvecs" {
+        cmd_docvecs(args)?
+    } else if cmd == "embed" {
+        cmd_embed(args)?
+    } else if cmd == "vec" {
+        cmd_vec(args)?
+    } else if cmd == "probe" {
+        cmd_probe(args)?
+    } else {
+        fail QmdError.InvalidInput { message: "unknown command '$cmd'" }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    let args = std.os.args()
+    provide { SqliteRaw, LlamaRaw } {
+        try {
+            dispatch(args.view_of())?
+            0
+        } catch {
+            QmdError.Sqlite { code, message } => {
+                std.sys.Stdio.eprintln("sqlite error ($code): $message")
+                1
+            }
+            QmdError.CollectionMissing { name } => {
+                std.sys.Stdio.eprintln("qmd collection '$name' not found")
+                1
+            }
+            QmdError.NoVectorIndex { message } => {
+                std.sys.Stdio.eprintln("vector index unavailable: $message")
+                1
+            }
+            QmdError.Llama { message } => {
+                std.sys.Stdio.eprintln("llama error: $message")
+                1
+            }
+            QmdError.InvalidInput { message } => {
+                std.sys.Stdio.eprintln("invalid input: $message")
+                1
+            }
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("io error: ${std.text.show(kind)}")
+                1
+            }
+        }
+    }
+}

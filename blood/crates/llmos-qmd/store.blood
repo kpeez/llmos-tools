@@ -1,0 +1,411 @@
+namespace llmos_qmd
+
+/// Maximum document body size loaded per search hit, matching qmd 2.9.0 `BODY_CAP_CHARS`.
+pub const BODY_CAP_CHARS: i64 = 262144
+/// Maximum `k` accepted by sqlite-vec v0.1.9 in `MATCH` KNN queries.
+pub const SQLITE_VEC_MAX_K: u64 = 4096
+
+/// Single search hit matching `cli/src/qmd.ts` `SearchHit` plus raw unrounded score and chunk position.
+@derive(std.Json)
+pub struct SearchHit {
+    pub path: str
+    pub title: str
+    pub score: f64
+    pub raw_score: f64
+    pub line: u64
+    pub chunk_pos: i64
+    pub snippet: str
+}
+
+/// Mean L2-normalized Float32 embedding for one active document.
+pub struct DocVector {
+    pub path: str
+    pub vector: Vec<f32>
+}
+
+/// Lists collection names registered in `store_collections`.
+pub fn list_collections(db: QmdDb) -> Vec<str> needs { SqliteRaw } fails { QmdError } {
+    let stmt = db.prepare("SELECT name FROM store_collections ORDER BY name")?
+    defer stmt.finalize()
+    let out: Vec<str> = []
+    while stmt.step()? {
+        out.push(stmt.col_text(0))
+    }
+    out
+}
+
+/// Returns true if `collection` exists in `store_collections`.
+pub fn has_collection(db: QmdDb, collection: str) -> bool needs { SqliteRaw } fails { QmdError } {
+    let stmt = db.prepare("SELECT 1 FROM store_collections WHERE name = ? LIMIT 1")?
+    defer stmt.finalize()
+    stmt.bind_str(1, collection)?
+    stmt.step()?
+}
+
+priv fn require_collection(db: QmdDb, collection: str) needs { SqliteRaw } fails { QmdError } {
+    if !has_collection(db, collection)? {
+        fail QmdError.CollectionMissing { name: collection.clone() }
+    }
+}
+
+/// Returns sorted collection-relative paths of all active documents in `collection`,
+/// or `.None` when the collection does not exist (matching `cli/src/qmd.ts` `indexedPaths`).
+pub fn indexed_paths(db: QmdDb, collection: str) -> Option<Vec<str>> needs { SqliteRaw } fails { QmdError } {
+    if !has_collection(db, collection)? {
+        return .None
+    }
+    let stmt = db.prepare("SELECT path FROM documents WHERE collection = ? AND active = 1 ORDER BY path")?
+    defer stmt.finalize()
+    stmt.bind_str(1, collection)?
+    let paths: Vec<str> = []
+    while stmt.step()? {
+        paths.push(stmt.col_text(0))
+    }
+    .Some(paths)
+}
+
+/// Counts active distinct content hashes in `collection` that have no row in `content_vectors`,
+/// matching `cli/src/qmd.ts` `unembeddedIn`.
+pub fn unembedded_in(db: QmdDb, collection: str) -> u64 needs { SqliteRaw } fails { QmdError } {
+    let sql = """
+SELECT COUNT(DISTINCT d.hash) AS count FROM documents d
+WHERE d.collection = ? AND d.active = 1
+  AND NOT EXISTS (SELECT 1 FROM content_vectors cv WHERE cv.hash = d.hash)
+"""
+    let stmt = db.prepare(sql)?
+    defer stmt.finalize()
+    stmt.bind_str(1, collection)?
+    if stmt.step()? {
+        let c = stmt.col_i64(0)
+        if c > 0 { c.to_u64() } else { 0 }
+    } else {
+        0
+    }
+}
+
+/// Computes one L2-normalized Float32 mean chunk vector per active embedded document in `collection`,
+/// matching `cli/src/qmd.ts` `documentVectors`.
+///
+/// Queries `vectors_by_collection` one `rowid` at a time (never JOINing `vectors_by_collection`,
+/// which hangs sqlite-vec) and accumulates chunks in place since rows arrive ordered by `(d.path, vr.seq)`.
+pub fn document_vectors(db: QmdDb, collection: str) -> Option<Vec<DocVector>> needs { SqliteRaw } fails { QmdError } {
+    if !has_collection(db, collection)? {
+        return .None
+    }
+    if !db.has_vec() {
+        fail QmdError.NoVectorIndex { message: "sqlite-vec must be loaded before calling document_vectors" }
+    }
+    let chunk_sql = """
+SELECT d.path AS path, vr.id AS id
+FROM documents d
+JOIN vector_collection_ids vc ON vc.name = d.collection
+JOIN vector_rows vr ON vr.hash = d.hash AND vr.collection_id = vc.id
+WHERE d.collection = ? AND d.active = 1
+ORDER BY d.path, vr.seq
+"""
+    let chunks_stmt = db.prepare(chunk_sql)?
+    defer chunks_stmt.finalize()
+    chunks_stmt.bind_str(1, collection)?
+
+    let vec_stmt = db.prepare("SELECT embedding FROM vectors_by_collection WHERE rowid = ?")?
+    defer vec_stmt.finalize()
+
+    let results: Vec<DocVector> = []
+    let cur_path = ""
+    let cur_sum: Vec<f32> = []
+    let has_cur = false
+
+    while chunks_stmt.step()? {
+        let path = chunks_stmt.col_text(0)
+        let rowid = chunks_stmt.col_i64(1)
+
+        vec_stmt.reset()?
+        vec_stmt.bind_i64(1, rowid)?
+        if !vec_stmt.step()? {
+            continue
+        }
+
+        if has_cur && path != cur_path {
+            if !cur_sum.is_empty() && l2_normalize_in_place(mut cur_sum.view_of_mut()) {
+                let finished = std.mem.take(mut cur_sum)
+                results.push(DocVector { path: cur_path.clone(), vector: move finished })
+            } else {
+                cur_sum.clear()
+            }
+            has_cur = false
+        }
+
+        if !has_cur {
+            cur_sum = vec_stmt.col_f32_vec(0)
+            cur_path = move path
+            has_cur = !cur_sum.is_empty()
+        } else {
+            let _ = vec_stmt.col_add_f32_into(0, mut cur_sum.view_of_mut())
+        }
+    }
+
+    if has_cur && !cur_sum.is_empty() && l2_normalize_in_place(mut cur_sum.view_of_mut()) {
+        results.push(DocVector { path: cur_path, vector: move cur_sum })
+    }
+
+    .Some(results)
+}
+
+/// Runs BM25 lexical search over `documents_fts` scoped to `collection`, matching qmd 2.9.0
+/// `searchFTS` + `cli/src/qmd.ts` `search(..., mode: "keyword")`.
+pub fn search_lex(db: QmdDb, collection: str, query: str, limit: u64) -> Vec<SearchHit> needs { SqliteRaw } fails { QmdError } {
+    require_collection(db, collection)?
+    let .Some(fts_query) = build_fts5_query(query) else {
+        return []
+    }
+
+    let sql = """
+WITH fts_matches AS MATERIALIZED (
+  SELECT rowid, bm25(documents_fts, 1.5, 4.0, 1.0) AS bm25_score
+  FROM documents_fts
+  WHERE documents_fts MATCH ?
+)
+SELECT
+  d.path AS path,
+  d.title AS title,
+  CASE WHEN length(CAST(content.doc AS BLOB)) <= 262144 THEN content.doc ELSE substr(content.doc, 1, 262144) END AS body,
+  fm.bm25_score AS bm25_score,
+  'qmd://' || d.collection || '/' || d.path AS filepath
+FROM fts_matches fm
+JOIN documents d ON d.id = fm.rowid
+JOIN content ON content.hash = d.hash
+WHERE d.active = 1 AND d.collection = ?
+ORDER BY fm.bm25_score ASC, filepath ASC
+LIMIT ?
+"""
+    let stmt = db.prepare(sql)?
+    defer stmt.finalize()
+    stmt.bind_str(1, fts_query)?
+    stmt.bind_str(2, collection)?
+    stmt.bind_i64(3, limit.to_i64())?
+
+    let hits: Vec<SearchHit> = []
+    while stmt.step()? {
+        let path = stmt.col_text(0)
+        let title = stmt.col_text(1)
+        let body = stmt.col_text(2)
+        let bm25_raw = stmt.col_f64(3)
+        let raw_score = bm25_to_score(bm25_raw)
+        let sn = extract_snippet(body, query, 300, .None)
+        hits.push(SearchHit {
+            path,
+            title,
+            score: round2(raw_score),
+            raw_score,
+            line: sn.line,
+            chunk_pos: -1,
+            snippet: sn.snippet,
+        })
+    }
+    hits
+}
+
+@derive(Copy)
+priv struct VecMatchRow {
+    rowid: i64
+    distance: f64
+}
+
+priv struct VecResolvedDoc {
+    path: str
+    filepath: str
+    title: str
+    hash: str
+    chunk_pos: i64
+    distance: f64
+}
+
+priv fn format_rowid_json(matches: [VecMatchRow]) -> str {
+    let out = std.bytes.Bytes.with_capacity(matches.len() * 8 + 2)
+    out.push_byte('[')
+    for i in 0u64..matches.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        out.push_i64(matches[i].rowid)
+    }
+    out.push_byte(']')
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => "[]"
+    }
+}
+
+priv fn resolve_collection_id(db: QmdDb, collection: str) -> Option<i64> needs { SqliteRaw } fails { QmdError } {
+    let stmt = db.prepare("SELECT id FROM vector_collection_ids WHERE name = ? LIMIT 1")?
+    defer stmt.finalize()
+    stmt.bind_str(1, collection)?
+    if stmt.step()? {
+        .Some(stmt.col_i64(0))
+    } else {
+        .None
+    }
+}
+
+/// Runs exact two-step qmd 2.9.0 vector KNN search against `vectors_by_collection` for `collection`:
+/// Step 1: `vec0` partition KNN (no JOINs), doubling `k` from `limit * 3` up to 4096 until
+///         `limit` unique active documents are resolved or the partition is exhausted.
+/// Step 2: Resolve `rowid`s via `json_each(?)` -> `vector_rows` -> `content_vectors` -> `documents`,
+///         keeping each document's nearest chunk and tie-breaking by `filepath ASC`.
+pub fn search_vec_by_embedding(
+    db: QmdDb,
+    collection: str,
+    query_for_snippet: str,
+    query_vec: [f32],
+    limit: u64,
+) -> Vec<SearchHit> needs { SqliteRaw } fails { QmdError } {
+    require_collection(db, collection)?
+    if !db.has_vec() {
+        fail QmdError.NoVectorIndex { message: "sqlite-vec must be loaded before calling search_vec_by_embedding" }
+    }
+    if limit == 0 || query_vec.is_empty() {
+        return []
+    }
+    let .Some(collection_id) = resolve_collection_id(db, collection)? else {
+        return []
+    }
+
+    let knn_stmt = db.prepare(
+        "SELECT rowid, distance FROM vectors_by_collection WHERE embedding MATCH ? AND k = ? AND collection_id = ?"
+    )?
+    defer knn_stmt.finalize()
+
+    let resolve_sql = """
+SELECT
+  vr.id AS rowid,
+  cv.hash AS hash,
+  cv.pos AS pos,
+  d.path AS path,
+  'qmd://' || d.collection || '/' || d.path AS filepath,
+  d.title AS title
+FROM json_each(?) j
+JOIN vector_rows vr ON vr.id = j.value
+JOIN vector_collection_ids ci ON ci.id = vr.collection_id
+JOIN content_vectors cv ON cv.hash = vr.hash AND cv.seq = vr.seq
+JOIN documents d ON d.hash = vr.hash AND d.collection = ci.name
+JOIN content ON content.hash = d.hash
+WHERE d.active = 1
+"""
+    let resolve_stmt = db.prepare(resolve_sql)?
+    defer resolve_stmt.finalize()
+
+    let best_docs: Vec<VecResolvedDoc> = []
+    let k = limit * 3
+    loop (cur_k: u64 = k) {
+        let vec_k = if cur_k < 1 {
+            1
+        } else if cur_k > SQLITE_VEC_MAX_K {
+            SQLITE_VEC_MAX_K
+        } else {
+            cur_k
+        }
+
+        knn_stmt.reset()?
+        knn_stmt.bind_f32_vec(1, query_vec)?
+        knn_stmt.bind_i64(2, vec_k.to_i64())?
+        knn_stmt.bind_i64(3, collection_id)?
+
+        let matches: Vec<VecMatchRow> = []
+        let dist_by_rowid: Map<i64, f64> = Map.new()
+        while knn_stmt.step()? {
+            let rid = knn_stmt.col_i64(0)
+            let dist = knn_stmt.col_f64(1)
+            dist_by_rowid.insert(rid, dist)
+            matches.push(VecMatchRow { rowid: rid, distance: dist })
+        }
+
+        best_docs.clear()
+        if !matches.is_empty() {
+            let rowids_json = format_rowid_json(matches.view_of())
+            resolve_stmt.reset()?
+            resolve_stmt.bind_str(1, rowids_json)?
+
+            let best_idx: Map<str, u64> = Map.new()
+            while resolve_stmt.step()? {
+                let rid = resolve_stmt.col_i64(0)
+                let hash = resolve_stmt.col_text(1)
+                let pos = resolve_stmt.col_i64(2)
+                let path = resolve_stmt.col_text(3)
+                let filepath = resolve_stmt.col_text(4)
+                let title = resolve_stmt.col_text(5)
+                let distance = dist_by_rowid.get_cloned(rid) ?? 1.0
+                if best_idx.get_cloned(filepath) is .Some(slot) {
+                    if distance < best_docs[slot].distance {
+                        best_docs[slot] = VecResolvedDoc {
+                            path,
+                            filepath,
+                            title,
+                            hash,
+                            chunk_pos: pos,
+                            distance,
+                        }
+                    }
+                } else {
+                    let slot = best_docs.len()
+                    best_idx.insert(filepath.clone(), slot)
+                    best_docs.push(VecResolvedDoc {
+                        path,
+                        filepath,
+                        title,
+                        hash,
+                        chunk_pos: pos,
+                        distance,
+                    })
+                }
+            }
+        }
+
+        if best_docs.len() >= limit || matches.len() < vec_k || vec_k == SQLITE_VEC_MAX_K {
+            break
+        }
+        continue(cur_k * 2)
+    }
+
+    best_docs.sort_by({ a, b =>
+        if a.distance < b.distance {
+            std.Ordering.Less
+        } else if a.distance > b.distance {
+            std.Ordering.Greater
+        } else if a.filepath < b.filepath {
+            std.Ordering.Less
+        } else if a.filepath > b.filepath {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    })
+
+    let body_stmt = db.prepare(
+        "SELECT CASE WHEN length(CAST(doc AS BLOB)) <= 262144 THEN doc ELSE substr(doc, 1, 262144) END AS doc FROM content WHERE hash = ?"
+    )?
+    defer body_stmt.finalize()
+
+    let hits: Vec<SearchHit> = []
+    let take = if best_docs.len() < limit { best_docs.len() } else { limit }
+    for i in 0u64..take {
+        let doc = best_docs[i]
+        body_stmt.reset()?
+        body_stmt.bind_str(1, doc.hash)?
+        if !body_stmt.step()? {
+            continue
+        }
+        let body = body_stmt.col_text(0)
+        let raw_score = 1.0 - doc.distance
+        let cp: Option<u64> = if doc.chunk_pos >= 0 { .Some(doc.chunk_pos.to_u64()) } else { .None }
+        let sn = extract_snippet(body, query_for_snippet, 300, cp)
+        hits.push(SearchHit {
+            path: doc.path.clone(),
+            title: doc.title.clone(),
+            score: round2(raw_score),
+            raw_score,
+            line: sn.line,
+            chunk_pos: doc.chunk_pos,
+            snippet: sn.snippet,
+        })
+    }
+    hits
+}
