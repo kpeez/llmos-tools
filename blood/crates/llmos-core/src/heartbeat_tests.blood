@@ -1,0 +1,86 @@
+namespace llmos_core.heartbeat
+
+test "heartbeat_path uses absolute XDG_STATE_HOME, else HOME/.local/state" {
+    let env1: Map<str, str> = Map.new()
+    env1.insert("HOME", "/h")
+    env1.insert("XDG_STATE_HOME", "/s")
+    assert heartbeat_path(env1, "/fallback") == "/s/llmos/hooks.json"
+
+    let env2: Map<str, str> = Map.new()
+    env2.insert("HOME", "/h")
+    assert heartbeat_path(env2, "/fallback") == "/h/.local/state/llmos/hooks.json"
+
+    let env3: Map<str, str> = Map.new()
+    env3.insert("HOME", "/h")
+    env3.insert("XDG_STATE_HOME", "relative")
+    assert heartbeat_path(env3, "/fallback") == "/h/.local/state/llmos/hooks.json"
+
+    let env4: Map<str, str> = Map.new()
+    assert heartbeat_path(env4, "/fallback") == "/fallback/.local/state/llmos/hooks.json"
+}
+
+test "record_heartbeat keeps other agents' entries and writes camelCase JSON" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        let env: Map<str, str> = Map.new()
+        env.insert("HOME", "/home/u")
+        env.insert("XDG_STATE_HOME", "/home/u/state")
+
+        let b1 = Heartbeat {
+            time: "2026-10-08T12:00:00Z",
+            bun: "1.4.2",
+            bundle_sha256: "aaaa",
+            plugin_root: "/p/claude",
+        }
+        let b2 = Heartbeat {
+            time: "2026-10-08T12:05:00Z",
+            bun: "1.4.2",
+            bundle_sha256: "bbbb",
+            plugin_root: "/p/codex",
+        }
+        record_heartbeat("claude", move b1, env, "/home/u")?
+        record_heartbeat("codex", move b2, env, "/home/u")?
+
+        let raw: str = std.sys.Fs.read_text(heartbeat_path(env, "/home/u"))?
+        assert raw.contains("\"bundleSha256\"")
+        assert raw.contains("\"pluginRoot\"")
+        assert raw.ends_with("\n")
+
+        let all = read_heartbeats(env, "/home/u")
+        assert all.len() == 2u64
+        assert all.get_view("claude").is_some()
+        assert all.get_view("codex").is_some()
+        if all.get_view("claude") is .Some(c) {
+            assert c.bundle_sha256 == "aaaa"
+            assert c.plugin_root == "/p/claude"
+        }
+    }
+}
+
+test "read_heartbeats returns empty on missing/malformed JSON and skips bad entries" {
+    provide { std.sys.MemFs } {
+        let env: Map<str, str> = Map.new()
+        env.insert("XDG_STATE_HOME", "/st")
+        assert read_heartbeats(env, "/h").len() == 0u64
+
+        let path: str = heartbeat_path(env, "/h")
+        std.sys.Fs.make_dir_all("/st/llmos")?
+        std.sys.Fs.write(path, std.bytes.of_str("not json"))?
+        assert read_heartbeats(env, "/h").len() == 0u64
+
+        std.sys.Fs.write(
+            path,
+            std.bytes.of_str("{\"good\": {\"time\": \"t\", \"bun\": \"1\", \"bundleSha256\": \"h\", \"pluginRoot\": \"\"}, \"bad\": {\"time\": 123}}"),
+        )?
+        let parsed = read_heartbeats(env, "/h")
+        assert parsed.len() == 1u64
+        assert parsed.get_view("good").is_some()
+        assert parsed.get_view("bad").is_none()
+    }
+}
+
+test "file_sha256 matches known SHA-256 test vector" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/abc.txt", std.bytes.of_str("abc"))?
+        assert file_sha256("/abc.txt")? == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    }
+}

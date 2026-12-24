@@ -1,0 +1,971 @@
+namespace llmos_vault
+
+// ============================================================================
+// In-Memory Vault Model (`cli/src/vault.ts` + `vaultSignature` from `mcp.ts`)
+// ============================================================================
+
+pub struct NoteSource {
+    pub path: str
+    pub text: str
+    pub properties: llmos_frontmatter.Properties
+    pub body: str
+    pub has_frontmatter: bool
+    pub frontmatter_error: Option<llmos_frontmatter.FrontmatterError>
+}
+
+pub struct Note {
+    pub path: str
+    pub name: str
+    pub text: str
+    pub properties: llmos_frontmatter.Properties
+    pub body: str
+    pub has_frontmatter: bool
+    pub frontmatter_error: Option<llmos_frontmatter.FrontmatterError>
+    pub targets: Vec<str>
+}
+
+@derive(Eq, Show)
+pub struct BrokenLink {
+    pub path: str
+    pub target: str
+}
+
+pub struct NoteRecord {
+    pub name: str
+    pub path: str
+    pub properties: llmos_frontmatter.Properties
+    pub body: str
+}
+
+@derive(Eq, Show)
+pub struct Neighbors {
+    pub note: str
+    pub outgoing: Vec<str>
+    pub unresolved_outgoing: Vec<str>
+    pub backlinks: Vec<str>
+    pub topic_siblings: Vec<str>
+}
+
+@derive(Copy, Eq, Show)
+pub enum EdgeKind {
+    Link
+    TopicSibling
+}
+
+pub fn EdgeKind.as_str(k: EdgeKind) -> str {
+    match k {
+        .Link => "link"
+        .TopicSibling => "topic_sibling"
+    }
+}
+
+@derive(Eq, Show)
+pub struct SubgraphEdge {
+    pub from: str
+    pub to: str
+    pub kind: EdgeKind
+}
+
+@derive(Eq, Show)
+pub struct Subgraph {
+    pub root: str
+    pub nodes: Vec<str>
+    pub unresolved: Vec<str>
+    pub edges: Vec<SubgraphEdge>
+}
+
+@derive(Eq, Show)
+pub struct UnresolvedLink {
+    pub referrer: str
+    pub target: str
+}
+
+@derive(Eq, Show)
+pub struct LinkFindings {
+    pub orphans: Vec<str>
+    pub dead_ends: Vec<str>
+    pub unresolved_links: Vec<UnresolvedLink>
+}
+
+// ============================================================================
+// Wikilink & Property Link Extraction
+// ============================================================================
+
+priv fn is_vault_fence_open(line: str) -> Option<(u8, u64)> {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && i < 3 && line.byte(i) == ' ' {
+        i += 1
+    }
+    if i >= n { return .None }
+    let ch = line.byte(i)
+    if ch != '`' && ch != '~' { return .None }
+    let start = i
+    while i < n && line.byte(i) == ch { i += 1 }
+    let len = i - start
+    if len < 3 { return .None }
+    if ch == '`' {
+        for j in i..n {
+            if line.byte(j) == '`' { return .None }
+        }
+    }
+    .Some((ch, len))
+}
+
+priv fn is_vault_fence_close(line: str, marker: u8, min_len: u64) -> bool {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && i < 3 && line.byte(i) == ' ' { i += 1 }
+    let start = i
+    while i < n && line.byte(i) == marker { i += 1 }
+    if i - start < min_len { return false }
+    while i < n {
+        let c = line.byte(i)
+        if c != ' ' && c != '\t' && c != '\r' { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn is_vault_heading(line: str) -> bool {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && i < 3 && line.byte(i) == ' ' { i += 1 }
+    let start = i
+    while i < n && line.byte(i) == '#' { i += 1 }
+    let hashes = i - start
+    hashes >= 1 && hashes <= 6 && (i == n || line.byte(i) == ' ' || line.byte(i) == '\t')
+}
+
+priv fn without_code(text: str) -> str {
+    let out = std.text.Builder.new()
+    let lines = text.split("\n")
+    let fence: Option<(u8, u64)> = .None
+    let first = true
+    for line in lines {
+        if !first {
+            out.push_byte('\n')
+        }
+        first = false
+        match fence {
+            .Some((m, mlen)) => {
+                if is_vault_fence_close(line, m, mlen) {
+                    fence = .None
+                }
+            }
+            .None => {
+                if is_vault_fence_open(line) is .Some(f) {
+                    fence = .Some(f)
+                } else {
+                    out.push_str(line)
+                    if is_vault_heading(line) {
+                        out.push_byte('\n')
+                    }
+                }
+            }
+        }
+    }
+    blank_code_spans(out.finish())
+}
+
+/// Extract raw wikilink targets from `text`, removing `#heading` and `|alias` (and `\|` escapes).
+pub fn extract_wikilinks(text: str) -> Vec<str> {
+    let cleaned = without_code(text).replace("\\|", "|")
+    let found: Vec<str> = []
+    let n = cleaned.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        if cleaned.byte(i) == '[' && cleaned.byte(i + 1) == '[' {
+            let start = i + 2
+            let j = start
+            // Target ends at first `]`, `|`, or `#`
+            while j < n {
+                let c = cleaned.byte(j)
+                if c == ']' || c == '|' || c == '#' {
+                    break
+                }
+                j += 1
+            }
+            if j > start {
+                let target_end = j
+                let k = j
+                // Optional `#[^\]|]*`
+                if k < n && cleaned.byte(k) == '#' {
+                    k += 1
+                    while k < n && cleaned.byte(k) != ']' && cleaned.byte(k) != '|' {
+                        k += 1
+                    }
+                }
+                // Optional `|[^\]]*`
+                if k < n && cleaned.byte(k) == '|' {
+                    k += 1
+                    while k < n && cleaned.byte(k) != ']' {
+                        k += 1
+                    }
+                }
+                if k + 1 < n && cleaned.byte(k) == ']' && cleaned.byte(k + 1) == ']' {
+                    found.push(slice_str(cleaned, start, target_end).trim())
+                    i = k + 2
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    found
+}
+
+priv fn collect_property_value_links(v: llmos_frontmatter.PropertyValue, mut out: Vec<str>) {
+    match v {
+        .Str(s) => {
+            for link in move extract_wikilinks(s) {
+                out.push(move link)
+            }
+        }
+        .List(items) => {
+            for item in items {
+                collect_property_value_links(item, mut out)
+            }
+        }
+        .Map(entries) => {
+            for entry in entries {
+                collect_property_value_links(entry.value, mut out)
+            }
+        }
+    }
+}
+
+pub fn property_links(properties: llmos_frontmatter.Properties) -> Vec<str> {
+    let found: Vec<str> = []
+    for entry in properties.entries {
+        collect_property_value_links(entry.value, mut found)
+    }
+    found
+}
+
+pub fn read_source(path: str, text: str) -> NoteSource {
+    let lenient = llmos_frontmatter.read_lenient(text)
+    let has_fm = match lenient.error {
+        .Some(.Missing { .. }) => false
+        _ => true
+    }
+    let fm_err: Option<llmos_frontmatter.FrontmatterError> = match lenient.error {
+        .Some(.Unsupported { message }) => .Some(llmos_frontmatter.FrontmatterError.Unsupported { message })
+        .Some(.InvalidYaml { code, detail, line, column, message }) => {
+            .Some(llmos_frontmatter.FrontmatterError.InvalidYaml { code, detail, line, column, message })
+        }
+        _ => .None
+    }
+    NoteSource {
+        path: path.clone()
+        text: text.clone()
+        properties: lenient.properties
+        body: lenient.body
+        has_frontmatter: has_fm
+        frontmatter_error: fm_err
+    }
+}
+
+pub fn is_placeholder(target: str) -> bool {
+    target.contains("{{") && target.contains("}}")
+}
+
+// ============================================================================
+// Vault Walking & Signature
+// ============================================================================
+
+priv fn walk_vault_rec(root: str, rel: str, mut found: Vec<str>) needs { std.sys.Fs } fails { VaultError } {
+    let dir = if rel.is_empty() { root.clone() } else { "$root/$rel" }
+    let entries = std.sys.Fs.list(dir) catch {
+        _ => fail VaultError.Io { message: "failed to list directory '$dir'" }
+    }
+    for entry in entries {
+        if entry.name.starts_with(".") {
+            continue
+        }
+        let path = if rel.is_empty() { entry.name.clone() } else { "$rel/${entry.name}" }
+        match entry.kind {
+            .Dir => walk_vault_rec(root, path, mut found)?
+            .File => found.push(move path)
+            .Symlink => {
+                if entry.name.ends_with(".md") {
+                    found.push(move path)
+                }
+            }
+            .Other => ()
+        }
+    }
+}
+
+/// Vault-relative paths, in path order, of every `.md` note (or symlink to one)
+/// and every other regular file, skipping dot-prefixed entries.
+pub fn walk_vault(root: str) -> Vec<str> needs { std.sys.Fs } fails { VaultError } {
+    let found: Vec<str> = []
+    walk_vault_rec(root, "", mut found)?
+    found.sort_by { a, b => compare_paths(a, b) }
+    found
+}
+
+/// Fingerprint of every file the model reads (identity + size + mtime + ctime) for MCP WarmVault.
+pub fn vault_signature(root: str) -> str needs { std.sys.Fs } fails { VaultError } {
+    let paths = walk_vault(root)?
+    let out = std.text.Builder.new()
+    for i in 0..paths.len() {
+        if i > 0 {
+            out.push_byte('\n')
+        }
+        let p = paths[i]
+        let full = "$root/$p"
+        match (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))) {
+            .Ok(st) => {
+                out.push_str(p)
+                out.push_byte(0)
+                out.push_u64(st.inode)
+                out.push_byte(0)
+                out.push_u64(st.len)
+                out.push_byte(0)
+                out.push_i64(st.modified.ns)
+                out.push_byte(0)
+                out.push_i64(st.changed.ns)
+            }
+            .Err(std.sys.IoError { .. }) => {
+                out.push_str(p)
+                out.push_byte(0)
+                out.push_str("missing")
+            }
+        }
+    }
+    out.finish()
+}
+
+// ============================================================================
+// NoteIndex & VaultModel
+// ============================================================================
+
+priv fn stem_key(target: str) -> str {
+    let base = if target.ends_with(".md") && target.len() >= 3 {
+        slice_str(target, 0, target.len() - 3)
+    } else {
+        target.clone()
+    }
+    to_lower_unicode(base)
+}
+
+priv fn topics_of_note(note: Note) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    let .Some(tv) = note.properties.get_view("topics") else { return out }
+    match tv {
+        .List(items) => {
+            for item in items {
+                if item is .Str(s) {
+                    if !seen.contains(s) {
+                        let _ = seen.insert(s.clone())
+                        out.push(s.clone())
+                    }
+                }
+            }
+        }
+        .Str(s) => {
+            if !s.is_empty() {
+                out.push(s.clone())
+            }
+        }
+        .Map(_) => ()
+    }
+    out
+}
+
+pub struct NoteIndex {
+    priv root: str
+    priv root_prefix: str
+    priv paths: Set<str>
+    priv by_stem: Map<str, Vec<str>>
+}
+
+pub fn NoteIndex.new(root: str, paths: [str]) -> NoteIndex {
+    let path_set: Set<str> = Set.new()
+    let by_stem: Map<str, Vec<str>> = Map.new()
+    let root_prefix = if root.ends_with("/") { root.clone() } else { "$root/" }
+    for p in paths {
+        let _ = path_set.insert(p.clone())
+        let key = to_lower_unicode(path_basename_no_ext(p, ".md"))
+        if by_stem.get_view(key) is .Some(_) {
+            let group = by_stem.remove(key) ?? []
+            group.push(p.clone())
+            by_stem.insert(move key, move group)
+        } else {
+            by_stem.insert(move key, [p.clone()])
+        }
+    }
+    NoteIndex {
+        root: root.clone()
+        root_prefix
+        paths: move path_set
+        by_stem: move by_stem
+    }
+}
+
+pub fn NoteIndex.direct(idx: NoteIndex, target: str, allow_root: bool) -> Option<str> {
+    let base = if target.ends_with(".md") && target.len() >= 3 {
+        slice_str(target, 0, target.len() - 3)
+    } else {
+        target.clone()
+    }
+    if !base.contains("/") && !allow_root {
+        return .None
+    }
+    let norm = posix_normalize("$base.md")
+    let rel: Option<str> = if !norm.starts_with("/") {
+        .Some(norm)
+    } else if norm.starts_with(idx.root_prefix) {
+        .Some(slice_str(norm, idx.root_prefix.len(), norm.len()))
+    } else {
+        .None
+    }
+    match rel {
+        .Some(r) if idx.paths.contains(r) => .Some(r)
+        _ => .None
+    }
+}
+
+pub fn NoteIndex.stem(idx: NoteIndex, target: str) -> Vec<str> {
+    match idx.by_stem.get_view(stem_key(target)) {
+        .Some(v) => v.to_owned()
+        .None => []
+    }
+}
+
+pub fn NoteIndex.resolve(idx: NoteIndex, target: str) -> str fails { VaultError } {
+    if idx.direct(target, true) is .Some(d) {
+        return d
+    }
+    let matches = idx.stem(target)
+    if matches.is_empty() {
+        fail VaultError.NotFound {
+            message: "no note named '$target' found in vault '${idx.root}'"
+        }
+    }
+    if matches.len() > 1 {
+        let joined = std.text.Builder.new()
+        for i in 0..matches.len() {
+            if i > 0 { joined.push_str(", ") }
+            joined.push_str(matches[i])
+        }
+        fail VaultError.Ambiguous {
+            message: "'$target' is ambiguous, matches: ${joined.finish()}"
+            candidates: matches
+        }
+    }
+    matches[0].clone()
+}
+
+pub fn find_note_path(root: str, target: str) -> str needs { std.sys.Fs } fails { VaultError } {
+    let walked = walk_vault(root)?
+    let live_md: Vec<str> = []
+    for p in walked {
+        if !p.ends_with(".md") {
+            continue
+        }
+        let full = "$root/$p"
+        let ok = try {
+            let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if ok {
+            live_md.push(p.clone())
+        }
+    }
+    let idx = NoteIndex.new(root, live_md)
+    idx.resolve(target)?
+}
+
+/// Resolution result for a single raw wikilink target inside a note.
+@derive(Copy, Eq)
+priv enum TargetHit {
+    Unresolved
+    File
+    NoteIdx(u64)
+}
+
+pub struct VaultModel {
+    pub root: str
+    pub notes: Vec<Note>
+    pub broken_links: Vec<BrokenLink>
+    priv by_path: Map<str, u64>
+    priv index: NoteIndex
+    priv file_paths: Set<str>
+    priv file_names: Set<str>
+    priv resolved: Vec<Vec<TargetHit>>
+    priv linked_from: Vec<Vec<u64>>
+    priv note_topics: Vec<Vec<str>>
+    priv notes_by_topic: Map<str, Vec<u64>>
+}
+
+pub fn VaultModel.load(root: str) -> VaultModel needs { std.sys.Fs } fails { VaultError } {
+    let sources: Vec<NoteSource> = []
+    let broken: Vec<BrokenLink> = []
+    let files: Vec<str> = []
+    let walked = walk_vault(root)?
+    for path in walked {
+        if !path.ends_with(".md") {
+            files.push(path.clone())
+            continue
+        }
+        let full = "$root/$path"
+        let target_exists = try {
+            let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(full))?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !target_exists {
+            let link_target = match (try std.sys.Fs.read_link(full)) {
+                .Ok(t) => t
+                .Err(std.sys.IoError { .. }) => path.clone()
+            }
+            broken.push(BrokenLink { path: path.clone(), target: link_target })
+            continue
+        }
+        let text = read_walked_note(root, path)?
+        sources.push(read_source(path, text))
+    }
+    VaultModel.from_sources(root, sources, broken, files)
+}
+
+pub fn VaultModel.from_sources(
+    root: str,
+    sources: [NoteSource],
+    broken_links: [BrokenLink],
+    files: [str],
+) -> VaultModel {
+    let notes: Vec<Note> = Vec.with_capacity(sources.len())
+    let note_paths: Vec<str> = Vec.with_capacity(sources.len())
+    let by_path: Map<str, u64> = Map.new()
+    for i in 0..sources.len() {
+        let s = sources[i]
+        let targets = extract_wikilinks(s.body)
+        for pl in move property_links(s.properties) {
+            targets.push(move pl)
+        }
+        let name = path_basename_no_ext(s.path, ".md")
+        note_paths.push(s.path.clone())
+        by_path.insert(s.path.clone(), i)
+        notes.push(Note {
+            path: s.path.clone()
+            name
+            text: s.text.clone()
+            properties: s.properties.clone()
+            body: s.body.clone()
+            has_frontmatter: s.has_frontmatter
+            frontmatter_error: s.frontmatter_error.clone()
+            targets: move targets
+        })
+    }
+    let file_paths: Set<str> = Set.new()
+    let file_names: Set<str> = Set.new()
+    for f in files {
+        let _ = file_paths.insert(to_lower_unicode(f))
+        let _ = file_names.insert(to_lower_unicode(path_basename(f)))
+    }
+    let index = NoteIndex.new(root, note_paths)
+    let n = notes.len()
+    let linked_from: Vec<Vec<u64>> = Vec.with_capacity(n)
+    let note_topics: Vec<Vec<str>> = Vec.with_capacity(n)
+    let notes_by_topic: Map<str, Vec<u64>> = Map.new()
+    for i in 0..n {
+        linked_from.push([])
+        let topics = topics_of_note(notes[i])
+        for t in topics {
+            if notes_by_topic.get_view(t) is .Some(_) {
+                let grp = notes_by_topic.remove(t) ?? []
+                grp.push(i)
+                notes_by_topic.insert(t.clone(), move grp)
+            } else {
+                notes_by_topic.insert(t.clone(), [i])
+            }
+        }
+        note_topics.push(move topics)
+    }
+    let model = VaultModel {
+        root: root.clone()
+        notes: move notes
+        broken_links: broken_links.to_vec()
+        by_path: move by_path
+        index: move index
+        file_paths: move file_paths
+        file_names: move file_names
+        resolved: []
+        linked_from: move linked_from
+        note_topics: move note_topics
+        notes_by_topic: move notes_by_topic
+    }
+    // Resolve every link target across all notes and populate backlinks.
+    let all_hits: Vec<Vec<TargetHit>> = Vec.with_capacity(n)
+    for i in 0..n {
+        let hits: Vec<TargetHit> = Vec.with_capacity(model.notes[i].targets.len())
+        for target in model.notes[i].targets {
+            match model.resolve_link_idx(target, .Some(i)) {
+                .Some(target_idx) => {
+                    hits.push(.NoteIdx(target_idx))
+                    if target_idx != i && !model.linked_from[target_idx].contains(i) {
+                        model.linked_from[target_idx].push(i)
+                    }
+                }
+                .None => {
+                    if model.is_file(target) {
+                        hits.push(.File)
+                    } else {
+                        hits.push(.Unresolved)
+                    }
+                }
+            }
+        }
+        all_hits.push(move hits)
+    }
+    model.resolved = move all_hits
+    model
+}
+
+pub fn VaultModel.absolute_path(m: VaultModel, note_path: str) -> str {
+    path_join(m.root, note_path)
+}
+
+pub fn VaultModel.note_index_by_path(m: VaultModel, path: str) -> Option<u64> {
+    m.by_path.get_cloned(path)
+}
+
+pub fn VaultModel.resolve_note_idx(m: VaultModel, target: str) -> u64 fails { VaultError } {
+    let p = m.index.resolve(target)?
+    let .Some(i) = m.by_path.get_cloned(p) else {
+        fail VaultError.NotFound { message: "no note named '$target' found in vault '${m.root}'" }
+    }
+    i
+}
+
+pub fn VaultModel.resolve_link_idx(m: VaultModel, target: str, source_idx: Option<u64>) -> Option<u64> {
+    if m.index.direct(target, false) is .Some(d) {
+        return m.by_path.get_cloned(d)
+    }
+    let stem_paths = m.index.stem(target)
+    if stem_paths.is_empty() {
+        return .None
+    }
+    if stem_paths.len() == 1 {
+        return m.by_path.get_cloned(stem_paths[0])
+    }
+    if source_idx is .Some(si) {
+        let folder = path_dirname(m.notes[si].path)
+        let same: Vec<str> = []
+        for sp in stem_paths {
+            if path_dirname(sp) == folder {
+                same.push(sp.clone())
+            }
+        }
+        if same.len() == 1 {
+            return m.by_path.get_cloned(same[0])
+        }
+    }
+    // Strictly shortest path (by UTF-16 code unit length, matching JS `.length`)
+    let best_len: u64 = std.u64.MAX
+    let second_len: u64 = std.u64.MAX
+    let best_path: str = ""
+    for sp in stem_paths {
+        let l = utf16_len(sp)
+        if l < best_len {
+            second_len = best_len
+            best_len = l
+            best_path = sp.clone()
+        } else if l < second_len {
+            second_len = l
+        }
+    }
+    if best_len == second_len {
+        return .None
+    }
+    m.by_path.get_cloned(best_path)
+}
+
+priv fn utf16_len(s: str) -> u64 {
+    let n = s.len()
+    let i: u64 = 0
+    let units: u64 = 0
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        units += if d.c > 0xFFFF { 2 } else { 1 }
+        i += d.len
+    }
+    units
+}
+
+pub fn VaultModel.is_file(m: VaultModel, target: str) -> bool {
+    let key = to_lower_unicode(posix_normalize(target))
+    if key.contains("/") {
+        m.file_paths.contains(key)
+    } else {
+        m.file_names.contains(key)
+    }
+}
+
+priv fn model_outgoing(m: VaultModel, idx: u64) -> (Vec<u64>, Vec<str>) {
+    let res: Vec<u64> = []
+    let unres: Vec<str> = []
+    let hits = m.resolved[idx]
+    let targets = m.notes[idx].targets
+    for i in 0..targets.len() {
+        match hits[i] {
+            .Unresolved => unres.push(targets[i].clone())
+            .File => ()
+            .NoteIdx(ti) => {
+                if ti != idx {
+                    res.push(ti)
+                }
+            }
+        }
+    }
+    (res, unres)
+}
+
+priv fn model_topic_siblings(m: VaultModel, idx: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for t in m.note_topics[idx] {
+        if m.notes_by_topic.get_view(t) is .Some(grp) {
+            for k in 0..grp.len() {
+                let other = grp[k]
+                if other != idx && !out.contains(other) {
+                    out.push(other)
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn dedup_sort_utf16(mut xs: Vec<str>) -> Vec<str> {
+    xs.sort_by { a, b => cmp_utf16(a, b) }
+    let out: Vec<str> = []
+    for i in 0..xs.len() {
+        let x = xs[i]
+        if out.is_empty() || out[out.len() - 1] != x {
+            out.push(x.clone())
+        }
+    }
+    out
+}
+
+pub fn VaultModel.read_record(m: VaultModel, target: str, strict: bool) -> NoteRecord fails { VaultError } {
+    let idx = m.resolve_note_idx(target)?
+    let note = m.notes[idx]
+    if strict {
+        if note.frontmatter_error is .Some(e) {
+            fail VaultError.Frontmatter { error: e.clone() }
+        }
+    }
+    NoteRecord {
+        name: note.name.clone()
+        path: m.absolute_path(note.path)
+        properties: note.properties.clone()
+        body: note.body.clone()
+    }
+}
+
+pub fn VaultModel.list_records(m: VaultModel, folder: Option<str>) -> Vec<NoteRecord> fails { VaultError } {
+    let prefix: Option<str> = match folder {
+        .None => .None
+        .Some(raw) => {
+            let end = raw.len()
+            while end > 0 && raw.byte(end - 1) == '/' { end -= 1 }
+            let clean = slice_str(raw, 0, end)
+            let bad = clean.is_empty() || clean.starts_with("/") || llmos_frontmatter.has_unrepresentable(clean)
+            let has_dotdot = for seg in clean.split("/") {
+                if seg == ".." { break true }
+            } else { false }
+            if bad || has_dotdot {
+                fail VaultError.Usage { message: "invalid folder ${json_quote(raw)}" }
+            }
+            .Some("$clean/")
+        }
+    }
+    let out: Vec<NoteRecord> = []
+    for note in m.notes {
+        let keep = match prefix {
+            .None => true
+            .Some(pr) => note.path.starts_with(pr)
+        }
+        if keep {
+            out.push(NoteRecord {
+                name: note.name.clone()
+                path: m.absolute_path(note.path)
+                properties: note.properties.clone()
+                body: note.body.clone()
+            })
+        }
+    }
+    out
+}
+
+pub fn VaultModel.neighbors(m: VaultModel, target: str) -> Neighbors fails { VaultError } {
+    let idx = m.resolve_note_idx(target)?
+    let (res, unres) = model_outgoing(m, idx)
+    let out_names: Vec<str> = []
+    for ti in res { out_names.push(m.notes[ti].name.clone()) }
+    let back_names: Vec<str> = []
+    for bi in m.linked_from[idx] { back_names.push(m.notes[bi].name.clone()) }
+    let sib_names: Vec<str> = []
+    for si in model_topic_siblings(m, idx) { sib_names.push(m.notes[si].name.clone()) }
+    Neighbors {
+        note: m.notes[idx].name.clone()
+        outgoing: dedup_sort_utf16(mut out_names)
+        unresolved_outgoing: dedup_sort_utf16(mut unres)
+        backlinks: dedup_sort_utf16(mut back_names)
+        topic_siblings: dedup_sort_utf16(mut sib_names)
+    }
+}
+
+pub fn VaultModel.subgraph(m: VaultModel, target: str, depth: u64) -> Subgraph fails { VaultError } {
+    let root_idx = m.resolve_note_idx(target)?
+    let visited: Set<u64> = Set.new()
+    let _ = visited.insert(root_idx)
+    let frontier: Vec<u64> = [root_idx]
+    let edge_keys: Set<str> = Set.new()
+    let edges: Vec<SubgraphEdge> = []
+    let unres_list: Vec<str> = []
+
+    for _ in 0..depth {
+        let next: Vec<u64> = []
+        for idx in frontier {
+            let cur_name = m.notes[idx].name
+            let (out_idxs, unres) = model_outgoing(m, idx)
+            for u in unres {
+                unres_list.push(u.clone())
+            }
+            for ti in out_idxs {
+                let tn = m.notes[ti].name
+                let ek = "$cur_name\u{0000}$tn\u{0000}link"
+                if !edge_keys.contains(ek) {
+                    let _ = edge_keys.insert(move ek)
+                    edges.push(SubgraphEdge { from: cur_name.clone(), to: tn.clone(), kind: .Link })
+                }
+                if !visited.contains(ti) && !next.contains(ti) {
+                    next.push(ti)
+                }
+            }
+            for bi in m.linked_from[idx] {
+                let bn = m.notes[bi].name
+                let ek = "$bn\u{0000}$cur_name\u{0000}link"
+                if !edge_keys.contains(ek) {
+                    let _ = edge_keys.insert(move ek)
+                    edges.push(SubgraphEdge { from: bn.clone(), to: cur_name.clone(), kind: .Link })
+                }
+                if !visited.contains(bi) && !next.contains(bi) {
+                    next.push(bi)
+                }
+            }
+            for si in model_topic_siblings(m, idx) {
+                let sn = m.notes[si].name
+                let (first, second) = match cmp_utf16(cur_name, sn) {
+                    .Greater => (sn.clone(), cur_name.clone())
+                    _ => (cur_name.clone(), sn.clone())
+                }
+                let ek = "$first\u{0000}$second\u{0000}topic_sibling"
+                if !edge_keys.contains(ek) {
+                    let _ = edge_keys.insert(move ek)
+                    edges.push(SubgraphEdge { from: first, to: second, kind: .TopicSibling })
+                }
+                if !visited.contains(si) && !next.contains(si) {
+                    next.push(si)
+                }
+            }
+        }
+        if next.is_empty() {
+            break
+        }
+        for ni in next {
+            let _ = visited.insert(ni)
+        }
+        frontier = move next
+    }
+
+    let node_names: Vec<str> = []
+    for vi in visited.items_view() {
+        node_names.push(m.notes[vi].name.clone())
+    }
+    node_names.sort_by { a, b => cmp_utf16(a, b) }
+    edges.sort_by { a, b =>
+        let c1 = cmp_utf16(a.from, b.from)
+        if !(c1 is .Equal) { return c1 }
+        let c2 = cmp_utf16(a.to, b.to)
+        if !(c2 is .Equal) { return c2 }
+        cmp_utf16(a.kind.as_str(), b.kind.as_str())
+    }
+    Subgraph {
+        root: m.notes[root_idx].name.clone()
+        nodes: move node_names
+        unresolved: dedup_sort_utf16(mut unres_list)
+        edges: move edges
+    }
+}
+
+pub fn VaultModel.link_findings(
+    m: VaultModel,
+    exempt_from_orphans: Note -> bool,
+    is_scaffold: Note -> bool,
+    exempt_from_links: Note -> bool,
+) -> LinkFindings {
+    let n = m.notes.len()
+    let linked_to: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { linked_to.push(false) }
+    let unresolved: Vec<UnresolvedLink> = []
+    for i in 0..n {
+        let note = m.notes[i]
+        let scaffold = is_scaffold(note)
+        let exempt = exempt_from_links(note)
+        let hits = m.resolved[i]
+        for j in 0..note.targets.len() {
+            let target = note.targets[j]
+            match hits[j] {
+                .Unresolved => {
+                    if !exempt && !(scaffold && is_placeholder(target)) {
+                        unresolved.push(UnresolvedLink {
+                            referrer: note.path.clone()
+                            target: target.clone()
+                        })
+                    }
+                }
+                .File => ()
+                .NoteIdx(ti) => {
+                    if ti != i && !scaffold && !exempt {
+                        linked_to[ti] = true
+                    }
+                }
+            }
+        }
+    }
+    let orphans: Vec<str> = []
+    let dead_ends: Vec<str> = []
+    for i in 0..n {
+        let note = m.notes[i]
+        let scaffold = is_scaffold(note)
+        let exempt = exempt_from_links(note)
+        if !linked_to[i] && !exempt_from_orphans(note) && !scaffold && !exempt {
+            orphans.push(note.path.clone())
+        }
+        if note.targets.is_empty() && !scaffold && !exempt {
+            dead_ends.push(note.path.clone())
+        }
+    }
+    orphans.sort_by { a, b => cmp_utf16(a, b) }
+    dead_ends.sort_by { a, b => cmp_utf16(a, b) }
+    unresolved.sort_by { a, b =>
+        let c1 = cmp_utf16(a.referrer, b.referrer)
+        if !(c1 is .Equal) { return c1 }
+        cmp_utf16(a.target, b.target)
+    }
+    LinkFindings {
+        orphans: move orphans
+        dead_ends: move dead_ends
+        unresolved_links: move unresolved
+    }
+}

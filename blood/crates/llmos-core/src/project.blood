@@ -1,0 +1,105 @@
+namespace llmos_core.project
+
+pub const GIT_TIMEOUT_MS: u64 = 5_000u64
+
+/// A Git worktree checkout mapped to its main checkout and shared Git dir.
+@derive(std.Eq, std.Show)
+pub struct ProjectCheckout {
+    pub top: str,
+    /// The main checkout: the parent of the shared Git directory.
+    pub main: str,
+    /// The shared Git directory (`git rev-parse --git-common-dir`).
+    pub common: str,
+}
+
+priv fn is_dir_follow(path: str) -> bool needs { std.sys.Fs } {
+    let st = try {
+        std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    st.kind is std.sys.FileKind.Dir
+}
+
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn path_basename(p: str) -> str {
+    let trimmed: str = if p.len() > 1u64 && p.ends_with("/") {
+        let s: view str = p[0u64..(p.len() - 1u64)]
+        s.to_owned()
+    } else {
+        p.clone()
+    }
+    std.path.file_name(trimmed) ?? trimmed
+}
+
+priv fn entries_contain(entries: Vec<std.sys.DirEntry>, name: str) -> bool {
+    for e in entries {
+        if e.name == name {
+            return true
+        }
+    }
+    false
+}
+
+/// The vault project folder under `<root>/projects/` matching `main`, or `.None`.
+/// Checks the exact directory name first, then strips a leading dot and
+/// lowercases (so `.dotfiles` -> `dotfiles` and `llmOS` -> `llmos`), matching
+/// directory entries on disk so case-insensitive filesystems use the canonical
+/// vault folder name.
+pub fn project_slug(main: str, root: str) -> Option<str> needs { std.sys.Fs } {
+    let projects_dir: str = std.path.join(root, "projects")
+    let entries: Vec<std.sys.DirEntry> = try {
+        std.sys.Fs.list(projects_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let name: str = path_basename(main)
+    if entries_contain(entries, name) && is_dir_follow(std.path.join(projects_dir, name)) {
+        return .Some(name)
+    }
+    let stripped: str = if name.starts_with(".") {
+        let rest: view str = name[1u64..]
+        rest.to_owned()
+    } else {
+        name.clone()
+    }
+    let normalized: str = ascii_lower(stripped)
+    if !normalized.is_empty()
+        && entries_contain(entries, normalized)
+        && is_dir_follow(std.path.join(projects_dir, normalized))
+    {
+        return .Some(normalized)
+    }
+    .None
+}
+
+/// The Git worktree containing `path`, or `.None` outside one.
+pub fn checkout_at(path: str, env: Map<str, str>) -> Option<ProjectCheckout>
+    needs { std.sys.Process, std.sys.Clock, llmos_core.run.Deadline }
+{
+    let repo = match llmos_core.git.locate(path, env, GIT_TIMEOUT_MS) {
+        .Some(r) => r,
+        .None => return .None,
+    }
+    let common: str = repo.common_dir
+    let top: str = repo.top
+    // A worktree of a bare repository has no main checkout; name it by itself.
+    let main: str = if path_basename(common) == ".git" {
+        std.path.parent(common) ?? top.clone()
+    } else {
+        top.clone()
+    }
+    .Some(ProjectCheckout { top, main, common })
+}

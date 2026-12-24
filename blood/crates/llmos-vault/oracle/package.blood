@@ -1,0 +1,10 @@
+Package {
+    name: "vault-oracle"
+    version: "0.1.0"
+    entry: "vault_oracle.main"
+    caps: [.Env, .Fs, .Process, .Stdio, .Clock, .Random]
+    deps: [
+        Dep { name: "llmos_vault", source: .Path { path: ".." } }
+        Dep { name: "llmos-frontmatter", source: .Path { path: "../../llmos-frontmatter" }, caps: [] }
+    ]
+}

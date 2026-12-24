@@ -1,0 +1,739 @@
+namespace llmos_core.git
+
+/// A git work tree: its top folder, environment, and timeout (ms) for local calls.
+@derive(std.Eq, std.Show)
+pub struct Repo {
+    pub top: str,
+    pub env: Map<str, str>,
+    pub local_ms: u64,
+}
+
+/// Result of `locate`: the work tree, its git dir, common dir, and prefix.
+@derive(std.Eq, std.Show)
+pub struct LocatedRepo {
+    pub top: str,
+    pub git_dir: str,
+    pub common_dir: str,
+    pub prefix: str,
+    pub env: Map<str, str>,
+    pub local_ms: u64,
+}
+
+/// Borrow/project a `LocatedRepo` into a `Repo`.
+pub fn LocatedRepo.repo(located: LocatedRepo) -> Repo {
+    Repo {
+        top: located.top.clone(),
+        env: located.env.clone(),
+        local_ms: located.local_ms,
+    }
+}
+
+/// A vault checkout on `main` with an `origin`, and the vault's folder relative to its top.
+@derive(std.Eq, std.Show)
+pub struct Checkout {
+    pub top: str,
+    pub git_dir: str,
+    pub common_dir: str,
+    /// The vault root relative to `top`: `.` when the vault is the repository.
+    pub vault_rel: str,
+    pub env: Map<str, str>,
+    pub local_ms: u64,
+}
+
+/// Project a `Checkout` into a `Repo`.
+pub fn Checkout.repo(checkout: Checkout) -> Repo {
+    Repo {
+        top: checkout.top.clone(),
+        env: checkout.env.clone(),
+        local_ms: checkout.local_ms,
+    }
+}
+
+/// Result of `main_checkout`.
+@derive(std.Eq, std.Show)
+pub enum MainCheckoutResult {
+    Ok { checkout: Checkout },
+    Err { reason: str, paused: Option<str> },
+}
+
+/// Result of `has_staged`.
+@derive(std.Eq, std.Show)
+pub enum HasStagedResult {
+    Clean,
+    Staged,
+    Err { error: str },
+}
+
+/// Timeout budgets (ms) for network and merge operations.
+@derive(Copy, std.Eq, std.Show)
+pub struct Timeouts {
+    pub fetch_ms: u64,
+    pub merge_ms: u64,
+    pub push_ms: u64,
+}
+
+/// Outcome of `update`.
+@derive(std.Eq, std.Show)
+pub enum Updated {
+    Current,
+    Forwarded,
+    Diverged,
+    FailedFetch { reason: str },
+    FailedRead { reason: str },
+    FailedFastForward { reason: str },
+}
+
+/// Outcome of `publish`.
+@derive(std.Eq, std.Show)
+pub enum Published {
+    Current,
+    Forwarded,
+    Pushed,
+    FailedCheck { paths: Vec<str> },
+    FailedFetch { reason: str },
+    FailedRead { reason: str },
+    FailedFastForward { reason: str },
+    FailedMerge { reason: str },
+    FailedPush { reason: str },
+}
+
+priv struct GitResult {
+    ok: bool,
+    code: Option<u8>,
+    stdout: str,
+    stderr: str,
+    timed_out: bool,
+    skipped: bool,
+}
+
+priv fn git_env(env: Map<str, str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let has_prompt: bool = false
+    env.for_each { k, v =>
+        if k == "GIT_TERMINAL_PROMPT" {
+            out.push("GIT_TERMINAL_PROMPT=0")
+            has_prompt = true
+        } else {
+            out.push("$k=$v")
+        }
+    }
+    if !has_prompt {
+        out.push("GIT_TERMINAL_PROMPT=0")
+    }
+    out
+}
+
+priv fn git_run(cwd: str, args: Vec<str>, env: Map<str, str>, timeout_ms: u64) -> GitResult
+    needs { std.sys.Process, std.sys.Clock, llmos_core.run.Deadline }
+{
+    let full_args: Vec<str> = [
+        "-C",
+        cwd.clone(),
+        "-c",
+        "core.quotePath=false",
+        "-c",
+        "diff.renames=false",
+    ]
+    for a in args {
+        full_args.push(a.clone())
+    }
+    let opts = llmos_core.run.RunOptions {
+        timeout: llmos_core.run.Timeout.Ms { ms: timeout_ms },
+        env: .Some(git_env(env)),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+    }
+    let res: llmos_core.run.RunResult = try {
+        llmos_core.run.run("git", move full_args, move opts)?
+    } catch {
+        std.sys.IoError { kind: _, path } => {
+            return GitResult {
+                ok: false,
+                code: .None,
+                stdout: "",
+                stderr: "git spawn failed: $path",
+                timed_out: false,
+                skipped: false,
+            }
+        },
+    }
+    let is_ok: bool = match res.exit_code {
+        .Some(c) => c == 0u8,
+        .None => false,
+    }
+    GitResult {
+        ok: is_ok,
+        code: res.exit_code,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        timed_out: res.timed_out,
+        skipped: res.skipped,
+    }
+}
+
+priv fn failure(result: GitResult) -> str {
+    if result.skipped {
+        return "git skipped: no time left before the hook deadline"
+    }
+    if result.timed_out {
+        return "git timed out"
+    }
+    let kept: Vec<str> = []
+    let lines: Vec<str> = result.stderr.split("\n")
+    for line in lines {
+        let trimmed: str = line.trim()
+        if !trimmed.is_empty() && !trimmed.starts_with("hint:") {
+            kept.push(trimmed)
+            if kept.len() == 3u64 {
+                break
+            }
+        }
+    }
+    if kept.is_empty() {
+        "git failed"
+    } else {
+        std.text.join(kept, " ")
+    }
+}
+
+priv fn split_nul_raw(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n: u64 = text.len()
+    let start: u64 = 0u64
+    for i in 0u64..n {
+        if text.byte(i) == 0u8 {
+            let seg: view str = text[start..i]
+            out.push(seg.to_owned())
+            start = i + 1u64
+        }
+    }
+    let tail: view str = text[start..n]
+    out.push(tail.to_owned())
+    out
+}
+
+priv fn nul_list(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let raw: Vec<str> = split_nul_raw(text)
+    for item in raw {
+        if !item.is_empty() {
+            out.push(item.clone())
+        }
+    }
+    out
+}
+
+/// The work tree that holds `path`, or `.None` outside one.
+pub fn locate(path: str, env: Map<str, str>, local_ms: u64) -> Option<LocatedRepo>
+    needs { std.sys.Process, std.sys.Clock, llmos_core.run.Deadline }
+{
+    let result: GitResult = git_run(
+        path,
+        [
+            "rev-parse",
+            "--path-format=absolute",
+            "--show-toplevel",
+            "--git-dir",
+            "--git-common-dir",
+            "--show-prefix",
+        ],
+        env,
+        local_ms,
+    )
+    if !result.ok {
+        return .None
+    }
+    let lines: Vec<str> = result.stdout.split("\n")
+    let top: str = lines.get_cloned(0u64) ?? ""
+    let git_dir: str = lines.get_cloned(1u64) ?? ""
+    let common_dir: str = lines.get_cloned(2u64) ?? ""
+    let prefix: str = lines.get_cloned(3u64) ?? ""
+    if top.is_empty() || git_dir.is_empty() || common_dir.is_empty() {
+        return .None
+    }
+    .Some(LocatedRepo {
+        top,
+        git_dir,
+        common_dir,
+        prefix,
+        env: env.clone(),
+        local_ms,
+    })
+}
+
+priv fn trim_trailing_slash(s: str) -> str {
+    if s.ends_with("/") && s.len() > 0u64 {
+        let trimmed: view str = s[0u64..(s.len() - 1u64)]
+        trimmed.to_owned()
+    } else {
+        s.clone()
+    }
+}
+
+/// The checkout of the vault at `root` when it may publish to `origin/main`:
+/// it has an `origin`, is on `main`, and has no rebase, merge, or cherry-pick
+/// in progress. Otherwise the reason, and `paused` names the operation.
+pub fn main_checkout(root: str, env: Map<str, str>, local_ms: u64) -> MainCheckoutResult
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, llmos_core.run.Deadline }
+{
+    let repo: LocatedRepo = match locate(root, env, local_ms) {
+        .Some(r) => r,
+        .None => return .Err { reason: "not in a git work tree", paused: .None },
+    }
+    let remote = git_run(root, ["remote", "get-url", "origin"], env, local_ms)
+    if !remote.ok {
+        return .Err { reason: "no origin", paused: .None }
+    }
+    let branch = git_run(root, ["symbolic-ref", "--short", "-q", "HEAD"], env, local_ms)
+    if branch.stdout.trim() != "main" {
+        return .Err { reason: "not on main", paused: .None }
+    }
+    let markers: Vec<(str, str)> = [
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase"),
+        ("MERGE_HEAD", "merge"),
+        ("CHERRY_PICK_HEAD", "cherry-pick"),
+    ]
+    for pair in markers {
+        let marker: str = pair.0
+        let paused_name: str = pair.1
+        let marker_path: str = std.path.join(repo.git_dir, marker)
+        if (std.sys.Fs.exists(marker_path) ?? false) {
+            return .Err {
+                reason: "$marker in progress",
+                paused: .Some(paused_name.clone()),
+            }
+        }
+    }
+    let trimmed_prefix: str = trim_trailing_slash(repo.prefix)
+    let vault_rel: str = if trimmed_prefix.is_empty() { "." } else { trimmed_prefix }
+    .Ok {
+        checkout: Checkout {
+            top: repo.top,
+            git_dir: repo.git_dir,
+            common_dir: repo.common_dir,
+            vault_rel,
+            env: repo.env,
+            local_ms: repo.local_ms,
+        },
+    }
+}
+
+/// A repository-relative path as a vault-relative one, or `.None` outside the vault.
+pub fn vault_path(checkout: Checkout, path: str) -> Option<str> {
+    if checkout.vault_rel == "." {
+        return .Some(path.clone())
+    }
+    let prefix: str = "${checkout.vault_rel}/"
+    if path.starts_with(prefix) {
+        let tail: view str = path[prefix.len()..]
+        .Some(tail.to_owned())
+    } else {
+        .None
+    }
+}
+
+/// Files git sees as untracked under `root` (`--exclude-standard`), relative to it;
+/// `.None` outside a work tree.
+pub fn untracked(root: str, env: Map<str, str>, timeout_ms: u64) -> Option<Vec<str>>
+    needs { std.sys.Process, std.sys.Clock, llmos_core.run.Deadline }
+{
+    let result = git_run(root, ["ls-files", "-z", "--others", "--exclude-standard"], env, timeout_ms)
+    if result.ok {
+        .Some(nul_list(result.stdout))
+    } else {
+        .None
+    }
+}
+
+/// Changed and untracked paths under `dir`, repository-relative; a rename lists both paths.
+pub fn changed_paths(repo: Repo, dir: str) -> Vec<str>
+    needs { std.sys.Process, std.sys.Clock, llmos_core.run.Deadline }
+{
+    let status = git_run(
+        repo.top,
+        ["--literal-pathspecs", "status", "--porcelain", "-z", "-uall", "--", dir.clone()],
+        repo.env,
+        repo.local_ms,
+    )
+    if !status.ok {
+        return []
+    }
+    let entries: Vec<str> = split_nul_raw(status.stdout)
+    let seen: Set<str> = Set.new()
+    let found: Vec<str> = []
+    let i: u64 = 0u64
+    let n: u64 = entries.len()
+    while i < n {
+        let entry: str = entries[i].clone()
+        if entry.len() >= 4u64 {
+            let code: view str = entry[0u64..2u64]
+            let p_view: view str = entry[3u64..]
+            let p: str = p_view.to_owned()
+            if seen.insert(p.clone()) {
+                found.push(move p)
+            }
+            if code.contains("R") || code.contains("C") {
+                i += 1u64
+                if i < n {
+                    let orig: str = entries[i].clone()
+                    if !orig.is_empty() && seen.insert(orig.clone()) {
+                        found.push(move orig)
+                    }
+                }
+            }
+        }
+        i += 1u64
+    }
+    found
+}
+
+/// `git add -A -- paths`; the reason on failure.
+pub fn add(repo: Repo, paths: [str]) -> Option<str>
+    needs { std.sys.Process, std.sys.Clock, llmos_core.run.Deadline }
+{
+    let args: Vec<str> = ["--literal-pathspecs", "add", "-A", "--"]
+    for p in paths {
+        args.push(p.clone())
+    }
+    let result = git_run(repo.top, args, repo.env, repo.local_ms)
+    if result.ok { .None } else { .Some(failure(result)) }
+}
+
+/// Whether any of `paths` have staged changes in the index.
+pub fn has_staged(repo: Repo, paths: [str]) -> HasStagedResult
+    needs { std.sys.Process, std.sys.Clock, llmos_core.run.Deadline }
+{
+    let args: Vec<str> = ["--literal-pathspecs", "diff", "--cached", "--quiet", "--"]
+    for p in paths {
+        args.push(p.clone())
+    }
+    let result = git_run(repo.top, args, repo.env, repo.local_ms)
+    match result.code {
+        .Some(0u8) => .Clean,
+        .Some(1u8) => .Staged,
+        _ => .Err { error: failure(result) },
+    }
+}
+
+/// Commit only `paths`, whatever else is staged; the reason on failure.
+/// On failure the paths are unstaged again so the index matches its state before `add`.
+pub fn commit(repo: Repo, paths: [str], message: str) -> Option<str>
+    needs { std.sys.Process, std.sys.Clock, llmos_core.run.Deadline }
+{
+    let commit_args: Vec<str> = ["--literal-pathspecs", "commit", "--quiet", "-m", message.clone(), "--"]
+    for p in paths {
+        commit_args.push(p.clone())
+    }
+    let committed = git_run(repo.top, commit_args, repo.env, repo.local_ms)
+    if committed.ok {
+        return .None
+    }
+    let restore_args: Vec<str> = ["--literal-pathspecs", "restore", "--staged", "--"]
+    for p in paths {
+        restore_args.push(p.clone())
+    }
+    let _ = git_run(repo.top, restore_args, repo.env, repo.local_ms)
+    .Some(failure(committed))
+}
+
+/// The commit ID `git_ref` names now, or `.None`.
+pub fn rev_parse(repo: Repo, git_ref: str) -> Option<str>
+    needs { std.sys.Process, std.sys.Clock, llmos_core.run.Deadline }
+{
+    let result = git_run(
+        repo.top,
+        ["rev-parse", "--verify", "--quiet", "${git_ref}^{commit}"],
+        repo.env,
+        repo.local_ms,
+    )
+    if !result.ok {
+        return .None
+    }
+    let trimmed: str = result.stdout.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+/// The text of `path` at `git_ref`, or `.None` when `git_ref` or the file is missing.
+pub fn show(repo: Repo, git_ref: str, path: str) -> Option<str>
+    needs { std.sys.Process, std.sys.Clock, llmos_core.run.Deadline }
+{
+    let result = git_run(repo.top, ["show", "$git_ref:$path"], repo.env, repo.local_ms)
+    if result.ok { .Some(result.stdout) } else { .None }
+}
+
+/// The newest commit that added or removed a line matching `pattern` in `path`, or `.None`.
+pub fn last_change_matching(repo: Repo, path: str, pattern: str) -> Option<str>
+    needs { std.sys.Process, std.sys.Clock, llmos_core.run.Deadline }
+{
+    let result = git_run(
+        repo.top,
+        ["--literal-pathspecs", "log", "-1", "--format=%H", "-G$pattern", "--", path.clone()],
+        repo.env,
+        repo.local_ms,
+    )
+    if !result.ok {
+        return .None
+    }
+    let trimmed: str = result.stdout.trim()
+    if trimmed.is_empty() { .None } else { .Some(trimmed) }
+}
+
+/// The paths under `dirs` that differ between `git_ref` and HEAD; `.None` when git fails.
+pub fn changed_since(repo: Repo, git_ref: str, dirs: [str]) -> Option<Vec<str>>
+    needs { std.sys.Process, std.sys.Clock, llmos_core.run.Deadline }
+{
+    let args: Vec<str> = ["--literal-pathspecs", "diff", "--name-only", "-z", git_ref.clone(), "HEAD", "--"]
+    for d in dirs {
+        args.push(d.clone())
+    }
+    let result = git_run(repo.top, args, repo.env, repo.local_ms)
+    if result.ok { .Some(nul_list(result.stdout)) } else { .None }
+}
+
+priv fn ahead(repo: Repo, from: str, to: str) -> bool
+    needs { std.sys.Process, std.sys.Clock, llmos_core.run.Deadline }
+{
+    let result = git_run(repo.top, ["rev-list", "--count", "$from..$to"], repo.env, repo.local_ms)
+    if !result.ok {
+        return false
+    }
+    let n: u64 = std.num.parse_u64(result.stdout.trim()) ?? 0u64
+    n > 0u64
+}
+
+/// Whether HEAD holds a commit that `origin/main` lacks; local only, no fetch.
+pub fn has_unpushed(repo: Repo) -> bool
+    needs { std.sys.Process, std.sys.Clock, llmos_core.run.Deadline }
+{
+    ahead(repo, "origin/main", "HEAD")
+}
+
+priv fn fetch_main(repo: Repo, timeout_ms: u64) -> Option<str>
+    needs { std.sys.Process, std.sys.Clock, llmos_core.run.Deadline }
+{
+    let result = git_run(
+        repo.top,
+        ["fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main"],
+        repo.env,
+        timeout_ms,
+    )
+    if result.ok { .None } else { .Some(failure(result)) }
+}
+
+/// `git merge --ff-only target`: keeps unrelated dirty edits and refuses rather than overwrites.
+/// Returns the reason on refusal. A timeout is not reported when HEAD already reached `target`.
+pub fn fast_forward(repo: Repo, target: str, timeout_ms: u64) -> Option<str>
+    needs { std.sys.Process, std.sys.Clock, llmos_core.run.Deadline }
+{
+    let merged = git_run(repo.top, ["merge", "--ff-only", "--quiet", target.clone()], repo.env, timeout_ms)
+    if merged.ok {
+        return .None
+    }
+    if merged.timed_out {
+        if rev_parse(repo, "HEAD") is .Some(head) {
+            if head == target {
+                return .None
+            }
+        }
+    }
+    .Some(failure(merged))
+}
+
+/// Merge `origin` into `head` without touching the work tree (`merge-tree --write-tree`,
+/// `commit-tree`), then fast-forward HEAD to the merge commit. A conflict or refusal
+/// leaves nothing changed on disk.
+pub fn merge_diverged(repo: Repo, head: str, origin: str, message: str, timeout_ms: u64) -> Result<str, str>
+    needs { std.sys.Process, std.sys.Clock, llmos_core.run.Deadline }
+{
+    let tree = git_run(
+        repo.top,
+        ["-c", "merge.renames=true", "merge-tree", "--write-tree", "--name-only", origin.clone(), head.clone()],
+        repo.env,
+        repo.local_ms,
+    )
+    let lines: Vec<str> = tree.stdout.split("\n")
+    let first_line: str = lines.get_cloned(0u64) ?? ""
+    if !tree.ok {
+        if tree.timed_out || tree.skipped || first_line.is_empty() {
+            return .Err("merge failed: ${failure(tree)}")
+        }
+        let paths: Vec<str> = []
+        let n: u64 = lines.len()
+        for i in 1u64..n {
+            let line: str = lines[i].clone()
+            if line.is_empty() {
+                break
+            }
+            paths.push(move line)
+            if paths.len() == 3u64 {
+                break
+            }
+        }
+        let joined: str = if paths.is_empty() { "the vault" } else { std.text.join(paths, ", ") }
+        return .Err("merge conflict in $joined")
+    }
+    let made = git_run(
+        repo.top,
+        ["commit-tree", first_line, "-p", head.clone(), "-p", origin.clone(), "-m", message.clone()],
+        repo.env,
+        repo.local_ms,
+    )
+    let id: str = made.stdout.trim()
+    if !made.ok || id.is_empty() {
+        return .Err("merge commit failed: ${failure(made)}")
+    }
+    if fast_forward(repo, id, timeout_ms) is .Some(refused) {
+        return .Err(refused)
+    }
+    .Ok(id)
+}
+
+/// Paths that the commits `base..tip` change: each non-merge commit's paths
+/// plus the net diff (which also covers files added inside a merge commit).
+/// `.None` when git fails.
+pub fn changed_between(repo: Repo, base: str, tip: str) -> Option<Vec<str>>
+    needs { std.sys.Process, std.sys.Clock, llmos_core.run.Deadline }
+{
+    let log = git_run(
+        repo.top,
+        ["log", "-z", "--no-renames", "--format=", "--name-only", "--no-merges", "$base..$tip"],
+        repo.env,
+        repo.local_ms,
+    )
+    let net = git_run(
+        repo.top,
+        ["diff", "-z", "--no-renames", "--name-only", base.clone(), tip.clone()],
+        repo.env,
+        repo.local_ms,
+    )
+    if !log.ok || !net.ok {
+        return .None
+    }
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for p in nul_list(log.stdout) {
+        if seen.insert(p.clone()) {
+            out.push(p.clone())
+        }
+    }
+    for p in nul_list(net.stdout) {
+        if seen.insert(p.clone()) {
+            out.push(p.clone())
+        }
+    }
+    .Some(out)
+}
+
+priv enum FetchRead {
+    Ok { origin: str, tip: str, behind: bool, ahead: bool },
+    FailedFetch { reason: str },
+    FailedRead { reason: str },
+}
+
+priv fn fetch_and_read(repo: Repo, fetch_ms: u64) -> FetchRead
+    needs { std.sys.Process, std.sys.Clock, llmos_core.run.Deadline }
+{
+    if fetch_main(repo, fetch_ms) is .Some(err) {
+        return .FailedFetch { reason: err }
+    }
+    let origin: str = match rev_parse(repo, "origin/main") {
+        .Some(v) => v,
+        .None => return .FailedRead { reason: "could not read HEAD or origin/main" },
+    }
+    let tip: str = match rev_parse(repo, "HEAD") {
+        .Some(v) => v,
+        .None => return .FailedRead { reason: "could not read HEAD or origin/main" },
+    }
+    let is_behind: bool = ahead(repo, tip, origin)
+    let is_ahead: bool = ahead(repo, origin, tip)
+    .Ok { origin, tip, behind: is_behind, ahead: is_ahead }
+}
+
+/// Fetch `origin main` and fast-forward HEAD to it when HEAD is behind and not
+/// ahead. A diverged HEAD is left as it is.
+pub fn update(repo: Repo, fetch_ms: u64, merge_ms: u64) -> Updated
+    needs { std.sys.Process, std.sys.Clock, llmos_core.run.Deadline }
+{
+    match fetch_and_read(repo, fetch_ms) {
+        .FailedFetch { reason } => .FailedFetch { reason },
+        .FailedRead { reason } => .FailedRead { reason },
+        .Ok { origin, tip: _, behind, ahead } => {
+            if !behind {
+                return .Current
+            }
+            if ahead {
+                return .Diverged
+            }
+            match fast_forward(repo, origin, merge_ms) {
+                .Some(reason) => .FailedFastForward { reason },
+                .None => .Forwarded,
+            }
+        },
+    }
+}
+
+/// Bring local work to `origin/main`: fetch, fast-forward or merge without
+/// touching the work tree, check that every unpushed commit and the net change
+/// touch only `allowed` vault paths, and push that exact commit ID to `main`.
+pub fn publish(
+    checkout: Checkout,
+    allowed: |str| -> bool,
+    merge_message: str,
+    timeouts: Timeouts,
+) -> Published
+    needs { std.sys.Process, std.sys.Clock, llmos_core.run.Deadline }
+{
+    let repo: Repo = checkout.repo()
+    let read: FetchRead = fetch_and_read(repo, timeouts.fetch_ms)
+    let (origin, tip_init, is_behind, is_ahead) = match read {
+        .FailedFetch { reason } => return .FailedFetch { reason },
+        .FailedRead { reason } => return .FailedRead { reason },
+        .Ok { origin, tip, behind, ahead } => (origin, tip, behind, ahead),
+    }
+    let tip: str = tip_init
+    if is_behind && !is_ahead {
+        return match fast_forward(repo, origin, timeouts.merge_ms) {
+            .Some(reason) => .FailedFastForward { reason },
+            .None => .Forwarded,
+        }
+    }
+    if !is_ahead {
+        return .Current
+    }
+    if is_behind {
+        match merge_diverged(repo, tip, origin, merge_message, timeouts.merge_ms) {
+            .Ok(merged_id) => { tip = merged_id },
+            .Err(reason) => return .FailedMerge { reason },
+        }
+    }
+    let changed: Vec<str> = match changed_between(repo, origin, tip) {
+        .Some(paths) => paths,
+        .None => return .FailedCheck { paths: ["(git log failed)"] },
+    }
+    let others: Vec<str> = []
+    for p in changed {
+        let ok: bool = match vault_path(checkout, p) {
+            .Some(in_vault) => allowed(in_vault),
+            .None => false,
+        }
+        if !ok {
+            others.push(p.clone())
+        }
+    }
+    if !others.is_empty() {
+        return .FailedCheck { paths: others }
+    }
+    // Push the checked commit itself, not whatever HEAD names by now.
+    let pushed = git_run(
+        checkout.top,
+        ["push", "--quiet", "origin", "$tip:refs/heads/main"],
+        checkout.env,
+        timeouts.push_ms,
+    )
+    if pushed.ok {
+        .Pushed
+    } else {
+        .FailedPush { reason: failure(pushed) }
+    }
+}

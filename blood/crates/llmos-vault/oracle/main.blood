@@ -1,0 +1,496 @@
+namespace vault_oracle
+
+// ============================================================================
+// Differential Oracle CLI (`vault-oracle`) for comparing `llmos_vault`
+// byte-for-byte against the TypeScript implementation (`cli/src/`).
+// ============================================================================
+
+priv fn write_prop_value_json(mut w: std.json.Writer, v: llmos_frontmatter.PropertyValue) {
+    match v {
+        .Str(s) => w.str(s)
+        .List(items) => {
+            w.begin_array()
+            for item in items {
+                write_prop_value_json(mut w, item)
+            }
+            w.end_array()
+        }
+        .Map(entries) => {
+            w.begin_object()
+            for entry in entries {
+                w.key(entry.key)
+                write_prop_value_json(mut w, entry.value)
+            }
+            w.end_object()
+        }
+    }
+}
+
+priv fn write_properties_json(mut w: std.json.Writer, props: llmos_frontmatter.Properties) {
+    w.begin_object()
+    for entry in props.entries {
+        w.key(entry.key)
+        write_prop_value_json(mut w, entry.value)
+    }
+    w.end_object()
+}
+
+priv fn write_note_record_json(mut w: std.json.Writer, rec: llmos_vault.NoteRecord, properties_only: bool) {
+    w.begin_object()
+    w.field_str("name", rec.name)
+    w.field_str("path", rec.path)
+    w.key("properties")
+    write_properties_json(mut w, rec.properties)
+    if !properties_only {
+        w.field_str("body", rec.body)
+    }
+    w.end_object()
+}
+
+priv fn write_neighbors_json(mut w: std.json.Writer, nb: llmos_vault.Neighbors) {
+    w.begin_object()
+    w.field_str("note", nb.note)
+    w.key("outgoing")
+    write_str_array(mut w, nb.outgoing)
+    w.key("unresolved_outgoing")
+    write_str_array(mut w, nb.unresolved_outgoing)
+    w.key("backlinks")
+    write_str_array(mut w, nb.backlinks)
+    w.key("topic_siblings")
+    write_str_array(mut w, nb.topic_siblings)
+    w.end_object()
+}
+
+priv fn write_subgraph_json(mut w: std.json.Writer, sg: llmos_vault.Subgraph) {
+    w.begin_object()
+    w.field_str("root", sg.root)
+    w.key("nodes")
+    write_str_array(mut w, sg.nodes)
+    w.key("unresolved")
+    write_str_array(mut w, sg.unresolved)
+    w.key("edges")
+    w.begin_array()
+    for e in sg.edges {
+        w.begin_array()
+        w.str(e.from)
+        w.str(e.to)
+        w.str(e.kind.as_str())
+        w.end_array()
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn write_authoring_finding_json(mut w: std.json.Writer, f: llmos_vault.AuthoringFinding) {
+    w.begin_object()
+    w.field_str("code", f.code)
+    w.field_u64("line", f.line)
+    w.field_str("message", f.message)
+    w.field_str("target", f.target)
+    w.end_object()
+}
+
+priv fn write_note_check_json(mut w: std.json.Writer, nc: llmos_vault.NoteCheck) {
+    w.begin_object()
+    w.field_str("path", nc.path)
+    w.key("body_links")
+    write_str_array(mut w, nc.body_links)
+    w.key("property_links")
+    write_str_array(mut w, nc.property_links)
+    w.key("findings")
+    w.begin_array()
+    for f in nc.findings {
+        write_authoring_finding_json(mut w, f)
+    }
+    w.end_array()
+    w.end_object()
+}
+
+priv fn write_health_json(
+    mut w: std.json.Writer,
+    h: llmos_vault.VaultHealth,
+    qmd: llmos_vault.QmdSection,
+    include_exit: bool,
+) {
+    w.begin_object()
+    w.key("orphans")
+    write_str_array(mut w, h.orphans)
+    w.key("dead_ends")
+    write_str_array(mut w, h.dead_ends)
+    w.key("unresolved_links")
+    w.begin_array()
+    for u in h.unresolved_links {
+        w.begin_object()
+        w.field_str("referrer", u.referrer)
+        w.field_str("target", u.target)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("schema_violations")
+    w.begin_array()
+    for sv in h.schema_violations {
+        w.begin_object()
+        w.field_str("path", sv.path)
+        w.field_str("message", sv.message)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("stale_inbox")
+    write_str_array(mut w, h.stale_inbox)
+    w.key("overdue_jobs")
+    w.begin_array()
+    for j in h.overdue_jobs {
+        w.begin_object()
+        w.field_str("job", j.job)
+        match j.last_success {
+            .Some(s) => w.field_str("last_success", s)
+            .None => w.field_null("last_success")
+        }
+        w.field_i64("max_age_days", j.max_age_days)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("qmd_gaps")
+    write_str_array(mut w, qmd.qmd_gaps)
+    match qmd.qmd_unembedded {
+        .Some(n) => w.field_u64("qmd_unembedded", n)
+        .None => w.field_null("qmd_unembedded")
+    }
+    match qmd.qmd_notice {
+        .Some(s) => w.field_str("qmd_notice", s)
+        .None => w.field_null("qmd_notice")
+    }
+    if include_exit {
+        w.field_u64("exit", if llmos_vault.is_health_clean(h, qmd) { 0 } else { 1 })
+    }
+    w.end_object()
+}
+
+priv fn write_str_array(mut w: std.json.Writer, xs: [str]) {
+    w.begin_array()
+    for x in xs {
+        w.str(x)
+    }
+    w.end_array()
+}
+
+priv fn read_stdin_all() -> str needs { std.sys.Stdio } fails { llmos_vault.VaultError } {
+    let b = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut b) catch {
+            std.sys.IoError { .. } => fail llmos_vault.VaultError.Io { message: "failed to read stdin" }
+        }
+        if n == 0 { break }
+    }
+    b.to_str() catch {
+        std.Malformed { .. } => fail llmos_vault.VaultError.Other { message: "stdin is not valid UTF-8" }
+    }
+}
+
+priv fn parse_year_arg(s: str) -> u64 fails { llmos_vault.VaultError } {
+    std.num.parse_u64(s) catch {
+        std.Malformed { .. } => fail llmos_vault.VaultError.Usage { message: "invalid year '$s'" }
+        std.Overflow { .. } => fail llmos_vault.VaultError.Usage { message: "invalid year '$s'" }
+    }
+}
+
+priv fn cmd_snapshot_vault(
+    root: str,
+    today_str: str,
+    depth2_prefix: str,
+) -> str needs { std.sys.Fs, std.sys.Process } fails { llmos_vault.VaultError } {
+    let model = llmos_vault.VaultModel.load(root)?
+    let today = match llmos_vault.parse_day(today_str) {
+        .Some(d) => d
+        .None => fail llmos_vault.VaultError.Usage { message: "invalid date '$today_str'" }
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+
+    // list
+    w.key("list")
+    let recs = model.list_records(.None)?
+    w.begin_array()
+    for r in recs {
+        write_note_record_json(mut w, r, false)
+    }
+    w.end_array()
+
+    // per-note: read, neighbors, subgraph1, subgraph2 (optional), check, normalize
+    w.key("notes")
+    w.begin_object()
+    for i in 0..model.notes.len() {
+        let note = model.notes[i]
+        w.key(note.path)
+        w.begin_object()
+
+        w.key("read")
+        w.begin_object()
+        match (try model.read_record(note.path, false)) {
+            .Ok(r) => {
+                w.field_u64("exit", 0)
+                w.key("json")
+                write_note_record_json(mut w, r, false)
+            }
+            .Err(e) => {
+                w.field_u64("exit", 1)
+                w.field_str("error", e.message())
+            }
+        }
+        w.end_object()
+
+        w.key("neighbors")
+        w.begin_object()
+        match (try model.neighbors(note.path)) {
+            .Ok(nb) => {
+                w.field_u64("exit", 0)
+                w.key("json")
+                write_neighbors_json(mut w, nb)
+            }
+            .Err(e) => {
+                w.field_u64("exit", 1)
+                w.field_str("error", e.message())
+            }
+        }
+        w.end_object()
+
+        w.key("subgraph1")
+        w.begin_object()
+        match (try model.subgraph(note.path, 1)) {
+            .Ok(sg) => {
+                w.field_u64("exit", 0)
+                w.key("json")
+                write_subgraph_json(mut w, sg)
+            }
+            .Err(e) => {
+                w.field_u64("exit", 1)
+                w.field_str("error", e.message())
+            }
+        }
+        w.end_object()
+
+        w.key("check")
+        w.begin_object()
+        let nc = llmos_vault.check_note(model, i)?
+        w.field_u64("exit", if nc.findings.is_empty() { 0 } else { 1 })
+        w.key("json")
+        write_note_check_json(mut w, nc)
+        w.end_object()
+
+        w.key("normalize")
+        match (try llmos_frontmatter.normalize(note.text)) {
+            .Ok(s) => w.str(s)
+            .Err(e) => {
+                w.begin_object()
+                w.field_str("error", e.error_name())
+                w.field_str("message", e.message())
+                w.end_object()
+            }
+        }
+
+        let want_d2 = if depth2_prefix == "*" {
+            true
+        } else if depth2_prefix.is_empty() {
+            false
+        } else {
+            note.path == depth2_prefix
+        }
+        if want_d2 {
+            w.key("subgraph2")
+            w.begin_object()
+            match (try model.subgraph(note.path, 2)) {
+                .Ok(sg) => {
+                    w.field_u64("exit", 0)
+                    w.key("json")
+                    write_subgraph_json(mut w, sg)
+                }
+                .Err(e) => {
+                    w.field_u64("exit", 1)
+                    w.field_str("error", e.message())
+                }
+            }
+            w.end_object()
+        }
+
+        w.end_object()
+    }
+    w.end_object()
+
+    // by_name
+    w.key("by_name")
+    w.begin_object()
+    let seen_names: Set<str> = Set.new()
+    for note in model.notes {
+        if seen_names.contains(note.name) { continue }
+        let _ = seen_names.insert(note.name.clone())
+        w.key(note.name)
+        w.begin_object()
+        match (try model.read_record(note.name, false)) {
+            .Ok(r) => {
+                w.field_u64("exit", 0)
+                w.key("json")
+                write_note_record_json(mut w, r, false)
+            }
+            .Err(e) => {
+                w.field_u64("exit", 1)
+                w.field_str("error", e.message())
+            }
+        }
+        w.end_object()
+    }
+    w.end_object()
+
+    // health
+    let h = llmos_vault.vault_health(
+        model,
+        llmos_vault.HealthOptions { profile: .Llmos, stale_after_days: 14, today },
+    )
+    let qmd = llmos_vault.qmd_section(model, .None, "llmos", .None)
+    w.key("health")
+    write_health_json(mut w, h, qmd, true)
+
+    // schema
+    let sch = llmos_vault.collect_errors(model)
+    w.key("schema")
+    w.begin_object()
+    w.key("errors")
+    write_str_array(mut w, sch.errors)
+    w.field_u64("checked", sch.checked)
+    w.end_object()
+
+    w.end_object()
+    w.finish()
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() {
+            std.sys.Stdio.eprintln("usage: vault-oracle <snapshot-vault|health|schema|check|check-all|claims-lint|discover-clusters|extract-ids|markdown-lint|vault-sig> ...")
+            return 2
+        }
+        let cmd = args[0]
+        let out = try {
+            if cmd == "snapshot-vault" {
+                if args.len() < 3 {
+                    fail llmos_vault.VaultError.Usage { message: "snapshot-vault <root> <YYYY-MM-DD> [depth2-path|*]" }
+                }
+                let d2 = if args.len() >= 4 { args[3].clone() } else { "" }
+                cmd_snapshot_vault(args[1], args[2], d2)?
+            } else if cmd == "health" {
+                if args.len() < 3 {
+                    fail llmos_vault.VaultError.Usage { message: "health <root> <YYYY-MM-DD> [llmos|core]" }
+                }
+                let model = llmos_vault.VaultModel.load(args[1])?
+                let today = match llmos_vault.parse_day(args[2]) {
+                    .Some(d) => d
+                    .None => fail llmos_vault.VaultError.Usage { message: "invalid date '${args[2]}'" }
+                }
+                let profile: llmos_vault.Profile = if args.len() >= 4 && args[3] == "core" { .Core } else { .Llmos }
+                let h = llmos_vault.vault_health(
+                    model,
+                    llmos_vault.HealthOptions { profile, stale_after_days: 14, today },
+                )
+                let qmd = llmos_vault.qmd_section(model, .None, "llmos", .None)
+                let w = std.json.Writer.new()
+                write_health_json(mut w, h, qmd, false)
+                w.finish()
+            } else if cmd == "schema" {
+                if args.len() < 2 {
+                    fail llmos_vault.VaultError.Usage { message: "schema <root>" }
+                }
+                let model = llmos_vault.VaultModel.load(args[1])?
+                let sch = llmos_vault.collect_errors(model)
+                let w = std.json.Writer.new()
+                w.begin_object()
+                w.key("errors")
+                write_str_array(mut w, sch.errors)
+                w.field_u64("checked", sch.checked)
+                w.end_object()
+                w.finish()
+            } else if cmd == "check" {
+                if args.len() < 3 {
+                    fail llmos_vault.VaultError.Usage { message: "check <root> <note>" }
+                }
+                let model = llmos_vault.VaultModel.load(args[1])?
+                let idx = model.resolve_note_idx(args[2])?
+                let nc = llmos_vault.check_note(model, idx)?
+                let w = std.json.Writer.new()
+                write_note_check_json(mut w, nc)
+                w.finish()
+            } else if cmd == "check-all" {
+                if args.len() < 2 {
+                    fail llmos_vault.VaultError.Usage { message: "check-all <root>" }
+                }
+                let model = llmos_vault.VaultModel.load(args[1])?
+                let w = std.json.Writer.new()
+                w.begin_object()
+                for i in 0..model.notes.len() {
+                    let nc = llmos_vault.check_note(model, i)?
+                    w.key(model.notes[i].path)
+                    write_note_check_json(mut w, nc)
+                }
+                w.end_object()
+                w.finish()
+            } else if cmd == "claims-lint" {
+                if args.len() < 3 {
+                    fail llmos_vault.VaultError.Usage { message: "claims-lint <root> <note>..." }
+                }
+                let model = llmos_vault.VaultModel.load(args[1])?
+                let targets: Vec<str> = []
+                for k in 2..args.len() {
+                    targets.push(args[k].clone())
+                }
+                let rep = llmos_vault.lint_claims(model, targets)?
+                std.json.encode(rep)
+            } else if cmd == "discover-clusters" {
+                if args.len() < 2 {
+                    fail llmos_vault.VaultError.Usage { message: "discover-clusters <root> [year]" }
+                }
+                let model = llmos_vault.VaultModel.load(args[1])?
+                let year: u64 = if args.len() >= 3 { parse_year_arg(args[2])? } else { 2026 }
+                let clusters = llmos_vault.find_clusters(model, [], year)
+                std.json.encode(clusters)
+            } else if cmd == "extract-ids" {
+                let year: u64 = if args.len() >= 2 { parse_year_arg(args[1])? } else { 2026 }
+                let input = read_stdin_all()?
+                let ids = llmos_vault.extract_ids(input, year)
+                std.json.encode(ids)
+            } else if cmd == "markdown-lint" {
+                let input = read_stdin_all()?
+                let findings = llmos_vault.markdown_findings(input)
+                let w = std.json.Writer.new()
+                w.begin_array()
+                for f in findings {
+                    w.begin_object()
+                    w.field_str("code", f.code)
+                    w.field_u64("line", f.line)
+                    w.field_str("message", f.message)
+                    w.end_object()
+                }
+                w.end_array()
+                w.finish()
+            } else if cmd == "vault-sig" {
+                if args.len() < 2 {
+                    fail llmos_vault.VaultError.Usage { message: "vault-sig <root>" }
+                }
+                llmos_vault.vault_signature(args[1])?
+            } else {
+                fail llmos_vault.VaultError.Usage { message: "unknown command '$cmd'" }
+            }
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln(e.message())
+                return match e {
+                    .Usage { .. } => 2
+                    _ => 1
+                }
+            }
+        }
+        let line = "$out\n"
+        std.sys.Stdio.write_out(line) catch {
+            std.sys.IoError { .. } => return 1
+        }
+        0
+    }
+}

@@ -1,0 +1,285 @@
+namespace llmos_core.run
+
+/// A call with less time than this left would only be killed at once.
+pub const MIN_START_MS: u64 = 50u64
+
+/// Required timeout policy for every subprocess spawn.
+@derive(Copy, std.Eq, std.Show)
+pub enum Timeout {
+    /// Bounded duration in milliseconds.
+    Ms { ms: u64 },
+    /// No limit: the child lives as long as its caller wants it to.
+    Unbounded,
+}
+
+/// Hook-wide deadline service (monotonic milliseconds).
+/// Default layer `Deadline.None` represents no active deadline.
+pub shareable service Deadline default Deadline.None {
+    fn set_ms(deadline_ms: Option<u64>);
+    fn get_ms() -> Option<u64>;
+}
+
+/// Stateless layer with no active deadline.
+pub layer Deadline.None: Deadline {
+    fn set_ms(_deadline_ms: Option<u64>) {}
+    fn get_ms() -> Option<u64> {
+        .None
+    }
+}
+
+/// Stateful atomic layer for hook deadlines.
+pub layer Deadline.Live: Deadline {
+    let cell: std.sync.Shared<std.sync.Atomic<u64>> = std.sync.Shared.new_atomic<u64>(std.u64.MAX)
+
+    fn set_ms(deadline_ms: Option<u64>) {
+        let raw: u64 = match deadline_ms {
+            .Some(ms) => if ms == std.u64.MAX { std.u64.MAX - 1u64 } else { ms },
+            .None => std.u64.MAX,
+        }
+        cell.with { a => a.store(raw, std.sync.Ordering.SeqCst) }
+    }
+
+    fn get_ms() -> Option<u64> {
+        let raw: u64 = cell.with { a => a.load(std.sync.Ordering.SeqCst) }
+        if raw == std.u64.MAX {
+            .None
+        } else {
+            .Some(raw)
+        }
+    }
+}
+
+/// Current monotonic time in milliseconds.
+pub fn now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000u64
+}
+
+/// Arm the hook deadline at monotonic timestamp `epoch_ms`.
+pub fn set_deadline(epoch_ms: u64) needs { Deadline } {
+    Deadline.set_ms(.Some(epoch_ms))
+}
+
+/// Clear any active hook deadline (restores unbounded behavior).
+pub fn clear_deadline() needs { Deadline } {
+    Deadline.set_ms(.None)
+}
+
+/// Milliseconds left before the active deadline, or `.None` when unbounded.
+pub fn remaining_ms() -> Option<i64> needs { std.sys.Clock, Deadline } {
+    let dl: u64 = match Deadline.get_ms() {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let now: u64 = now_ms()
+    if dl >= now {
+        .Some((dl - now).to_i64())
+    } else {
+        .Some(-((now - dl).to_i64()))
+    }
+}
+
+priv fn exhausted() -> bool needs { std.sys.Clock, Deadline } {
+    match remaining_ms() {
+        .Some(rem) => rem <= MIN_START_MS.to_i64(),
+        .None => false,
+    }
+}
+
+priv fn effective_timeout_ns(timeout: Timeout) -> u64 needs { std.sys.Clock, Deadline } {
+    let call_ms: Option<u64> = match timeout {
+        .Ms { ms } => .Some(ms),
+        .Unbounded => .None,
+    }
+    let rem_ms: Option<u64> = match remaining_ms() {
+        .Some(rem) => if rem <= 0i64 { .Some(1u64) } else { .Some(rem.to_u64()) },
+        .None => .None,
+    }
+    let chosen_ms: Option<u64> = match call_ms {
+        .Some(c) => match rem_ms {
+            .Some(r) => .Some(if c < r { c } else { r }),
+            .None => .Some(c),
+        },
+        .None => rem_ms,
+    }
+    match chosen_ms {
+        .Some(ms) => {
+            // Avoid overflow when converting ms to ns; cap near u64::MAX / 2.
+            let max_ms: u64 = 18_000_000_000_000u64
+            let clamped: u64 = if ms > max_ms { max_ms } else { ms }
+            clamped * 1_000_000u64
+        },
+        .None => 0u64,
+    }
+}
+
+/// Convert an environment map to `KEY=VALUE` entries suitable for `std.sys.Command.env`.
+pub fn env_map_to_vec(env: Map<str, str>) -> Vec<str> {
+    let out: Vec<str> = []
+    env.for_each { k, v =>
+        out.push("$k=$v")
+    }
+    out
+}
+
+/// Options for synchronous subprocess execution (`run`).
+pub struct RunOptions {
+    pub timeout: Timeout,
+    pub cwd: str = "",
+    pub env: Option<Vec<str>> = .None,
+    pub stdout: std.sys.Stream = std.sys.Stream.Capture,
+    pub stderr: std.sys.Stream = std.sys.Stream.Capture,
+}
+
+/// Result of running a subprocess synchronously.
+@derive(std.Eq, std.Show)
+pub struct RunResult {
+    /// `.None` when a signal ended the child or the call was skipped.
+    pub exit_code: Option<u8>,
+    pub signal_code: Option<u8>,
+    pub stdout: str,
+    pub stderr: str,
+    pub timed_out: bool,
+    /// The deadline left no time (`<= MIN_START_MS`), so the child never started.
+    pub skipped: bool,
+}
+
+/// Run `program` with `args` to completion or its timeout limit.
+/// Fails `std.sys.IoError` when the program cannot start (other than timeout).
+pub fn run(program: str, move args: Vec<str>, move options: RunOptions) -> RunResult
+    needs { std.sys.Process, std.sys.Clock, Deadline }
+    fails { std.sys.IoError }
+{
+    if exhausted() {
+        return RunResult {
+            exit_code: .None,
+            signal_code: .None,
+            stdout: "",
+            stderr: "",
+            timed_out: false,
+            skipped: true,
+        }
+    }
+    let timeout_ns: u64 = effective_timeout_ns(options.timeout)
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args,
+        cwd: options.cwd,
+        env: options.env,
+        stdout: options.stdout,
+        stderr: options.stderr,
+        timeout_ns,
+    }
+    let out: std.sys.Output = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is std.sys.IoKind.TimedOut {
+                return RunResult {
+                    exit_code: .None,
+                    signal_code: .Some(9u8),
+                    stdout: "",
+                    stderr: "",
+                    timed_out: true,
+                    skipped: false,
+                }
+            }
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    let exit_code: Option<u8> = match out.status {
+        std.sys.Exit.Code { code } => .Some(code),
+        _ => .None,
+    }
+    let signal_code: Option<u8> = match out.status {
+        std.sys.Exit.Signal { number } => .Some(number),
+        _ => .None,
+    }
+    RunResult {
+        exit_code,
+        signal_code,
+        stdout: out.stdout,
+        stderr: out.stderr,
+        timed_out: out.timed_out,
+        skipped: false,
+    }
+}
+
+/// Options for starting a streaming child process (`start`).
+pub struct StartOptions {
+    pub timeout: Timeout,
+    pub cwd: str = "",
+    pub env: Option<Vec<str>> = .None,
+    pub stdin: std.sys.StdinMode = std.sys.StdinMode.Null,
+    pub stdout: std.sys.Stream = std.sys.Stream.Inherit,
+    pub stderr: std.sys.Stream = std.sys.Stream.Inherit,
+    pub own_group: bool = false,
+}
+
+/// Start `program` and return its linear `IoChild` handle immediately.
+pub fn start(program: str, move args: Vec<str>, move options: StartOptions) -> std.sys.IoChild
+    needs { std.sys.Process, std.sys.Clock, Deadline }
+    fails { std.sys.IoError }
+{
+    let timeout_ns: u64 = effective_timeout_ns(options.timeout)
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args,
+        cwd: options.cwd,
+        env: options.env,
+        stdout: options.stdout.clone(),
+        stderr: options.stderr.clone(),
+        timeout_ns,
+    }
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: options.stdin,
+        stdout: options.stdout,
+        stderr: options.stderr,
+        own_group: options.own_group,
+        reset_sigpipe: false,
+        detached: false,
+    }
+    std.sys.spawn_io(cmd, spawn_opts)?
+}
+
+/// Options for starting a detached daemon child (`start_detached`).
+pub struct DetachedOptions {
+    pub cwd: str = "",
+    pub env: Option<Vec<str>> = .None,
+    pub stdout: std.sys.Stream = std.sys.Stream.Null,
+    pub stderr: std.sys.Stream = std.sys.Stream.Null,
+}
+
+/// Start `program` in a new session so it outlives this process: no stdin,
+/// no hold on this process's exit. Returns the detached child's PID.
+pub fn start_detached(program: str, move args: Vec<str>, move options: DetachedOptions) -> u32
+    needs { std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args,
+        cwd: options.cwd,
+        env: options.env,
+        stdout: options.stdout.clone(),
+        stderr: options.stderr.clone(),
+        timeout_ns: 0u64,
+    }
+    let spawn_opts = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Null,
+        stdout: options.stdout,
+        stderr: options.stderr,
+        own_group: true,
+        reset_sigpipe: false,
+        detached: true,
+    }
+    let child: std.sys.IoChild = std.sys.spawn_io(cmd, spawn_opts)?
+    let res = std.sys.IoChild.detach(move child)
+    match move res {
+        .Ok(pid) => pid,
+        .Err(err) => {
+            let std.sys.IoDetachError { child: failed_child, error } = err
+            std.sys.IoChild.abort(move failed_child)
+            fail error
+        },
+    }
+}

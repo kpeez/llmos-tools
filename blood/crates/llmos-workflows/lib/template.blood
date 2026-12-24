@@ -1,0 +1,233 @@
+namespace llmos_workflows;
+
+@derive(std.Eq, std.Show)
+pub struct TemplateError {
+    pub message: str,
+}
+
+priv fn tpl_err(msg: str) -> TemplateError {
+    TemplateError { message: msg.clone() }
+}
+
+pub fn normalize_newlines(raw: str) -> str {
+    if !raw.contains("\r") {
+        return raw.clone()
+    }
+    let b = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        if raw.byte(i) == 13 {
+            b.push_byte(10)
+            if i + 1 < n && raw.byte(i + 1) == 10 {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else {
+            b.push_byte(raw.byte(i))
+            i += 1
+        }
+    }
+    b.to_str() ?? ""
+}
+
+pub fn read_vault_text(path: str) -> str needs { std.sys.Fs } fails { TemplateError } {
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail tpl_err("cannot read $path")
+        std.Malformed { .. } => fail tpl_err("$path is not valid UTF-8")
+    }
+    normalize_newlines(raw)
+}
+
+pub fn trim_slashes(path: str) -> str {
+    let start: u64 = 0
+    let end = path.len()
+    while start < end && path.byte(start) == 47 {
+        start += 1
+    }
+    while end > start && path.byte(end - 1) == 47 {
+        end -= 1
+    }
+    let sub: view str = path[start..end]
+    sub.to_owned()
+}
+
+pub fn with_md_ext(path: str) -> str {
+    if path.ends_with(".md") {
+        path.clone()
+    } else {
+        "$path.md"
+    }
+}
+
+pub fn join2(a: str, b: str) -> str {
+    if b.starts_with("/") {
+        return b.clone()
+    }
+    if a.ends_with("/") {
+        "$a$b"
+    } else {
+        "$a/$b"
+    }
+}
+
+/// Read `.obsidian/<name>` as a JSON object string field; returns `fallback` if missing/empty.
+priv fn read_obsidian_json_str(
+    root: str,
+    file_name: str,
+    key: str,
+    fallback: str,
+) -> str needs { std.sys.Fs } fails { TemplateError } {
+    let rel = ".obsidian/$file_name"
+    let full = join2(root, rel)
+    let exists = try {
+        std.sys.Fs.exists(full)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        return fallback.clone()
+    }
+    let raw = try {
+        std.sys.Fs.read_text(full)?
+    } catch {
+        std.sys.IoError { .. } => fail tpl_err("cannot read $rel")
+        std.Malformed { .. } => fail tpl_err("$rel is not valid UTF-8")
+    }
+    let bytes = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let kind = try {
+        cur.kind()?
+    } catch {
+        std.json.Bad { .. } => fail tpl_err("$rel is not valid JSON")
+    }
+    if kind != std.json.Kind.Object {
+        fail tpl_err("$rel is not a JSON object")
+    }
+    let f_opt = try {
+        cur.get_field(key)?
+    } catch {
+        std.json.Bad { .. } => fail tpl_err("$rel is not valid JSON")
+    }
+    if f_opt is .Some(fc) {
+        let val_opt: Option<str> = try {
+            .Some(fc.as_str()?)
+        } catch {
+            std.json.Bad { .. } => .None
+        }
+        if val_opt is .Some(val) {
+            if !val.is_empty() {
+                return val
+            }
+        }
+    }
+    fallback.clone()
+}
+
+priv fn validate_vault_rel(rel: str) fails { TemplateError } {
+    if rel.is_empty() || rel.starts_with("/") {
+        fail tpl_err("refusing invalid vault path: $rel")
+    }
+    for seg in rel.split("/") {
+        if seg == ".." || seg.starts_with(".") {
+            fail tpl_err("refusing vault path outside root or dot folder: $rel")
+        }
+    }
+}
+
+pub fn expand_template_file(
+    root: str,
+    rel_path: str,
+    title: str,
+    now: llmos_workflows_core.CivilDateTime,
+) -> str needs { std.sys.Fs } fails { TemplateError } {
+    let rel = with_md_ext(rel_path)
+    validate_vault_rel(rel)?
+    let date_fmt = read_obsidian_json_str(
+        root,
+        "templates.json",
+        "dateFormat",
+        llmos_workflows_core.DEFAULT_DATE_FORMAT,
+    )?
+    let time_fmt = read_obsidian_json_str(
+        root,
+        "templates.json",
+        "timeFormat",
+        llmos_workflows_core.DEFAULT_TIME_FORMAT,
+    )?
+    let tpl = read_vault_text(join2(root, rel))?
+    let ctx = llmos_workflows_core.TemplateContext {
+        title: title.clone(),
+        now,
+        date_format: date_fmt,
+        time_format: time_fmt,
+    }
+    llmos_workflows_core.expand_template(tpl, ctx)
+}
+
+/// Expand `create --template NAME` using `.obsidian/templates.json` and current time.
+pub fn expand_named_template(
+    root: str,
+    name: str,
+    title: str,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { TemplateError } {
+    let folder = trim_slashes(read_obsidian_json_str(
+        root,
+        "templates.json",
+        "folder",
+        llmos_workflows_core.TEMPLATES_DIR,
+    )?)
+    let rel = if folder.is_empty() { name.clone() } else { "$folder/$name" }
+    let now_ns = std.sys.Clock.now()
+    let tz = try {
+        time.load_system("UTC")?
+    } catch {
+        time.TzError { .. } => time.TimeZone.utc()
+        std.sys.IoError { .. } => time.TimeZone.utc()
+    }
+    let ts = std.time.Timestamp { ns: now_ns.to_i64() }
+    let dt = tz.date_time_at(ts)
+    let zi = tz.offset_at_timestamp(ts)
+    let civil = llmos_workflows_core.CivilDateTime {
+        year: dt.date.year.to_i64(),
+        month: dt.date.month.to_i64(),
+        day: dt.date.day.to_i64(),
+        hour: dt.time.hour.to_i64(),
+        minute: dt.time.minute.to_i64(),
+        second: dt.time.second.to_i64(),
+        millisecond: (dt.time.nano / 1000000).to_i64(),
+        offset_secs: zi.offset_secs.to_i64(),
+    }
+    expand_template_file(root, rel, title, civil)?
+}
+
+/// Expand the daily template for `day` (`YYYY-MM-DD`) using `.obsidian/daily-notes.json`.
+pub fn expand_daily_template(
+    root: str,
+    day: str,
+) -> str needs { std.sys.Fs } fails { TemplateError } {
+    let .Some(d) = llmos_workflows_core.parse_day(day) else {
+        fail tpl_err("invalid daily date: $day")
+    }
+    let (y, m, dom) = llmos_workflows_core.civil_from_days(d)
+    let path = trim_slashes(read_obsidian_json_str(
+        root,
+        "daily-notes.json",
+        "template",
+        llmos_workflows_core.DEFAULT_DAILY_TEMPLATE,
+    )?)
+    let civil = llmos_workflows_core.CivilDateTime {
+        year: y,
+        month: m,
+        day: dom,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        millisecond: 0,
+        offset_secs: 0,
+    }
+    expand_template_file(root, path, day, civil)?
+}

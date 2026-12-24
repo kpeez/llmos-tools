@@ -1,0 +1,1013 @@
+namespace llmos_vault
+
+// ============================================================================
+// Topic & Cluster Discovery (`cli/src/discover.ts`)
+// Ranks clusters of notes sharing public identifiers (arXiv IDs, DOIs),
+// dangling wikilinks, missing topics, and mutual qmd vector neighbors.
+// ============================================================================
+
+pub const MAX_KEY_NOTES: u64 = 25
+pub const MIN_SHARED_KEYS: u64 = 2
+pub const MIN_OVERLAP: f64 = 0.2
+pub const MIN_CLUSTER_NOTES: u64 = 3
+pub const SIMILAR_NEIGHBORS: u64 = 5
+
+@derive(std.Json, Eq, Show)
+pub struct SimilarPair {
+    pub a: str
+    pub b: str
+    pub cosine: f64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SharedIdSignal {
+    pub id: str
+    pub notes: Vec<str>
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ClusterSignals {
+    pub shared_ids: Vec<SharedIdSignal>
+    pub shared_dangling: u64
+    pub shared_topics: u64
+    pub similar_pairs: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Cluster {
+    pub rank: u64
+    pub score: f64
+    pub notes: Vec<str>
+    pub covered_by: Option<str>
+    pub signals: ClusterSignals
+}
+
+@derive(std.Json, Eq, Show)
+pub struct DiscoverReport {
+    pub generated_at: str
+    pub vault: str
+    pub report_path: str
+    pub qmd_notice: Option<str>
+    pub clusters: Vec<Cluster>
+}
+
+pub struct VectorResult {
+    pub pairs: Vec<SimilarPair>
+    pub notice: Option<str>
+}
+
+/// Service seam for retrieving mutual-neighbor vector similarity from qmd.
+pub service DocumentVectors default DocumentVectors.Unavailable {
+    fn load_similar(collection: str, paths: [str]) -> VectorResult;
+}
+
+pub layer DocumentVectors.Unavailable: DocumentVectors {
+    fn load_similar(_collection: str, _paths: [str]) -> VectorResult {
+        VectorResult {
+            pairs: []
+            notice: .Some("qmd similarity skipped: no qmd index configured")
+        }
+    }
+}
+
+/// Whether `path` is a candidate for clustering. In `raw/`, only inbox drops are.
+pub fn is_candidate(path: str) -> bool {
+    if path.starts_with("$RAW_DIR/") {
+        return is_inbox_drop(path)
+    }
+    if path == SCHEMA_NOTE || path == AUTHORING_NOTE || path == INGEST_CONTRACT_NOTE {
+        return false
+    }
+    !path.starts_with("knowledge/")
+        && !path.starts_with("$DAILY_DIR/")
+        && !path.starts_with("categories/")
+}
+
+// ============================================================================
+// Identifier Extraction (`extractIds`)
+// ============================================================================
+
+priv fn is_disc_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_disc_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || is_disc_digit(b) || b == '_'
+}
+
+priv fn is_disc_doi_char(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || is_disc_digit(b)
+        || b == '-' || b == '.' || b == '_' || b == ';' || b == '(' || b == ')'
+        || b == '/' || b == ':'
+}
+
+priv fn disc_lower(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn disc_match_ci(s: str, pos: u64, lit: str) -> bool {
+    let m = lit.len()
+    if pos + m > s.len() { return false }
+    for k in 0..m {
+        if disc_lower(s.byte(pos + k)) != lit.byte(k) { return false }
+    }
+    true
+}
+
+priv fn parse_2digits(s: str, pos: u64) -> Option<u64> {
+    if pos + 2 > s.len() { return .None }
+    let a = s.byte(pos)
+    let b = s.byte(pos + 1)
+    if !is_disc_digit(a) || !is_disc_digit(b) { return .None }
+    .Some(((a - '0').to_u64() * 10) + (b - '0').to_u64())
+}
+
+/// Parse `(\d{2})(\d{2})\.(\d{4,5})(?!\d)` at `pos` and validate against `year`.
+priv fn parse_arxiv_new(s: str, pos: u64, year: u64) -> Option<(str, u64)> {
+    let n = s.len()
+    if pos + 9 > n { return .None }
+    let .Some(yy) = parse_2digits(s, pos) else { return .None }
+    let .Some(mm) = parse_2digits(s, pos + 2) else { return .None }
+    if s.byte(pos + 4) != '.' { return .None }
+    let dstart = pos + 5
+    let dend = dstart
+    while dend < n && is_disc_digit(s.byte(dend)) { dend += 1 }
+    let dlen = dend - dstart
+    if dlen != 4 && dlen != 5 { return .None }
+    if mm < 1 || mm > 12 { return .None }
+    let yymm = yy * 100 + mm
+    let valid = if dlen == 4 {
+        yymm >= 704 && yymm <= 1412
+    } else {
+        yymm >= 1501 && yy <= (year % 100)
+    }
+    if !valid { return .None }
+    .Some(("arxiv:${slice_str(s, pos, dend)}", dend))
+}
+
+priv fn trim_doi(doi: str) -> str {
+    let end = doi.len()
+    while end > 0 {
+        let last = doi.byte(end - 1)
+        let trim_punct = last == '.' || last == '_' || last == ',' || last == ';' || last == ':' || last == '/'
+        let unbalanced = if last == ')' {
+            let opens: u64 = 0
+            let closes: u64 = 0
+            for k in 0..end {
+                let c = doi.byte(k)
+                if c == '(' { opens += 1 } else if c == ')' { closes += 1 }
+            }
+            closes > opens
+        } else {
+            false
+        }
+        if trim_punct || unbalanced {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    slice_str(doi, 0, end)
+}
+
+/// Decode `%2f`, `%28`, `%29`, `%3a`, `%3b`, `%3c`, `%3e` (case-insensitive) and
+/// replace `[[...]]` (same-line) with `" "`.
+priv fn prepare_doi_text(text: str) -> str {
+    let dec = std.text.Builder.new()
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if text.byte(i) == '%' && i + 2 < n {
+            let h1 = disc_lower(text.byte(i + 1))
+            let h2 = disc_lower(text.byte(i + 2))
+            let mapped: Option<u8> = if h1 == '2' && h2 == 'f' { .Some('/') }
+                else if h1 == '2' && h2 == '8' { .Some('(') }
+                else if h1 == '2' && h2 == '9' { .Some(')') }
+                else if h1 == '3' && h2 == 'a' { .Some(':') }
+                else if h1 == '3' && h2 == 'b' { .Some(';') }
+                else if h1 == '3' && h2 == 'c' { .Some('<') }
+                else if h1 == '3' && h2 == 'e' { .Some('>') }
+                else { .None }
+            if mapped is .Some(ch) {
+                dec.push_byte(ch)
+                i += 3
+                continue
+            }
+        }
+        i = push_char_at(mut dec, text, i)
+    }
+    let decoded = dec.finish()
+    let out = std.text.Builder.new()
+    let dn = decoded.len()
+    let j: u64 = 0
+    while j < dn {
+        if j + 1 < dn && decoded.byte(j) == '[' && decoded.byte(j + 1) == '[' {
+            let k = j + 2
+            while k < dn && decoded.byte(k) != ']' && decoded.byte(k) != '\n' {
+                k += 1
+            }
+            if k + 1 < dn && decoded.byte(k) == ']' && decoded.byte(k + 1) == ']' {
+                out.push_byte(' ')
+                j = k + 2
+                continue
+            }
+        }
+        j = push_char_at(mut out, decoded, j)
+    }
+    out.finish()
+}
+
+priv fn strip_publisher_page(doi: str) -> str {
+    let suffixes = ["/full", "/abstract", "/pdf", "/epdf"]
+    for suf in suffixes {
+        if doi.ends_with(suf) && doi.len() > suf.len() {
+            let head = slice_str(doi, 0, doi.len() - suf.len())
+            // Must keep a suffix after `10.<digits>/`
+            if (try head.find("/")) is .Ok(sl) && sl + 1 < head.len() {
+                return head
+            }
+        }
+    }
+    doi.clone()
+}
+
+priv fn match_arxiv_doi(doi: str, year: u64) -> Option<str> {
+    if !doi.starts_with("10.48550/arxiv.") { return .None }
+    let .Some((id, end)) = parse_arxiv_new(doi, 15, year) else { return .None }
+    if end == doi.len() { return .Some(id) }
+    if doi.byte(end) == 'v' && end + 1 < doi.len() {
+        for k in (end + 1)..doi.len() {
+            if !is_disc_digit(doi.byte(k)) { return .None }
+        }
+        return .Some(id)
+    }
+    .None
+}
+
+priv fn match_biorxiv_dated(doi: str) -> Option<str> {
+    // `^10\.1101\/(\d{4}\.\d{2}\.\d{2}\.\d+)`
+    if !doi.starts_with("10.1101/") || doi.len() < 20 { return .None }
+    let p: u64 = 8
+    for k in 0u64..4 { if !is_disc_digit(doi.byte(p + k)) { return .None } }
+    if doi.byte(p + 4) != '.' { return .None }
+    if !is_disc_digit(doi.byte(p + 5)) || !is_disc_digit(doi.byte(p + 6)) { return .None }
+    if doi.byte(p + 7) != '.' { return .None }
+    if !is_disc_digit(doi.byte(p + 8)) || !is_disc_digit(doi.byte(p + 9)) { return .None }
+    if doi.byte(p + 10) != '.' { return .None }
+    let dstart = p + 11
+    let dend = dstart
+    while dend < doi.len() && is_disc_digit(doi.byte(dend)) { dend += 1 }
+    if dend == dstart { return .None }
+    .Some("doi:10.1101/${slice_str(doi, p, dend)}")
+}
+
+priv fn clean_undated_biorxiv(doi: str) -> str {
+    let s = doi.clone()
+    let suffixes = [".full.pdf", ".full-text", ".full", ".abstract", ".supplementary-material"]
+    for suf in suffixes {
+        if s.ends_with(suf) {
+            s = slice_str(s, 0, s.len() - suf.len())
+            break
+        }
+    }
+    // Strip trailing `v\d+`
+    let end = s.len()
+    let j = end
+    while j > 0 && is_disc_digit(s.byte(j - 1)) { j -= 1 }
+    if j < end && j > 0 && s.byte(j - 1) == 'v' {
+        s = slice_str(s, 0, j - 1)
+    }
+    "doi:$s"
+}
+
+/// Extract normalized `arxiv:<id>` and `doi:<doi>` keys from `text` bounded by `current_year`.
+pub fn extract_ids(text: str, current_year: u64) -> Vec<str> {
+    let found: Set<str> = Set.new()
+    let n = text.len()
+
+    // 1. arXiv patterns
+    let i: u64 = 0
+    while i < n {
+        // `arxiv.org/(abs|pdf|html)/YYMM.NNNN[N]`
+        if disc_match_ci(text, i, "arxiv.org/") {
+            let p = i + 10
+            let next_p: Option<u64> = if disc_match_ci(text, p, "abs/") { .Some(p + 4) }
+                else if disc_match_ci(text, p, "pdf/") { .Some(p + 4) }
+                else if disc_match_ci(text, p, "html/") { .Some(p + 5) }
+                else { .None }
+            if next_p is .Some(np) {
+                if parse_arxiv_new(text, np, current_year) is .Some((id, _)) {
+                    let _ = found.insert(id)
+                }
+            }
+        }
+        // `arxiv:\s*YYMM.NNNN[N]`
+        if disc_match_ci(text, i, "arxiv:") {
+            let p = i + 6
+            while p < n && (text.byte(p) == ' ' || text.byte(p) == '\t' || text.byte(p) == '\n' || text.byte(p) == '\r') {
+                p += 1
+            }
+            if parse_arxiv_new(text, p, current_year) is .Some((id, _)) {
+                let _ = found.insert(id)
+            }
+        }
+        // `arxiv-YYMM.NNNN[N]`
+        if disc_match_ci(text, i, "arxiv-") {
+            if parse_arxiv_new(text, i + 6, current_year) is .Some((id, _)) {
+                let _ = found.insert(id)
+            }
+        }
+        // Bare `(?<![\w./-])YYMM.NNNN[N](?!\d)`
+        if is_disc_digit(text.byte(i)) {
+            let prev_ok = i == 0 || {
+                let pb = text.byte(i - 1)
+                !is_disc_word(pb) && pb != '.' && pb != '/' && pb != '-'
+            }
+            if prev_ok {
+                if parse_arxiv_new(text, i, current_year) is .Some((id, _)) {
+                    let _ = found.insert(id)
+                }
+            }
+        }
+        i += 1
+    }
+
+    // 2. DOI pattern on prepared text
+    let doi_text = prepare_doi_text(text)
+    let dn = doi_text.len()
+    let j: u64 = 0
+    while j + 8 < dn {
+        if doi_text.byte(j) == '1' && doi_text.byte(j + 1) == '0' && doi_text.byte(j + 2) == '.' {
+            let prev_ok = j == 0 || (!is_disc_word(doi_text.byte(j - 1)) && doi_text.byte(j - 1) != '.')
+            if prev_ok {
+                let k = j + 3
+                while k < dn && is_disc_digit(doi_text.byte(k)) { k += 1 }
+                let reg_len = k - (j + 3)
+                if reg_len >= 4 && reg_len <= 9 && k < dn && doi_text.byte(k) == '/' {
+                    let sstart = k + 1
+                    let send = sstart
+                    while send < dn && is_disc_doi_char(doi_text.byte(send)) { send += 1 }
+                    if send > sstart {
+                        let next_ch: Option<u8> = if send < dn { .Some(doi_text.byte(send)) } else { .None }
+                        // Scan token before `j` (non-whitespace) for `<`
+                        let tstart = j
+                        while tstart > 0 {
+                            let tb = doi_text.byte(tstart - 1)
+                            if tb == ' ' || tb == '\t' || tb == '\n' || tb == '\r' { break }
+                            tstart -= 1
+                        }
+                        let token_has_lt = slice_str(doi_text, tstart, j).contains("<")
+                        let drop_doi = (next_ch is .Some(c) && c == '<')
+                            || (next_ch is .Some(c) && c == '>' && !token_has_lt)
+                        if !drop_doi {
+                            let raw = slice_str(doi_text, j, send)
+                            let doi = strip_publisher_page(to_lower_ascii(trim_doi(raw)))
+                            if match_arxiv_doi(doi, current_year) is .Some(aid) {
+                                let _ = found.insert(aid)
+                            } else if match_biorxiv_dated(doi) is .Some(bid) {
+                                let _ = found.insert(bid)
+                            } else if doi.starts_with("10.1101/") {
+                                let _ = found.insert(clean_undated_biorxiv(doi))
+                            } else {
+                                let _ = found.insert("doi:$doi")
+                            }
+                        }
+                        j = send
+                        continue
+                    }
+                }
+            }
+        }
+        j += 1
+    }
+
+    let out: Vec<str> = Vec.with_capacity(found.len())
+    for item in found.items_view() {
+        out.push(item.clone())
+    }
+    out.sort_by { a, b => cmp_utf16(a, b) }
+    out
+}
+
+// ============================================================================
+// Similarity & Cluster Ranking (`similarPairs`, `findClusters`)
+// ============================================================================
+
+priv fn round3(v: f64) -> f64 {
+    std.f64.floor(v * 1000.0 + 0.5) / 1000.0
+}
+
+@derive(Copy)
+priv struct ScoredPeer {
+    j: u64
+    cosine: f64
+}
+
+/// Mutual top-`neighbors` nearest neighbors among `paths` from unit-length document vectors.
+pub fn similar_pairs(
+    vectors: Map<str, Vec<f32>>,
+    paths: [str],
+    neighbors: u64,
+) -> Vec<SimilarPair> {
+    let held: Vec<str> = []
+    for p in paths {
+        if vectors.contains(p) {
+            held.push(p.clone())
+        }
+    }
+    let m = held.len()
+    let top: Vec<Map<u64, f64>> = Vec.with_capacity(m)
+    for i in 0..m {
+        let vec_i = vectors.get_view(held[i])
+        let scored: Vec<ScoredPeer> = []
+        if vec_i is .Some(vi) {
+            for j in 0..m {
+                if j == i { continue }
+                if vectors.get_view(held[j]) is .Some(vj) {
+                    let dot: f64 = 0.0
+                    let dims = if vi.len() < vj.len() { vi.len() } else { vj.len() }
+                    for k in 0..dims {
+                        dot += vi[k].to_f64() * vj[k].to_f64()
+                    }
+                    scored.push(ScoredPeer { j, cosine: dot })
+                }
+            }
+        }
+        scored.sort_by { a, b =>
+            if a.cosine > b.cosine { Ordering.Less }
+            else if a.cosine < b.cosine { Ordering.Greater }
+            else { Ordering.Equal }
+        }
+        let mine: Map<u64, f64> = Map.new()
+        let take = if scored.len() < neighbors { scored.len() } else { neighbors }
+        for k in 0..take {
+            mine.insert(scored[k].j, scored[k].cosine)
+        }
+        top.push(move mine)
+    }
+    let pairs: Vec<SimilarPair> = []
+    for i in 0..m {
+        for j in (i + 1)..m {
+            if top[i].get_view(j) is .Some(cos) && top[j].contains(i) {
+                pairs.push(SimilarPair {
+                    a: held[i].clone()
+                    b: held[j].clone()
+                    cosine: round3(cos)
+                })
+            }
+        }
+    }
+    pairs
+}
+
+@derive(Copy, Eq)
+priv enum KeyKind {
+    Id
+    Dangling
+    Topic
+}
+
+priv fn KeyKind.tag(k: KeyKind) -> str {
+    match k {
+        .Id => "id"
+        .Dangling => "dangling"
+        .Topic => "topic"
+    }
+}
+
+priv struct NoteKey {
+    kind: KeyKind
+    label: str
+}
+
+priv struct NoteKeySet {
+    keys: Vec<NoteKey>
+    knowledge: Set<str>
+}
+
+priv fn discover_topic_labels(note: Note) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    let .Some(tv) = note.properties.get_view("topics") else { return out }
+    let raw_items: Vec<str> = match tv {
+        .List(items) => {
+            let r: Vec<str> = []
+            for item in items {
+                if item is .Str(s) { r.push(s.clone()) }
+            }
+            r
+        }
+        .Str(s) => [s.clone()]
+        .Map(_) => []
+    }
+    for raw in raw_items {
+        let links = extract_wikilinks(raw)
+        let label = if !links.is_empty() { links[0].trim() } else { raw.trim() }
+        if !label.is_empty() && !seen.contains(label) {
+            let _ = seen.insert(label.clone())
+            out.push(label)
+        }
+    }
+    out
+}
+
+priv fn note_keys_for(model: VaultModel, note_idx: u64, current_year: u64) -> NoteKeySet {
+    let note = model.notes[note_idx]
+    let keys: Vec<NoteKey> = []
+    for id in move extract_ids(note.text, current_year) {
+        keys.push(NoteKey { kind: .Id, label: move id })
+    }
+    let knowledge: Set<str> = Set.new()
+    let seen: Set<str> = Set.new()
+    let topics = discover_topic_labels(note)
+    let topic_set: Set<str> = Set.new()
+    for t in topics {
+        let _ = topic_set.insert(to_lower_unicode(t))
+        match model.resolve_link_idx(t, .Some(note_idx)) {
+            .None => {
+                if !model.is_file(t) {
+                    let lower = to_lower_unicode(t)
+                    let sk = "topic:$lower"
+                    if !seen.contains(sk) {
+                        let _ = seen.insert(sk)
+                        keys.push(NoteKey { kind: .Topic, label: move lower })
+                    }
+                }
+            }
+            .Some(tidx) => {
+                let tp = model.notes[tidx].path
+                if tp.starts_with("knowledge/") {
+                    let _ = knowledge.insert(tp.clone())
+                }
+            }
+        }
+    }
+    for target in note.targets {
+        if topic_set.contains(to_lower_unicode(target)) { continue }
+        match model.resolve_link_idx(target, .Some(note_idx)) {
+            .None => {
+                if !model.is_file(target) {
+                    let lower = to_lower_unicode(target)
+                    let sk = "dangling:$lower"
+                    if !seen.contains(sk) {
+                        let _ = seen.insert(sk)
+                        keys.push(NoteKey { kind: .Dangling, label: move lower })
+                    }
+                }
+            }
+            .Some(tidx) => {
+                let tp = model.notes[tidx].path
+                if tp.starts_with("knowledge/") {
+                    let _ = knowledge.insert(tp.clone())
+                }
+            }
+        }
+    }
+    NoteKeySet { keys, knowledge }
+}
+
+priv struct KeyHolder {
+    kind: KeyKind
+    label: str
+    notes: Vec<u64>
+}
+
+@derive(Copy)
+priv struct EdgeAccum {
+    a: u64
+    b: u64
+    shared: u64
+    weight: f64
+}
+
+@derive(Copy)
+priv struct CountedEdge {
+    a: u64
+    b: u64
+    weight: f64
+}
+
+priv fn pair_key(a: u64, b: u64) -> str {
+    if a < b { "$a,$b" } else { "$b,$a" }
+}
+
+priv fn uf_root(parent: [u64], i: u64) -> u64 {
+    let at = i
+    while parent[at] != at {
+        at = parent[at]
+    }
+    at
+}
+
+/// Locale-like ASCII tie-breaker matching JS `localeCompare` for note paths.
+priv fn cmp_locale_tie(a: str, b: str) -> Ordering {
+    let la = to_lower_unicode(a)
+    let lb = to_lower_unicode(b)
+    let c = cmp_utf16(la, lb)
+    if c is .Equal { cmp_utf16(a, b) } else { c }
+}
+
+/// Rank topic/work clusters in `model` (Rank 1 is best), using optional mutual-neighbor `similar` pairs.
+pub fn find_clusters(
+    model: VaultModel,
+    similar: [SimilarPair],
+    current_year: u64,
+) -> Vec<Cluster> {
+    let cand_indices: Vec<u64> = []
+    for i in 0..model.notes.len() {
+        if is_candidate(model.notes[i].path) {
+            cand_indices.push(i)
+        }
+    }
+    let num_cands = cand_indices.len()
+    let index: Map<str, u64> = Map.new()
+    let per_note: Vec<NoteKeySet> = Vec.with_capacity(num_cands)
+    for ci in 0..num_cands {
+        let nidx = cand_indices[ci]
+        index.insert(model.notes[nidx].path.clone(), ci)
+        per_note.push(note_keys_for(model, nidx, current_year))
+    }
+
+    let holder_idx: Map<str, u64> = Map.new()
+    let all_holders: Vec<KeyHolder> = []
+    for ci in 0..num_cands {
+        for key in per_note[ci].keys {
+            let hid = "${key.kind.tag()}\0${key.label}"
+            if holder_idx.lookup(hid) is .Some(hi) {
+                let h = all_holders.replace(hi, KeyHolder { kind: .Id, label: "", notes: [] }) catch {
+                    NotFound => continue
+                }
+                h.notes.push(ci)
+                match (try all_holders.replace(hi, move h)) {
+                    .Ok(_) => ()
+                    .Err(NotFound) => ()
+                }
+            } else {
+                let hi = all_holders.len()
+                holder_idx.insert(move hid, hi)
+                all_holders.push(KeyHolder {
+                    kind: key.kind
+                    label: key.label.clone()
+                    notes: [ci]
+                })
+            }
+        }
+    }
+
+    let usable: Vec<KeyHolder> = []
+    for h in move all_holders {
+        if h.notes.len() >= 2 && h.notes.len() <= MAX_KEY_NOTES {
+            usable.push(move h)
+        }
+    }
+
+    let similarity: Map<str, f64> = Map.new()
+    let sim_pairs_idx: Vec<(u64, u64)> = []
+    for sp in similar {
+        if index.lookup(sp.a) is .Some(i) && index.lookup(sp.b) is .Some(j) && i != j {
+            let pk = pair_key(i, j)
+            if !similarity.contains(pk) {
+                sim_pairs_idx.push((i, j))
+            }
+            similarity.insert(move pk, sp.cosine)
+        }
+    }
+
+    let edge_idx: Map<str, u64> = Map.new()
+    let edges: Vec<EdgeAccum> = []
+    let mass: Vec<f64> = Vec.with_capacity(num_cands)
+    for _ in 0..num_cands { mass.push(0.0) }
+
+    for h in usable {
+        let idf = std.f64.ln(num_cands.to_f64() / h.notes.len().to_f64())
+        for ci in h.notes {
+            mass[ci] += idf
+        }
+        for x in 0..h.notes.len() {
+            let a = h.notes[x]
+            for y in (x + 1)..h.notes.len() {
+                let b = h.notes[y]
+                let pk = pair_key(a, b)
+                if edge_idx.lookup(pk) is .Some(ei) {
+                    edges[ei].shared += 1
+                    edges[ei].weight += idf
+                } else {
+                    let ei = edges.len()
+                    edge_idx.insert(move pk, ei)
+                    edges.push(EdgeAccum { a, b, shared: 1, weight: idf })
+                }
+            }
+        }
+    }
+
+    let parent: Vec<u64> = Vec.with_capacity(num_cands)
+    for i in 0..num_cands { parent.push(i) }
+
+    let counted: Vec<CountedEdge> = []
+    for edge in edges {
+        let pk = pair_key(edge.a, edge.b)
+        let cos_opt = similarity.lookup(pk)
+        if edge.shared < MIN_SHARED_KEYS && cos_opt.is_none() {
+            continue
+        }
+        let union = mass[edge.a] + mass[edge.b] - edge.weight
+        if union <= 0.0 || (edge.weight / union) < MIN_OVERLAP {
+            continue
+        }
+        let cos = cos_opt ?? 0.0
+        counted.push(CountedEdge { a: edge.a, b: edge.b, weight: edge.weight + cos })
+        let ra = uf_root(parent, edge.a)
+        let rb = uf_root(parent, edge.b)
+        parent[ra] = rb
+    }
+
+    let comp_idx: Map<u64, u64> = Map.new()
+    let components: Vec<Vec<u64>> = []
+    for i in 0..num_cands {
+        let r = uf_root(parent, i)
+        if comp_idx.lookup(r) is .Some(ci) {
+            let grp = components.replace(ci, []) catch { NotFound => continue }
+            grp.push(i)
+            match (try components.replace(ci, move grp)) {
+                .Ok(_) => ()
+                .Err(NotFound) => ()
+            }
+        } else {
+            let ci = components.len()
+            comp_idx.insert(r, ci)
+            components.push([i])
+        }
+    }
+
+    let clusters: Vec<Cluster> = []
+    for members in components {
+        if members.len() < MIN_CLUSTER_NOTES { continue }
+        let inside: Set<u64> = Set.new()
+        let member_names: Vec<str> = Vec.with_capacity(members.len())
+        for m in members {
+            let _ = inside.insert(m)
+            member_names.push(model.notes[cand_indices[m]].path.clone())
+        }
+        member_names.sort_by { a, b => cmp_utf16(a, b) }
+
+        let shared_ids: Vec<SharedIdSignal> = []
+        let shared_dangling: u64 = 0
+        let shared_topics: u64 = 0
+        for h in usable {
+            let in_notes: Vec<str> = []
+            for ni in h.notes {
+                if inside.contains(ni) {
+                    in_notes.push(model.notes[cand_indices[ni]].path.clone())
+                }
+            }
+            if in_notes.len() < 2 { continue }
+            match h.kind {
+                .Id => {
+                    in_notes.sort_by { a, b => cmp_utf16(a, b) }
+                    shared_ids.push(SharedIdSignal { id: h.label.clone(), notes: move in_notes })
+                }
+                .Dangling => shared_dangling += 1
+                .Topic => shared_topics += 1
+            }
+        }
+        shared_ids.sort_by { x, y =>
+            if x.notes.len() != y.notes.len() {
+                if y.notes.len() < x.notes.len() { Ordering.Less } else { Ordering.Greater }
+            } else {
+                cmp_utf16(x.id, y.id)
+            }
+        }
+
+        let linked: Map<str, u64> = Map.new()
+        for m in members {
+            for kp in per_note[m].knowledge.items_view() {
+                let prev = linked.lookup(kp) ?? 0
+                linked.insert(kp.clone(), prev + 1)
+            }
+        }
+        let best_path: Option<str> = .None
+        let best_count: u64 = 0
+        for kp in linked.keys_view() {
+            let cnt = linked.lookup(kp) ?? 0
+            let better = best_path.is_none()
+                || cnt > best_count
+                || (cnt == best_count && (best_path is .Some(bp) && cmp_utf16(kp, bp) is .Less))
+            if better {
+                best_path = .Some(kp.clone())
+                best_count = cnt
+            }
+        }
+        let covered_by: Option<str> = if best_count * 2 >= members.len() { best_path } else { .None }
+
+        let score_sum: f64 = 0.0
+        for e in counted {
+            if inside.contains(e.a) && inside.contains(e.b) {
+                score_sum += e.weight
+            }
+        }
+        let sim_in: u64 = 0
+        for (sa, sb) in sim_pairs_idx {
+            if inside.contains(sa) && inside.contains(sb) {
+                sim_in += 1
+            }
+        }
+
+        clusters.push(Cluster {
+            rank: 0
+            score: round3(score_sum)
+            notes: move member_names
+            covered_by
+            signals: ClusterSignals {
+                shared_ids
+                shared_dangling
+                shared_topics
+                similar_pairs: sim_in
+            }
+        })
+    }
+
+    clusters.sort_by { x, y =>
+        let xc: u64 = if x.covered_by.is_some() { 1 } else { 0 }
+        let yc: u64 = if y.covered_by.is_some() { 1 } else { 0 }
+        if xc != yc {
+            if xc < yc { Ordering.Less } else { Ordering.Greater }
+        } else if x.score != y.score {
+            if y.score < x.score { Ordering.Less } else { Ordering.Greater }
+        } else {
+            cmp_locale_tie(x.notes[0], y.notes[0])
+        }
+    }
+    for i in 0..clusters.len() {
+        clusters[i].rank = i + 1
+    }
+    clusters
+}
+
+// ============================================================================
+// Report Folder Guard & Full `discover` Workflow
+// ============================================================================
+
+priv fn fs_exists_bool(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.exists(path)) {
+        .Ok(v) => v
+        .Err(std.sys.IoError { .. }) => false
+    }
+}
+
+priv fn real_path_nearest(path: str) -> str needs { std.sys.Fs } fails { VaultError } {
+    let existing = posix_normalize(path)
+    let rest: Vec<str> = []
+    while !fs_exists_bool(existing) {
+        let parent = path_dirname(existing)
+        if parent == existing { break }
+        rest.push(path_basename(existing))
+        existing = parent
+    }
+    let resolved = std.sys.Fs.resolve(existing) catch {
+        _ => fail VaultError.Io { message: "failed to resolve '$existing'" }
+    }
+    let out = resolved
+    let i = rest.len()
+    while i > 0 {
+        i -= 1
+        out = path_join(out, rest[i])
+    }
+    out
+}
+
+/// Resolve and validate the discover report output folder (must lie strictly outside the vault).
+pub fn report_folder(root: str, out: Option<str>) -> str needs { std.sys.Fs } fails { VaultError } {
+    let folder = match out {
+        .Some(o) => o.clone()
+        .None => {
+            let artifacts = path_join(root, "artifacts")
+            if !fs_exists_bool(artifacts) {
+                fail VaultError.Usage {
+                    message: "no artifacts folder at $artifacts; create the artifacts symlink (the session hook links it to ~/artifacts/<repo>) or pass --out DIR"
+                }
+            }
+            path_join(artifacts, "discover")
+        }
+    }
+    let real_root = std.sys.Fs.resolve(root) catch {
+        _ => fail VaultError.Io { message: "failed to resolve vault root '$root'" }
+    }
+    let real_folder = real_path_nearest(folder)?
+    let where_rel = path_relative(real_root, real_folder)
+    let outside = where_rel == ".." || where_rel.starts_with("../") || where_rel.starts_with("/")
+    if !outside {
+        fail VaultError.Usage {
+            message: "discover never writes inside the vault; $folder is inside $root"
+        }
+    }
+    folder
+}
+
+priv fn check_record_note(model: VaultModel, today: str) needs { std.sys.Fs, NoteLock, DirtySink } fails { VaultError } {
+    let probe = " (use --no-record for a probe)"
+    if model.note_index_by_path(DISCOVER_NOTE).is_none() {
+        fail VaultError.Other {
+            message: "$DISCOVER_NOTE not found in ${model.root}; discover records its run there$probe"
+        }
+    }
+    let _ = model.read_record(DISCOVER_NOTE, true) catch {
+        e => fail VaultError.Other {
+            message: "$DISCOVER_NOTE cannot be rewritten, so discover cannot record its run there: ${e.message()}$probe"
+        }
+    }
+    record_run(model.root, DISCOVER_NOTE, RunStamp { key: DISCOVER_PROPERTY, date: today.clone(), dry_run: true }) catch {
+        e => fail VaultError.Other {
+            message: "$DISCOVER_NOTE cannot be rewritten, so discover cannot record its run there: ${e.message()}$probe"
+        }
+    }
+    let file = path_join(model.root, DISCOVER_NOTE)
+    let real_file = std.sys.Fs.resolve(file) catch {
+        _ => fail VaultError.Other { message: "failed to resolve '$file'" }
+    }
+    let real_root = std.sys.Fs.resolve(model.root) catch {
+        _ => fail VaultError.Other { message: "failed to resolve '${model.root}'" }
+    }
+    if real_file != path_join(real_root, DISCOVER_NOTE) {
+        fail VaultError.Other {
+            message: "$DISCOVER_NOTE is a symbolic link or lies behind one; discover records its run only in a real note$probe"
+        }
+    }
+}
+
+pub struct DiscoverOptions {
+    pub vault: str
+    pub top: u64 = 20
+    pub out: Option<str> = .None
+    pub collection: str = "llmos"
+    pub today: str
+    pub record: bool = true
+}
+
+/// Rank clusters of `model`, write `<folder>/<today>.json`, and optionally record the run.
+pub fn discover(
+    model: VaultModel,
+    options: DiscoverOptions,
+) -> DiscoverReport needs { std.sys.Fs, std.sys.Clock, NoteLock, DirtySink, DocumentVectors } fails { VaultError } {
+    let folder = report_folder(model.root, options.out)?
+    if options.record {
+        check_record_note(model, options.today)?
+    }
+    let candidates: Vec<str> = []
+    for note in model.notes {
+        if is_candidate(note.path) {
+            candidates.push(note.path.clone())
+        }
+    }
+    let vec_res = DocumentVectors.load_similar(options.collection, candidates)
+    let year: u64 = if options.today.len() >= 4 {
+        std.num.parse_u64(slice_str(options.today, 0, 4)) catch {
+            std.Malformed { .. } => 2026
+            std.Overflow { .. } => 2026
+        }
+    } else {
+        2026
+    }
+    let all_clusters = find_clusters(model, vec_res.pairs, year)
+    let keep = if all_clusters.len() < options.top { all_clusters.len() } else { options.top }
+    let top_clusters: Vec<Cluster> = Vec.with_capacity(keep)
+    for i in 0..keep {
+        top_clusters.push(all_clusters[i].clone())
+    }
+    let now = std.sys.Clock.wall()
+    let generated_at = format_utc_timestamp(now, false)
+    let report_path = path_join(folder, "${options.today}.json")
+    let report = DiscoverReport {
+        generated_at
+        vault: options.vault.clone()
+        report_path: report_path.clone()
+        qmd_notice: vec_res.notice
+        clusters: move top_clusters
+    }
+    std.sys.Fs.make_dir_all(folder) catch {
+        _ => fail VaultError.Io { message: "failed to create report folder '$folder'" }
+    }
+    // Remove any existing file or planted symlink at report_path before exclusive create (`wx`).
+    let _ = remove_best_effort(report_path)
+    let json_raw = std.json.encode(report)
+    let pretty = match (try std.json.format_pretty(json_raw)) {
+        .Ok(p) => p
+        .Err(std.json.Bad { .. }) => json_raw
+    }
+    let payload = "$pretty\n"
+    let fd = std.sys.Fs.open(report_path, .CreateNew) catch {
+        _ => fail VaultError.Io { message: "failed to create report '$report_path'" }
+    }
+    try {
+        std.sys.Fs.write_all(fd, payload)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail VaultError.Io { message: "failed to write report '$report_path'" }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    if options.record {
+        record_run(model.root, DISCOVER_NOTE, RunStamp { key: DISCOVER_PROPERTY, date: options.today.clone(), dry_run: false })?
+    }
+    report
+}

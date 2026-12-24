@@ -1,0 +1,10 @@
+Package {
+    name: "workflows_oracle"
+    entry: "workflows_oracle.main"
+    caps: [.Fs, .Env, .Process, .Stdio, .Clock]
+    deps: [
+        Dep { name: "llmos_workflows_core", source: .Path { path: "../core" }, caps: [] }
+        Dep { name: "llmos_workflows", source: .Path { path: "../lib" }, caps: [.Fs, .Env, .Process, .Clock] }
+        Dep { name: "time", source: .Blood, caps: [.Fs, .Env] }
+    ]
+}

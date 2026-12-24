@@ -1,0 +1,232 @@
+namespace llmos_core.vault_file
+
+/// A write or read the caller asked for cannot be done; nothing was done.
+@derive(std.Eq, std.Show)
+pub struct WriteRefused {
+    pub message: str,
+}
+
+/// The real path of a regular file inside the real vault root; constructed only by
+/// `resolve_in_vault`. Carries the `(dev, inode, inode_hi)` identity captured at
+/// verification time via `O_NOFOLLOW` + `fstat` so `read_text` detects TOCTOU swaps.
+@derive(std.Eq, std.Show)
+pub struct VaultFile {
+    priv path: str,
+    priv dev: u64,
+    priv inode: u64,
+    priv inode_hi: u64,
+}
+
+/// The canonical real path of a verified `VaultFile`.
+pub fn VaultFile.path(file: VaultFile) -> str {
+    file.path.clone()
+}
+
+/// Whether `path` is `folder` itself or inside it (both normalized).
+pub fn within(folder: str, path: str) -> bool {
+    let rest: str = std.path.relative(folder, path)
+    rest == "" || (rest != ".." && !rest.starts_with("../") && !std.path.is_abs(rest))
+}
+
+priv fn in_dot_folder(rel_path: str) -> bool {
+    if rel_path.is_empty() {
+        return false
+    }
+    let parts: Vec<str> = rel_path.split("/")
+    for part in parts {
+        if part.starts_with(".") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_symlink_open_err(err: std.sys.IoError, path: str) -> bool needs { std.sys.Fs } {
+    if err.kind is std.sys.IoKind.Other { code } {
+        if code == std.os.ELOOP {
+            return true
+        }
+    }
+    if err.kind is std.sys.IoKind.Invalid {
+        let st = try {
+            std.sys.Fs.stat(path)?
+        } catch {
+            std.sys.IoError { .. } => return false,
+        }
+        return st.kind is std.sys.FileKind.Symlink
+    }
+    false
+}
+
+/// The normalized path of vault-relative `relative`, checked lexically: not empty,
+/// not absolute, and no `..` that leaves the vault or lands on `root` itself.
+/// Symbolic links are not resolved; `real_target` and `resolve_in_vault` do that.
+pub fn inside_vault(root: str, relative: str) -> str fails { WriteRefused } {
+    if relative.is_empty() || std.path.is_abs(relative) {
+        fail WriteRefused { message: "'$relative' is not a path inside the vault" }
+    }
+    let norm_root: str = std.path.normalize(root)
+    let absolute: str = std.path.normalize(std.path.join(norm_root, relative))
+    if !within(norm_root, absolute) || absolute == norm_root {
+        fail WriteRefused { message: "'$relative' is not a path inside the vault" }
+    }
+    absolute
+}
+
+/// The real path of an existing file or folder, refused unless it is inside the
+/// real vault root. Missing files fail `std.sys.IoError { kind: .NotFound }`.
+pub fn real_target(root: str, relative: str) -> str needs { std.sys.Fs } fails { WriteRefused, std.sys.IoError } {
+    let absolute: str = inside_vault(root, relative)?
+    let real_root: str = std.sys.Fs.resolve(root)?
+    let real: str = std.sys.Fs.resolve(absolute)?
+    // Check containment before stat so a dangling link pointing outside is refused.
+    if !within(real_root, real) {
+        fail WriteRefused { message: "'$relative' resolves to $real, which is outside the vault" }
+    }
+    // `Fs.resolve` keeps missing trailing components; verify the target exists.
+    let _st: std.sys.Stat = std.sys.Fs.stat(real)?
+    real
+}
+
+/// The checked file at vault-relative `relative`: its real path is inside the
+/// real vault root, it is a regular file opened with `O_NOFOLLOW`, and neither
+/// the lexical path nor its real path passes through a dot folder.
+///
+/// Anything else fails `WriteRefused`; a link to a missing file does too, while
+/// a genuinely missing file fails `std.sys.IoError` (`NotFound`).
+pub fn resolve_in_vault(root: str, relative: str) -> VaultFile needs { std.sys.Fs } fails { WriteRefused, std.sys.IoError } {
+    let absolute: str = inside_vault(root, relative)?
+    let norm_root: str = std.path.normalize(root)
+    let lex_rel: str = std.path.relative(norm_root, absolute)
+    if in_dot_folder(lex_rel) {
+        fail WriteRefused { message: "'$relative' is in a dot folder, which the vault code does not touch" }
+    }
+    let real_root: str = std.sys.Fs.resolve(root)?
+    let real: str = try {
+        real_target(root, relative)?
+    } catch {
+        WriteRefused { message } => fail WriteRefused { message },
+        std.sys.IoError { kind, path } => {
+            if !(kind is std.sys.IoKind.NotFound) {
+                fail std.sys.IoError { kind, path }
+            }
+            // Distinguish a dangling symlink (WriteRefused) from a missing file (NotFound).
+            let link_exists: bool = std.sys.Fs.exists(absolute) ?? false
+            if link_exists {
+                fail WriteRefused { message: "'$relative' is a link to a missing file" }
+            }
+            fail std.sys.IoError { kind, path }
+        },
+    }
+    let real_rel: str = std.path.relative(real_root, real)
+    if in_dot_folder(real_rel) {
+        fail WriteRefused { message: "'$relative' resolves into a dot folder" }
+    }
+    // Open with O_NOFOLLOW + fstat to defeat TOCTOU symlink swaps and non-regular files.
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(real, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => {
+            if e.kind is std.sys.IoKind.IsDir {
+                fail WriteRefused { message: "'$relative' is not a regular file" }
+            }
+            if is_symlink_open_err(e, real) {
+                fail WriteRefused { message: "'$relative' resolved to a symbolic link" }
+            }
+            fail e
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+    if !(st.kind is std.sys.FileKind.File) {
+        fail WriteRefused { message: "'$relative' is not a regular file" }
+    }
+    VaultFile {
+        path: real,
+        dev: st.dev,
+        inode: st.inode,
+        inode_hi: st.inode_hi,
+    }
+}
+
+/// Whether an I/O error represents a missing file (`ENOENT` / `IoKind.NotFound`).
+pub fn is_missing(err: std.sys.IoError) -> bool {
+    err.kind is std.sys.IoKind.NotFound
+}
+
+/// Decode `bytes` the way Python's text mode does: `\r\n` and `\r` become `\n`,
+/// a UTF-8 BOM is kept, and invalid UTF-8 fails `std.Malformed`.
+pub fn decode_text(bytes: [u8]) -> str fails { std.Malformed } {
+    let raw: str = std.text.from_utf8_slice(bytes)?
+    normalize_newlines(move raw)
+}
+
+priv fn normalize_newlines(move raw: str) -> str {
+    let n: u64 = raw.len()
+    let has_cr: bool = for i in 0u64..n {
+        if raw.byte(i) == '\r' {
+            break true
+        }
+    } else {
+        false
+    }
+    if !has_cr {
+        return raw
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw.byte(i)
+        if b == '\r' {
+            out.push_byte('\n')
+            if i + 1u64 < n && raw.byte(i + 1u64) == '\n' {
+                i += 2u64
+            } else {
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() ?? raw
+}
+
+/// Read the text of a verified `VaultFile` without following a symlink at the
+/// final component (`O_NOFOLLOW`) and verifying file identity `(dev, inode)`
+/// matches the handle resolved by `resolve_in_vault`.
+pub fn read_text(file: VaultFile) -> str needs { std.sys.Fs } fails { WriteRefused, std.sys.IoError, std.Malformed } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(file.path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        e => {
+            if e.kind is std.sys.IoKind.IsDir {
+                fail WriteRefused { message: "'${file.path}' is not a regular file" }
+            }
+            if is_symlink_open_err(e, file.path) {
+                fail WriteRefused { message: "'${file.path}' was replaced by a symbolic link" }
+            }
+            fail e
+        },
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st: std.sys.Stat = std.sys.Fs.stat_fd(fd)?
+    if !(st.kind is std.sys.FileKind.File) {
+        fail WriteRefused { message: "'${file.path}' is not a regular file" }
+    }
+    if st.dev != file.dev || st.inode != file.inode || st.inode_hi != file.inode_hi {
+        fail WriteRefused { message: "'${file.path}' changed identity since resolve_in_vault" }
+    }
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Fs.read_some(fd, mut buf)? > 0u64 {}
+    decode_text(buf.view_of())?
+}
+
+/// The text of the note at vault-relative `relative`, which the vault walk
+/// listed. Follows a symbolic link wherever it points, as Obsidian shows the
+/// note, while still refusing empty paths, absolute paths, and escaping `..`.
+pub fn read_walked_note(root: str, relative: str) -> str needs { std.sys.Fs } fails { WriteRefused, std.sys.IoError, std.Malformed } {
+    let absolute: str = inside_vault(root, relative)?
+    let bytes: Vec<u8> = std.sys.Fs.read(absolute)?
+    decode_text(bytes.view_of())?
+}

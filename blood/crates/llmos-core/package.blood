@@ -1,5 +1,11 @@
 Package {
     name: "llmos_core"
     version: "0.1.0"
+    // Least-privilege library: zero ambient capabilities (`caps: []`).
+    // Every host effect (Fs, Env, Process, Clock, Random) is threaded explicitly
+    // through function `needs { ... }` rows so binary crates grant only the layers
+    // each entry point actually owns.
     caps: []
+    test_caps: [.Env, .Fs, .Process, .Clock, .Random]
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

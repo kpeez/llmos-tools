@@ -1,0 +1,174 @@
+namespace llmos_workflows_core;
+
+pub const MARKER_START: str = "<!-- llmos-activity:start"
+pub const MARKER_END: str = "<!-- llmos-activity:end -->"
+pub const THOUGHTS_HEADING: str = "## Thoughts"
+pub const DAILY_DIR: str = "daily"
+pub const TEMPLATES_DIR: str = "categories/templates"
+
+@derive(std.Eq, std.Show)
+pub enum DailyError {
+    MachineOwnedBlock(str),
+    MissingHeading(str),
+}
+
+priv fn is_leap_year(y: i64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
+}
+
+priv fn days_in_month(y: i64, m: i64) -> i64 {
+    if m == 1 || m == 3 || m == 5 || m == 7 || m == 8 || m == 10 || m == 12 {
+        return 31
+    }
+    if m == 4 || m == 6 || m == 9 || m == 11 {
+        return 30
+    }
+    if is_leap_year(y) { 29 } else { 28 }
+}
+
+/// Howard Hinnant's civil-from-days algorithm: days since 1970-01-01 -> (year, month, day).
+pub fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z2 = z + 719468
+    let era = if z2 >= 0 { z2 / 146097 } else { (z2 - 146096) / 146097 }
+    let doe = z2 - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let yr = if m <= 2 { y + 1 } else { y }
+    (yr, m, d)
+}
+
+/// Howard Hinnant's days-from-civil algorithm: (year, month, day) -> days since 1970-01-01.
+pub fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let m_adj = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * m_adj + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// Day of week for days since 1970-01-01: 0 = Sunday .. 6 = Saturday.
+pub fn weekday_from_days(z: i64) -> i64 {
+    // 1970-01-01 was Thursday (4)
+    let r = (z + 4) % 7
+    if r < 0 { r + 7 } else { r }
+}
+
+priv fn push_pad2(mut b: std.bytes.Bytes, v: i64) {
+    let n = if v < 0 { 0 - v } else { v }
+    b.push_byte((48 + (n / 10) % 10).to_u8())
+    b.push_byte((48 + (n % 10)).to_u8())
+}
+
+priv fn push_pad4(mut b: std.bytes.Bytes, v: i64) {
+    let n = if v < 0 { 0 - v } else { v }
+    b.push_byte((48 + (n / 1000) % 10).to_u8())
+    b.push_byte((48 + (n / 100) % 10).to_u8())
+    b.push_byte((48 + (n / 10) % 10).to_u8())
+    b.push_byte((48 + (n % 10)).to_u8())
+}
+
+/// Format a calendar day (days since 1970-01-01) as `YYYY-MM-DD`.
+pub fn iso_date(day: i64) -> str {
+    let (y, m, d) = civil_from_days(day)
+    let b = std.bytes.Bytes.with_capacity(10)
+    push_pad4(mut b, y)
+    b.push_byte(45)
+    push_pad2(mut b, m)
+    b.push_byte(45)
+    push_pad2(mut b, d)
+    b.to_str() ?? ""
+}
+
+priv fn parse_ascii_digits(s: str, from: u64, len: u64) -> Option<i64> {
+    if from + len > s.len() {
+        return .None
+    }
+    let acc: i64 = 0
+    for i in from..(from + len) {
+        let b = s.byte(i)
+        if b < 48 || b > 57 {
+            return .None
+        }
+        acc = acc * 10 + (b - 48).to_i64()
+    }
+    .Some(acc)
+}
+
+/// Parse `YYYY-MM-DD` strictly; `None` when not a real calendar date.
+pub fn parse_day(text: str) -> Option<i64> {
+    if text.len() != 10 || text.byte(4) != 45 || text.byte(7) != 45 {
+        return .None
+    }
+    let .Some(y) = parse_ascii_digits(text, 0, 4) else {
+        return .None
+    }
+    let .Some(m) = parse_ascii_digits(text, 5, 2) else {
+        return .None
+    }
+    let .Some(d) = parse_ascii_digits(text, 8, 2) else {
+        return .None
+    }
+    if m < 1 || m > 12 || d < 1 || d > days_in_month(y, m) {
+        return .None
+    }
+    .Some(days_from_civil(y, m, d))
+}
+
+/// Fail `MachineOwnedBlock` when `thought` contains `llmos-activity` marker syntax.
+pub fn refuse_marker_syntax(thought: str) fails { DailyError } {
+    if thought.contains(MARKER_START) || thought.contains(MARKER_END) {
+        fail DailyError.MachineOwnedBlock(
+            "refusing to write llmos-activity marker syntax into ## Thoughts -- that block is machine-owned",
+        )
+    }
+}
+
+priv fn trim_trailing_newlines(s: view str) -> view str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == 10 {
+        end -= 1
+    }
+    s[0..end]
+}
+
+priv fn insert_under_heading(text: str, heading: str, addition: str) -> str fails { DailyError } {
+    let at = try {
+        text.find(heading)?
+    } catch {
+        std.NotFound { .. } => fail DailyError.MissingHeading("note has no '$heading' heading")
+    }
+    let start = at + heading.len()
+    let rest: view str = text[start..text.len()]
+    let prefix: view str = text[0..start]
+    let next_opt = (try rest.find("\n## ")).ok()
+    let (section, tail): (view str, view str) = if next_opt is .Some(nx) {
+        (rest[0..nx], rest[nx..rest.len()])
+    } else {
+        (rest, rest[rest.len()..rest.len()])
+    }
+    let clean_sec = trim_trailing_newlines(section)
+    let trimmed_add = addition.trim_view()
+    "$prefix$clean_sec\n\n$trimmed_add\n$tail"
+}
+
+/// Append `thought` as a paragraph under `## Thoughts`, keeping the `llmos-activity` block byte-for-byte.
+pub fn body_with_thought(body: str, thought: str) -> str fails { DailyError } {
+    refuse_marker_syntax(thought)?
+    let marker = try {
+        body.find(MARKER_START)?
+    } catch {
+        std.NotFound { .. } => fail DailyError.MachineOwnedBlock(
+            "note has no llmos-activity markers -- refusing to append blind",
+        )
+    }
+    let before: view str = body[0..marker]
+    let after: view str = body[marker..body.len()]
+    let updated = insert_under_heading(before.to_owned(), THOUGHTS_HEADING, thought)?
+    "$updated$after"
+}

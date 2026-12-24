@@ -1,0 +1,131 @@
+namespace workflows_oracle;
+
+@derive(std.Json)
+priv struct LintResponse {
+    findings: Vec<llmos_workflows_core.MarkdownFinding>,
+}
+
+priv fn run_markdown_lint_batch() -> u8 needs { std.sys.Stdio } {
+    let raw = std.bytes.Bytes.new()
+    let read_ok = try {
+        while std.sys.Stdio.read_in(mut raw)? > 0 {}
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !read_ok {
+        return 1
+    }
+    let text = try {
+        raw.to_str()?
+    } catch {
+        std.Malformed { .. } => return 1
+    }
+    let out = std.bytes.Bytes.new()
+    for line in text.lines() {
+        if line.is_empty() {
+            continue
+        }
+        let bytes = std.bytes.of_str(line)
+        let cur = std.json.Cursor.new(bytes.view_of())
+        let note_text = try {
+            cur.field("text")?.as_str()?
+        } catch {
+            std.json.Bad { .. } => {
+                out.push_str("{\"error\":\"bad_json\"}\n")
+                continue
+            }
+        }
+        let resp = LintResponse { findings: llmos_workflows_core.markdown_findings(note_text) }
+        out.push_str(std.json.encode(resp))
+        out.push_byte(10)
+    }
+    try {
+        std.sys.Stdio.write_out(out.view_of())?
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+
+priv fn run_digest_day(root: str, date_str: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let .Some(day) = llmos_workflows_core.parse_day(date_str) else {
+        std.sys.Stdio.eprintln("llmos daily activity: invalid date: $date_str")
+        return 1
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let cfg = llmos_workflows.join2(home, ".config/llmos/config.json")
+    let tz = try {
+        llmos_workflows.load_la_tz()?
+    } catch {
+        llmos_workflows_core.DigestError { message } => {
+            std.sys.Stdio.eprintln("llmos daily activity: $message")
+            return 1
+        }
+    }
+    let owners = try {
+        llmos_workflows.github_owners(cfg)?
+    } catch {
+        llmos_workflows_core.DigestError { message } => {
+            std.sys.Stdio.eprintln("llmos daily activity: $message")
+            return 1
+        }
+    }
+    let outcome_res = provide {
+        llmos_workflows.SystemGhRunner,
+        llmos_workflows.SystemOpencodeSummarizer("opencode"),
+        llmos_workflows.NoopNoteLocker,
+    } {
+        try llmos_workflows.process_day(day, root, owners.view_of(), tz)
+    }
+    match move outcome_res {
+        .Ok(outcome) => {
+            let line = "$date_str: $outcome\n"
+            let bytes = std.bytes.of_str(line)
+            try {
+                std.sys.Stdio.write_out(bytes.view_of())?
+                0
+            } catch {
+                std.sys.IoError { .. } => 1
+            }
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("llmos daily activity: ${e.message}")
+            1
+        },
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("usage: workflows-oracle <markdown-lint | digest-day --root DIR --date YYYY-MM-DD>")
+        return 2
+    }
+    if args[0] == "markdown-lint" {
+        return run_markdown_lint_batch()
+    }
+    if args[0] == "digest-day" {
+        let root = ""
+        let date_str = ""
+        let i: u64 = 1
+        while i < args.len() {
+            if args[i] == "--root" && i + 1 < args.len() {
+                root = args[i + 1].clone()
+                i += 2
+            } else if args[i] == "--date" && i + 1 < args.len() {
+                date_str = args[i + 1].clone()
+                i += 2
+            } else {
+                i += 1
+            }
+        }
+        if root.is_empty() || date_str.is_empty() {
+            std.sys.Stdio.eprintln("digest-day requires --root and --date")
+            return 2
+        }
+        return run_digest_day(root, date_str)
+    }
+    std.sys.Stdio.eprintln("unknown subcommand: ${args[0]}")
+    2
+}

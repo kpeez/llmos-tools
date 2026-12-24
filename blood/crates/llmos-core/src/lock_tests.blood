@@ -1,0 +1,144 @@
+namespace llmos_core.lock
+
+priv fn assert_lock_refused(path: str) needs { std.sys.Fs, std.test.Asserts } {
+    let refused: bool = try {
+        if try_lock(path)? is .Some(held) {
+            HeldLock.release(move held)
+        }
+        false
+    } catch {
+        LockRefused { .. } => true,
+        std.sys.IoError { .. } => false,
+    }
+    assert refused
+}
+
+test "a lock is held by one caller at a time and stays on disk after release" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("llmos-lock-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let lock_file: str = tmp.join("x.lock.db")?
+
+        let first = try_lock(lock_file)?
+        let first_held: HeldLock = match move first {
+            .Some(h) => h,
+            .None => {
+                assert false
+                return
+            },
+        }
+        // Second caller is excluded while first holds the lock.
+        let contested_res: Result<Option<HeldLock>, std.sys.IoError> = try {
+            try { try_lock(lock_file)? } catch { LockRefused { .. } => .None, _ => ? }
+        }
+        HeldLock.release(move first_held)
+        match move contested_res {
+            .Ok(opt) => match move opt {
+                .None => {},
+                .Some(extra) => {
+                    HeldLock.release(move extra)
+                    assert false
+                },
+            },
+            .Err(e) => fail e,
+        }
+
+        // After release, another caller acquires cleanly.
+        let second = try_lock(lock_file)?
+        match move second {
+            .Some(held) => HeldLock.release(move held),
+            .None => assert false,
+        }
+
+        // Lock file stays on disk (no stale-file removal).
+        assert std.sys.Fs.exists(lock_file)?
+    }
+}
+
+test "a lock path that is a symbolic link or directory is refused without creating targets" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let tmp = std.r#test.TempDir.with_prefix("llmos-lock-refuse-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let outside: str = tmp.join("outside.db")?
+        let nowhere: str = tmp.join("nowhere")?
+        std.sys.Fs.symlink(outside, tmp.join("link.db")?)?
+        std.sys.Fs.symlink(nowhere, tmp.join("dangling.db")?)?
+        std.sys.Fs.make_dir_all(tmp.join("folder.db")?)?
+
+        assert_lock_refused(tmp.join("link.db")?)
+        assert_lock_refused(tmp.join("dangling.db")?)
+        assert_lock_refused(tmp.join("folder.db")?)
+
+        assert !(std.sys.Fs.exists(outside)?)
+        assert !(std.sys.Fs.exists(nowhere)?)
+    }
+}
+
+test "wait_lock returns None after timeout while lock is held" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Fs.make_dir_all("/locks")?
+        let path: str = "/locks/busy.lock.db"
+        let first_held: HeldLock = match move try_lock(path)? {
+            .Some(h) => h,
+            .None => {
+                assert false
+                return
+            },
+        }
+        let waited_res: Result<Option<HeldLock>, std.sys.IoError> = try {
+            try { wait_lock(path, 25u64)? } catch { LockRefused { .. } => .None, _ => ? }
+        }
+        HeldLock.release(move first_held)
+        match move waited_res {
+            .Ok(opt) => match move opt {
+                .None => {},
+                .Some(extra) => {
+                    HeldLock.release(move extra)
+                    assert false
+                },
+            },
+            .Err(e) => fail e,
+        }
+        let acquired = wait_lock(path, 25u64)?
+        match move acquired {
+            .Some(held) => HeldLock.release(move held),
+            .None => assert false,
+        }
+    }
+}
+
+test "vault_lock_path uses 16-hex SHA-256 key, git common dir in repo, state dir outside repo" {
+    // SHA-256("abc") starts with ba7816bf8f01cfea
+    assert subject_key("abc") == "ba7816bf8f01cfea"
+    assert subject_key("abc").len() == 16u64
+
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, llmos_core.run.Deadline.None } {
+        let tmp = std.r#test.TempDir.with_prefix("llmos-vlock-")?
+        defer std.r#test.TempDir.close(move tmp)?
+        let plain_vault: str = tmp.join("plain")?
+        let state_home: str = tmp.join("state")?
+        std.sys.Fs.make_dir_all(plain_vault)?
+
+        let env: Map<str, str> = Map.new()
+        env.insert("PATH", std.sys.Env.var("PATH") ?? "/usr/bin:/bin")
+        env.insert("XDG_STATE_HOME", state_home.clone())
+        env.insert("HOME", tmp.path())
+
+        let non_git_path: str = vault_lock_path(plain_vault, "note", "abc", env, tmp.path())?
+        let want_non_git: str = std.path.join(std.path.join(std.path.join(state_home, "llmos"), "locks"), "note-ba7816bf8f01cfea.db")
+        assert non_git_path == want_non_git
+
+        // Inside a git repository, lock lives in the git common dir.
+        let repo_dir: str = tmp.join("repo")?
+        std.sys.Fs.make_dir_all(repo_dir)?
+        let init_opts = llmos_core.run.RunOptions {
+            timeout: llmos_core.run.Timeout.Ms { ms: 5_000u64 },
+            cwd: repo_dir.clone(),
+        }
+        let init_res = llmos_core.run.run("git", ["init", "--quiet"], move init_opts)?
+        assert init_res.exit_code == .Some(0u8)
+
+        let git_lock: str = vault_lock_path(repo_dir, "sync", "abc", env, tmp.path())?
+        assert git_lock.ends_with("/.git/llmos-sync-ba7816bf8f01cfea.lock.db")
+    }
+}

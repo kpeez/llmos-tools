@@ -1,0 +1,125 @@
+namespace llmos_core.root
+
+priv fn make_vault(base: str, name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir: str = std.path.join(base, name)
+    std.sys.Fs.make_dir_all(std.path.join(dir, ".obsidian"))?
+    std.sys.Fs.write(std.path.join(dir, "AGENTS.md"), std.bytes.of_str("# Vault\n"))?
+    dir
+}
+
+test "LLMOS_ROOT wins over the config file and config file is fallback" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let from_env = make_vault("/scratch", "env-vault")?
+        let from_cfg = make_vault("/scratch", "config-vault")?
+        let cfg_path = "/scratch/config.json"
+        std.sys.Fs.write(cfg_path, std.bytes.of_str("{\"vault_root\": \"$from_cfg\"}"))?
+
+        let env_with: Map<str, str> = Map.new()
+        env_with.insert("LLMOS_ROOT", from_env.clone())
+        assert vault_root(RootOptions {
+            env: .Some(env_with),
+            config_path: .Some(cfg_path.clone()),
+        })? == from_env
+
+        let empty_env: Map<str, str> = Map.new()
+        assert vault_root(RootOptions {
+            env: .Some(empty_env),
+            config_path: .Some(cfg_path),
+        })? == from_cfg
+    }
+}
+
+test "invalid or unconfigured root fails VaultRootError with repair message" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let no_agents = "/scratch/no-agents"
+        std.sys.Fs.make_dir_all(std.path.join(no_agents, ".obsidian"))?
+
+        let no_obsidian = "/scratch/no-obsidian"
+        std.sys.Fs.make_dir_all(no_obsidian)?
+        std.sys.Fs.write(std.path.join(no_obsidian, "AGENTS.md"), std.bytes.of_str("# Not a vault\n"))?
+
+        let bad_paths: Vec<str> = [no_agents, no_obsidian, "/scratch/does-not-exist"]
+        for p in bad_paths {
+            let env: Map<str, str> = Map.new()
+            env.insert("LLMOS_ROOT", p.clone())
+            let failed: bool = try {
+                let _ = vault_root(RootOptions { env: .Some(env) })?
+                false
+            } catch {
+                VaultRootError { message } => message.contains("not a valid vault"),
+            }
+            assert failed
+        }
+
+        let empty_env: Map<str, str> = Map.new()
+        let err_msg: str = try {
+            let _ = vault_root(RootOptions {
+                env: .Some(empty_env),
+                config_path: .Some("/scratch/missing.json"),
+            })?
+            ""
+        } catch {
+            VaultRootError { message } => message,
+        }
+        assert err_msg == REPAIR_MESSAGE
+    }
+}
+
+test "resolve_vault_root finds named vaults in Obsidian registry and uses vault_root for llmos" {
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let from_cfg = make_vault("/scratch", "config-vault")?
+        let notebook = make_vault("/scratch", "notebook")?
+        let cfg_path = "/scratch/config.json"
+        let reg_path = "/scratch/obsidian.json"
+        let missing = "/scratch/missing.json"
+
+        std.sys.Fs.write(cfg_path, std.bytes.of_str("{\"vault_root\": \"$from_cfg\"}"))?
+        std.sys.Fs.write(
+            reg_path,
+            std.bytes.of_str("{\"vaults\": {\"a\": {\"path\": \"$from_cfg\", \"ts\": 1}, \"b\": {\"path\": \"$notebook\", \"ts\": 2}}}"),
+        )?
+
+        let empty_env: Map<str, str> = Map.new()
+        assert resolve_vault_root("notebook", RootOptions {
+            env: .Some(empty_env.clone()),
+            config_path: .Some(cfg_path.clone()),
+            registry_path: .Some(reg_path.clone()),
+        })? == notebook
+
+        assert resolve_vault_root("llmos", RootOptions {
+            env: .Some(empty_env.clone()),
+            config_path: .Some(cfg_path),
+            registry_path: .Some(missing.clone()),
+        })? == from_cfg
+
+        let unknown_failed: bool = try {
+            let _ = resolve_vault_root("nope", RootOptions { registry_path: .Some(reg_path) })?
+            false
+        } catch {
+            VaultRootError { message } => message.contains("no registered vault named 'nope'"),
+        }
+        assert unknown_failed
+
+        let missing_reg_failed: bool = try {
+            let _ = resolve_vault_root("notebook", RootOptions { registry_path: .Some(missing) })?
+            false
+        } catch {
+            VaultRootError { message } => message.contains("Obsidian vault registry not found"),
+        }
+        assert missing_reg_failed
+    }
+}
+
+test "expand_user and absolute_vault_root handle ~ and relative paths" {
+    assert expand_user("~", "/Users/tester") == "/Users/tester"
+    assert expand_user("~/vault", "/Users/tester") == "/Users/tester/vault"
+    assert expand_user("/abs/path", "/Users/tester") == "/abs/path"
+
+    provide { std.sys.MemFs, std.sys.Env.Empty } {
+        let v = make_vault("/Users/tester", "my-vault")?
+        let env: Map<str, str> = Map.new()
+        env.insert("LLMOS_ROOT", "~/my-vault")
+        env.insert("HOME", "/Users/tester")
+        assert absolute_vault_root(RootOptions { env: .Some(env) })? == v
+    }
+}

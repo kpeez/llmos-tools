@@ -1,0 +1,703 @@
+namespace llmos_vault
+
+// ============================================================================
+// Authoring Checks (`cli/src/authoring.ts`)
+// ============================================================================
+
+pub const INVALID_FRONTMATTER_CODE: str = "invalid-frontmatter"
+
+@derive(Eq, Show)
+pub struct AuthoringFinding {
+    pub code: str
+    pub line: u64
+    pub target: str
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct NoteCheck {
+    pub path: str
+    pub body_links: Vec<str>
+    pub property_links: Vec<str>
+    pub findings: Vec<AuthoringFinding>
+}
+
+@derive(Eq, Show)
+pub struct InvalidFrontmatterEntry {
+    pub path: str
+    pub findings: Vec<AuthoringFinding>
+}
+
+pub fn frontmatter_finding(err: Option<llmos_frontmatter.FrontmatterError>) -> Option<AuthoringFinding> {
+    match err {
+        .Some(.InvalidYaml { detail, line, column, .. }) => {
+            .Some(AuthoringFinding {
+                code: INVALID_FRONTMATTER_CODE
+                line: line + 1
+                target: ""
+                message: "Frontmatter does not parse at line $line, column $column of the block ($detail). Often an unquoted value that contains \": \": double-quote it, for example description: \"Rule: quote it\"."
+            })
+        }
+        _ => .None
+    }
+}
+
+pub fn invalid_frontmatter(model: VaultModel) -> Vec<InvalidFrontmatterEntry> {
+    let found: Vec<InvalidFrontmatterEntry> = []
+    for note in model.notes {
+        if frontmatter_finding(note.frontmatter_error) is .Some(f) {
+            found.push(InvalidFrontmatterEntry {
+                path: note.path.clone()
+                findings: [f]
+            })
+        }
+    }
+    found
+}
+
+priv fn expand_tabs(line: str) -> str {
+    if !line.contains("\t") {
+        return line.clone()
+    }
+    let out = std.text.Builder.new()
+    let col: u64 = 0
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let b = line.byte(i)
+        if b == '\t' {
+            let add = 4 - (col % 4)
+            for _ in 0..add { out.push_byte(' ') }
+            col += add
+            i += 1
+        } else if b < 0x80 {
+            out.push_byte(b)
+            col += 1
+            i += 1
+        } else {
+            let d = std.text.decode_char(line, i)
+            let _ = out.push_scalar(d.c)
+            col += if d.c > 0xFFFF { 2 } else { 1 }
+            i += d.len
+        }
+    }
+    out.finish()
+}
+
+priv fn list_item_prefix_len(expanded: str) -> Option<u64> {
+    let n = expanded.len()
+    let i: u64 = 0
+    while i < n && (expanded.byte(i) == ' ' || expanded.byte(i) == '\t') {
+        i += 1
+    }
+    if i >= n { return .None }
+    let b = expanded.byte(i)
+    if b == '-' || b == '*' || b == '+' {
+        let j = i + 1
+        let ws: u64 = 0
+        while j < n && (expanded.byte(j) == ' ' || expanded.byte(j) == '\t') {
+            j += 1
+            ws += 1
+        }
+        if ws >= 1 { return .Some(j) }
+        return .None
+    }
+    if b >= '0' && b <= '9' {
+        let j = i
+        while j < n && expanded.byte(j) >= '0' && expanded.byte(j) <= '9' { j += 1 }
+        if j < n && (expanded.byte(j) == '.' || expanded.byte(j) == ')') {
+            let k = j + 1
+            let ws: u64 = 0
+            while k < n && (expanded.byte(k) == ' ' || expanded.byte(k) == '\t') {
+                k += 1
+                ws += 1
+            }
+            if ws >= 1 { return .Some(k) }
+        }
+    }
+    .None
+}
+
+priv fn fence_marker_prefix(line: str) -> Option<(u8, u64)> {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && i < 3 && line.byte(i) == ' ' { i += 1 }
+    if i >= n { return .None }
+    let ch = line.byte(i)
+    if ch != '`' && ch != '~' { return .None }
+    let start = i
+    while i < n && line.byte(i) == ch { i += 1 }
+    if i - start >= 3 { .Some((ch, i - start)) } else { .None }
+}
+
+priv fn blank_html_and_obsidian_comments(text: str) -> str {
+    let out = std.text.Builder.new()
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if i + 4 <= n && text.byte(i) == '<' && text.byte(i + 1) == '!' && text.byte(i + 2) == '-' && text.byte(i + 3) == '-' {
+            if (try text.find_from("-->", i + 4)) is .Ok(end) {
+                out.push_str(blank_preserving_newlines(slice_str(text, i, end + 3)))
+                i = end + 3
+                continue
+            }
+        }
+        if i + 2 <= n && text.byte(i) == '%' && text.byte(i + 1) == '%' {
+            if (try text.find_from("%%", i + 2)) is .Ok(end) {
+                out.push_str(blank_preserving_newlines(slice_str(text, i, end + 2)))
+                i = end + 2
+                continue
+            }
+        }
+        let b = text.byte(i)
+        if b < 0x80 {
+            out.push_byte(b)
+            i += 1
+        } else {
+            let d = std.text.decode_char(text, i)
+            let _ = out.push_scalar(d.c)
+            i += d.len
+        }
+    }
+    out.finish()
+}
+
+/// Hide fenced/indented code blocks and HTML/Obsidian comments while preserving byte offsets and `\n`.
+priv fn prose_visible(body: str) -> str {
+    let out = std.text.Builder.new()
+    let fence: Option<(u8, u64)> = .None
+    let list_indents: Vec<u64> = []
+    let n = body.len()
+    let pos: u64 = 0
+    while pos < n {
+        let line_end = match (try body.find_from("\n", pos)) {
+            .Ok(nl) => nl + 1
+            .Err(NotFound) => n
+        }
+        let line = slice_str(body, pos, line_end)
+        pos = line_end
+        let expanded = expand_tabs(line)
+        let indent: u64 = 0
+        while indent < expanded.len() && expanded.byte(indent) == ' ' {
+            indent += 1
+        }
+        let item = list_item_prefix_len(expanded)
+        if !line.trim().is_empty() && fence.is_none() {
+            while list_indents.len() > 0 && indent < list_indents[list_indents.len() - 1] {
+                list_indents.truncate(list_indents.len() - 1)
+            }
+        }
+        let nested_item = item.is_some() && list_indents.len() > 0 && indent < list_indents[list_indents.len() - 1] + 4
+        let fmatch = fence_marker_prefix(line)
+        match fence {
+            .Some((fm, flen)) => {
+                out.push_str(blank_preserving_newlines(line))
+                if fmatch is .Some((cm, clen)) && cm == fm && clen >= flen {
+                    fence = .None
+                }
+            }
+            .None => {
+                if fmatch is .Some(f) {
+                    fence = .Some(f)
+                    out.push_str(blank_preserving_newlines(line))
+                } else if indent >= 4 && !nested_item {
+                    out.push_str(blank_preserving_newlines(line))
+                } else {
+                    out.push_str(line)
+                    if item is .Some(item_len) {
+                        list_indents.push(item_len)
+                    }
+                }
+            }
+        }
+    }
+    blank_html_and_obsidian_comments(out.finish())
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { .Some(b - '0') }
+    else if b >= 'a' && b <= 'f' { .Some(b - 'a' + 10) }
+    else if b >= 'A' && b <= 'F' { .Some(b - 'A' + 10) }
+    else { .None }
+}
+
+/// Percent-decode `%XX` sequences as UTF-8 (lossy on invalid UTF-8).
+priv fn percent_decode(s: str) -> str {
+    if !s.contains("%") {
+        return s.clone()
+    }
+    let out = std.text.Builder.new()
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == '%' && i + 2 < n && hex_nibble(s.byte(i + 1)).is_some() && hex_nibble(s.byte(i + 2)).is_some() {
+            let run: Vec<u8> = []
+            while i + 2 < n && s.byte(i) == '%' {
+                let .Some(hi) = hex_nibble(s.byte(i + 1)) else { break }
+                let .Some(lo) = hex_nibble(s.byte(i + 2)) else { break }
+                run.push((hi << 4) | lo)
+                i += 3
+            }
+            out.push_str(std.text.from_utf8_lossy(run))
+        } else if s.byte(i) < 0x80 {
+            out.push_byte(s.byte(i))
+            i += 1
+        } else {
+            let d = std.text.decode_char(s, i)
+            let _ = out.push_scalar(d.c)
+            i += d.len
+        }
+    }
+    out.finish()
+}
+
+priv fn is_word_cp(cp: u32) -> bool {
+    if cp == '_' { return true }
+    match std.text.Char.check(cp) {
+        .Some(c) => std.text.is_alphanumeric(c)
+        .None => false
+    }
+}
+
+priv fn is_scheme_char(cp: u32) -> bool {
+    is_word_cp(cp) || cp == '+' || cp == '.' || cp == '-'
+}
+
+priv fn has_uri_scheme(s: str) -> bool {
+    let n = s.len()
+    if n < 2 { return false }
+    let first = s.byte(0)
+    if !((first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z')) {
+        return false
+    }
+    let i: u64 = 1
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        if d.c == ':' { return true }
+        if !is_scheme_char(d.c) { return false }
+        i += d.len
+    }
+    false
+}
+
+/// Extract markdown link destinations `[...](dest)` (matching `MARKDOWN_LINK = /!?\[[^\]\n]*\]\(([^)\n]+)\)/g`).
+priv fn extract_markdown_link_dests(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if text.byte(i) == '[' {
+            let j = i + 1
+            while j < n && text.byte(j) != ']' && text.byte(j) != '\n' {
+                j += 1
+            }
+            if j < n && text.byte(j) == ']' && j + 1 < n && text.byte(j + 1) == '(' {
+                let d_start = j + 2
+                let k = d_start
+                while k < n && text.byte(k) != ')' && text.byte(k) != '\n' {
+                    k += 1
+                }
+                if k < n && text.byte(k) == ')' && k > d_start {
+                    out.push(slice_str(text, d_start, k))
+                    i = k + 1
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn authoring_body_links(visible: str) -> Vec<str> {
+    let clean = blank_code_spans(visible)
+    let targets = extract_wikilinks(clean)
+    for raw_dest in move extract_markdown_link_dests(clean) {
+        let trimmed = raw_dest.trim()
+        let first_tok = match (try trimmed.find(" ")) {
+            .Ok(sp) => slice_str(trimmed, 0, sp)
+            .Err(NotFound) => trimmed
+        }
+        // Strip leading/trailing `<` and `>`
+        let a: u64 = 0
+        while a < first_tok.len() && (first_tok.byte(a) == '<' || first_tok.byte(a) == '>') { a += 1 }
+        let b = first_tok.len()
+        while b > a && (first_tok.byte(b - 1) == '<' || first_tok.byte(b - 1) == '>') { b -= 1 }
+        let dest = slice_str(first_tok, a, b)
+        if has_uri_scheme(dest) {
+            continue
+        }
+        let decoded = percent_decode(dest)
+        let target = match (try decoded.find("#")) {
+            .Ok(h) => slice_str(decoded, 0, h)
+            .Err(NotFound) => decoded
+        }
+        if target.ends_with(".md") && target.len() >= 3 {
+            targets.push(slice_str(target, 0, target.len() - 3))
+        }
+    }
+    dedup_sort_utf16(mut targets)
+}
+
+/// Blank wikilinks `!?[[...]]`, markdown links `!?[...](...)`, and URLs `scheme://...`.
+priv fn blank_links_and_urls(text: str) -> str {
+    let pass1 = blank_wikilinks(text)
+    let pass2 = blank_md_links(pass1)
+    blank_urls(pass2)
+}
+
+priv fn blank_wikilinks(text: str) -> str {
+    let out = std.text.Builder.new()
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let start = i
+        let is_bang = text.byte(i) == '!' && i + 2 < n && text.byte(i + 1) == '[' && text.byte(i + 2) == '['
+        let is_br = !is_bang && i + 1 < n && text.byte(i) == '[' && text.byte(i + 1) == '['
+        if is_bang || is_br {
+            let body_s = if is_bang { i + 3 } else { i + 2 }
+            let j = body_s
+            while j < n && text.byte(j) != ']' && text.byte(j) != '\n' { j += 1 }
+            if j > body_s && j + 1 < n && text.byte(j) == ']' && text.byte(j + 1) == ']' {
+                out.push_str(blank_preserving_newlines(slice_str(text, start, j + 2)))
+                i = j + 2
+                continue
+            }
+        }
+        let b = text.byte(i)
+        if b < 0x80 {
+            out.push_byte(b)
+            i += 1
+        } else {
+            let d = std.text.decode_char(text, i)
+            let _ = out.push_scalar(d.c)
+            i += d.len
+        }
+    }
+    out.finish()
+}
+
+priv fn blank_md_links(text: str) -> str {
+    let out = std.text.Builder.new()
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let start = i
+        let is_bang = text.byte(i) == '!' && i + 1 < n && text.byte(i + 1) == '['
+        let is_br = !is_bang && text.byte(i) == '['
+        if is_bang || is_br {
+            let label_s = if is_bang { i + 2 } else { i + 1 }
+            let j = label_s
+            while j < n && text.byte(j) != ']' && text.byte(j) != '\n' { j += 1 }
+            if j < n && text.byte(j) == ']' && j + 1 < n && text.byte(j + 1) == '(' {
+                let k = j + 2
+                while k < n && text.byte(k) != ')' && text.byte(k) != '\n' { k += 1 }
+                if k > j + 2 && k < n && text.byte(k) == ')' {
+                    out.push_str(blank_preserving_newlines(slice_str(text, start, k + 1)))
+                    i = k + 1
+                    continue
+                }
+            }
+        }
+        let b = text.byte(i)
+        if b < 0x80 {
+            out.push_byte(b)
+            i += 1
+        } else {
+            let d = std.text.decode_char(text, i)
+            let _ = out.push_scalar(d.c)
+            i += d.len
+        }
+    }
+    out.finish()
+}
+
+priv fn prev_cp(text: str, at: u64) -> Option<u32> {
+    if at == 0 { return .None }
+    let s = std.text.char_start_before(text, at)
+    .Some(std.text.decode_char(text, s).c)
+}
+
+priv fn blank_urls(text: str) -> str {
+    let out = std.text.Builder.new()
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        let prev_is_word = match prev_cp(text, i) {
+            .Some(cp) => is_word_cp(cp)
+            .None => false
+        }
+        if !prev_is_word && ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) {
+            let j = i + 1
+            while j < n {
+                let d = std.text.decode_char(text, j)
+                if !is_scheme_char(d.c) { break }
+                j += d.len
+            }
+            if j + 3 <= n && text.byte(j) == ':' && text.byte(j + 1) == '/' && text.byte(j + 2) == '/' {
+                let k = j + 3
+                while k < n {
+                    let d = std.text.decode_char(text, k)
+                    if std.text.is_whitespace(d.c) || d.c == '<' || d.c == '>' { break }
+                    k += d.len
+                }
+                if k > j + 3 {
+                    out.push_str(blank_preserving_newlines(slice_str(text, i, k)))
+                    i = k
+                    continue
+                }
+            }
+        }
+        if b < 0x80 {
+            out.push_byte(b)
+            i += 1
+        } else {
+            let d = std.text.decode_char(text, i)
+            let _ = out.push_scalar(d.c)
+            i += d.len
+        }
+    }
+    out.finish()
+}
+
+/// Matches `CODE_PATH = /^[\p{L}\p{N}_ .\-/]+\.md$/u`
+priv fn is_code_path(s: str) -> bool {
+    if !s.ends_with(".md") || s.len() <= 3 {
+        return false
+    }
+    let body_end = s.len() - 3
+    let i: u64 = 0
+    while i < body_end {
+        let d = std.text.decode_char(s, i)
+        let ok = is_word_cp(d.c) || d.c == ' ' || d.c == '.' || d.c == '-' || d.c == '/'
+        if !ok { return false }
+        i += d.len
+    }
+    true
+}
+
+priv fn is_note_path_seg_cp(cp: u32) -> bool {
+    is_word_cp(cp) || cp == '.' || cp == '-'
+}
+
+priv fn is_note_path_lookbehind_bad(cp: u32) -> bool {
+    is_word_cp(cp) || cp == '/' || cp == '\\' || cp == '.' || cp == ':'
+}
+
+/// Find all `NOTE_PATH` matches: `(?<![W/\\.:])(?:[W.-]+/)*[W.-]+\.md(?![W])`.
+priv fn find_note_paths(text: str, mut out: Vec<(u64, str)>) {
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let d = std.text.decode_char(text, i)
+        if is_note_path_seg_cp(d.c) {
+            let prev_bad = match prev_cp(text, i) {
+                .Some(pcp) => is_note_path_lookbehind_bad(pcp)
+                .None => false
+            }
+            if !prev_bad {
+                // Scan maximal `(?:[W.-]+/)*[W.-]+`
+                let j = i
+                let last_was_slash = false
+                let valid = true
+                while j < n {
+                    let dj = std.text.decode_char(text, j)
+                    if is_note_path_seg_cp(dj.c) {
+                        last_was_slash = false
+                        j += dj.len
+                    } else if dj.c == '/' {
+                        if last_was_slash {
+                            valid = false
+                            break
+                        }
+                        last_was_slash = true
+                        j += dj.len
+                    } else {
+                        break
+                    }
+                }
+                let _ = valid
+                // Check if prefix ends with `.md` (or has an internal `.md` followed by non-word)
+                let end = j
+                if end > i && text.byte(end - 1) == '/' {
+                    end -= 1
+                }
+                // Backtrack from `end` to find the rightmost valid `.md(?![W])` prefix
+                // (so sentence punctuation like `report.md.` matches `report.md`).
+                let cand_end = end
+                let found_end: Option<u64> = .None
+                while cand_end >= i + 4 {
+                    if text.byte(cand_end - 3) == '.'
+                        && text.byte(cand_end - 2) == 'm'
+                        && text.byte(cand_end - 1) == 'd'
+                        && text.byte(cand_end - 4) != '/'
+                    {
+                        let next_bad = if cand_end < n {
+                            is_word_cp(std.text.decode_char(text, cand_end).c)
+                        } else {
+                            false
+                        }
+                        if !next_bad {
+                            found_end = .Some(cand_end)
+                            break
+                        }
+                    }
+                    cand_end = std.text.char_start_before(text, cand_end)
+                }
+                if found_end is .Some(fe) {
+                    out.push((i, slice_str(text, i, fe)))
+                    i = fe
+                    continue
+                }
+                i = if j > i { j } else { i + d.len }
+                continue
+            }
+        }
+        i += d.len
+    }
+}
+
+priv fn count_newlines_slice(text: str, end: u64) -> u64 {
+    let lim = if end > text.len() { text.len() } else { end }
+    let count: u64 = 0
+    for i in 0..lim {
+        if text.byte(i) == '\n' {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn existing_note_idx(
+    model: VaultModel,
+    root: str,
+    source_path: str,
+    reference: str,
+) -> Option<u64> needs { std.sys.Fs } {
+    let folder = path_dirname(source_path)
+    let bases: Vec<str> = [if folder == "." { root.clone() } else { "$root/$folder" }, root.clone()]
+    let ref_abs = reference.starts_with("/")
+    let root_prefix = "$root/"
+    for base in bases {
+        let joined = if ref_abs { "$reference" } else { "$base/$reference" }
+        let cand = realpath_case_preserving(joined)
+        if cand.starts_with(root_prefix) {
+            let rel = slice_str(cand, root_prefix.len(), cand.len())
+            if model.note_index_by_path(rel) is .Some(idx) {
+                return .Some(idx)
+            }
+        }
+    }
+    if reference.contains("/") || reference.contains("\\") {
+        return .None
+    }
+    let key = to_lower_unicode(
+        if reference.ends_with(".md") && reference.len() >= 3 {
+            slice_str(reference, 0, reference.len() - 3)
+        } else {
+            reference.clone()
+        },
+    )
+    let matched: Option<u64> = .None
+    let count: u64 = 0
+    for i in 0..model.notes.len() {
+        if to_lower_unicode(model.notes[i].name) == key {
+            matched = .Some(i)
+            count += 1
+        }
+    }
+    if count == 1 { matched } else { .None }
+}
+
+/// Check explicit note references and Markdown defects in one note (matching `checkNote`).
+pub fn check_note(model: VaultModel, linked_idx: u64) -> NoteCheck needs { std.sys.Fs } fails { VaultError } {
+    let linked = model.notes[linked_idx]
+    let root = realpath_case_preserving(model.root)
+    let abs = model.absolute_path(linked.path)
+    let real = realpath_case_preserving(abs)
+    let root_prefix = "$root/"
+    if !real.starts_with(root_prefix) {
+        fail VaultError.Other { message: "not a Markdown note in this vault: $abs" }
+    }
+    let relative = slice_str(real, root_prefix.len(), real.len())
+    let note_idx = model.note_index_by_path(relative) ?? linked_idx
+    let note_path = if model.note_index_by_path(relative).is_some() {
+        model.notes[note_idx].path.clone()
+    } else {
+        relative
+    }
+    let note = model.notes[note_idx]
+    let prefix_len = if note.text.len() >= note.body.len() { note.text.len() - note.body.len() } else { 0 }
+    let line_offset = count_newlines_slice(note.text, prefix_len)
+    let visible = prose_visible(note.body)
+    let prop_targets = dedup_sort_utf16(mut property_links(note.properties))
+
+    let candidates: Vec<(u64, str)> = []
+    let unlinked = blank_links_and_urls(visible)
+    for span in code_spans(unlinked) {
+        let literal = span.content.trim()
+        if is_code_path(literal) {
+            candidates.push((span.start, literal))
+        }
+    }
+    let no_code = blank_code_spans(unlinked)
+    find_note_paths(no_code, mut candidates)
+    candidates.sort_by { a, b =>
+        if a.0 != b.0 {
+            if a.0 < b.0 { Ordering.Less } else { Ordering.Greater }
+        } else {
+            cmp_utf16(a.1, b.1)
+        }
+    }
+
+    let seen: Set<u64> = Set.new()
+    let findings: Vec<AuthoringFinding> = []
+    if frontmatter_finding(note.frontmatter_error) is .Some(bf) {
+        findings.push(bf)
+    }
+    for cand in candidates {
+        let .Some(tidx) = existing_note_idx(model, root, note_path, cand.1) else { continue }
+        if tidx == note_idx || seen.contains(tidx) {
+            continue
+        }
+        let _ = seen.insert(tidx)
+        let tpath = model.notes[tidx].path
+        let target_name = if tpath.ends_with(".md") && tpath.len() >= 3 {
+            slice_str(tpath, 0, tpath.len() - 3)
+        } else {
+            tpath.clone()
+        }
+        let line = line_offset + count_newlines_slice(note.body, cand.0) + 1
+        findings.push(AuthoringFinding {
+            code: "unlinked-note"
+            line
+            target: target_name.clone()
+            message: "Existing note reference ${json_quote(cand.1)}: link to ${json_quote(target_name)} using the note title or a natural phrase, not the filename."
+        })
+    }
+
+    let parts = note_path.split("/")
+    let skip_md = for i in 0..parts.len() {
+        if parts[i].starts_with(".") || (i == 0 && parts[i] == RAW_DIR) {
+            break true
+        }
+    } else { false }
+    if !skip_md {
+        for mf in move markdown_findings(note.text) {
+            findings.push(AuthoringFinding {
+                code: mf.code
+                line: mf.line
+                target: ""
+                message: mf.message
+            })
+        }
+    }
+
+    NoteCheck {
+        path: note_path
+        body_links: authoring_body_links(visible)
+        property_links: prop_targets
+        findings
+    }
+}

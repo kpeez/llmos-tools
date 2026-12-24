@@ -1,0 +1,550 @@
+namespace llmos_vault
+
+// ============================================================================
+// Headless Atomic Note Writes (`cli/src/write.ts`)
+// Exposes clean `NoteLock` and `DirtySink` service seams so PR-3 plugs in
+// `llmos-core`'s linear flock `HeldLock` and dirty flag while standalone
+// callers and tests get a real kernel `flock` lock and dirty writer.
+// ============================================================================
+
+pub const NOTE_LOCK_WAIT_MS: u64 = 10_000
+priv const TRASH_DIR: str = ".trash"
+priv const MAX_TRASH_ATTEMPTS: u64 = 8
+
+/// Service seam for per-vault exclusive note locking (`withNoteLock`).
+pub service NoteLock default NoteLock.Flock {
+    fn acquire(root: str, wait_ms: u64) -> std.os.Fd fails { VaultError };
+    fn release(move fd: std.os.Fd);
+}
+
+/// Default kernel `flock(2)` lock layer on an `O_NOFOLLOW` lock file outside the vault.
+pub layer NoteLock.Flock: NoteLock needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    fn acquire(root: str, wait_ms: u64) -> std.os.Fd fails { VaultError } {
+        let real_root = std.sys.Fs.resolve(root) catch {
+            _ => fail VaultError.WriteRefused { message: "cannot resolve vault root '$root'" }
+        }
+        let lock_path = default_lock_path(real_root)
+        let lock_dir = path_dirname(lock_path)
+        std.sys.Fs.make_dir_all(lock_dir) catch {
+            _ => fail VaultError.WriteRefused { message: "cannot create lock directory '$lock_dir'" }
+        }
+        // Refuse symlink lock path
+        let is_sym = try {
+            std.sys.Fs.lstat(lock_path)?.kind is .Symlink
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if is_sym {
+            fail VaultError.WriteRefused { message: "refusing symlink lock path '$lock_path'" }
+        }
+        let fd = std.sys.Fs.open(lock_path, .ReadWriteCreateNoFollow) catch {
+            _ => fail VaultError.WriteRefused { message: "cannot open lock file '$lock_path'" }
+        }
+        let deadline_ns = std.sys.Clock.now() + wait_ms * 1_000_000
+        loop {
+            match (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) {
+                .Ok(_) => return fd
+                .Err(e) => {
+                    if !(e.kind is .WouldBlock) {
+                        std.sys.Fs.close_quiet(move fd)
+                        fail VaultError.WriteRefused { message: "note lock failed on '$lock_path'" }
+                    }
+                    if std.sys.Clock.now() >= deadline_ns {
+                        std.sys.Fs.close_quiet(move fd)
+                        let secs = wait_ms / 1000
+                        fail VaultError.WriteRefused {
+                            message: "another note write held the vault lock for $secs s"
+                        }
+                    }
+                    std.sys.Clock.sleep(std.time.Duration { ns: 10_000_000 })
+                }
+            }
+        }
+        fd
+    }
+
+    fn release(move fd: std.os.Fd) {
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+/// Service seam for marking a vault dirty after any write (`dirty.ts`).
+pub service DirtySink default DirtySink.Noop {
+    fn mark_dirty(root: str);
+}
+
+pub layer DirtySink.Noop: DirtySink {
+    fn mark_dirty(_root: str) {}
+}
+
+priv fn default_lock_path(real_root: str) -> str needs { std.sys.Env } {
+    let key = slice_str(sha256_hex_str(real_root), 0, 16)
+    let state_base = match std.sys.Env.var("XDG_STATE_HOME") {
+        .Some(v) if !v.is_empty() => "$v/llmos/locks"
+        _ => {
+            match std.sys.Env.var("HOME") {
+                .Some(h) if !h.is_empty() => "$h/.local/state/llmos/locks"
+                _ => {
+                    match std.sys.Env.var("TMPDIR") {
+                        .Some(t) if !t.is_empty() => "$t/llmos-locks"
+                        _ => "/tmp/llmos-locks"
+                    }
+                }
+            }
+        }
+    }
+    "$state_base/notes-$key.lock"
+}
+
+/// Run `work` under the per-vault note lock.
+pub fn with_note_lock<R>(
+    root: str,
+    wait_ms: u64,
+    work: () -> R fails E,
+) -> R needs { NoteLock } fails { VaultError, E } {
+    let fd = NoteLock.acquire(root, wait_ms)?
+    defer NoteLock.release(move fd)
+    work()?
+}
+
+priv fn path_present(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.exists(path)) {
+        .Ok(v) => v
+        .Err(std.sys.IoError { .. }) => false
+    }
+}
+
+pub fn remove_best_effort(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.remove(path)) {
+        .Ok(_) => true
+        .Err(std.sys.IoError { .. }) => false
+    }
+}
+
+/// The real path a new file at `relative` would occupy, refused if outside the real vault root
+/// or through a dangling symlink.
+pub fn new_target(root: str, relative: str) -> str needs { std.sys.Fs } fails { VaultError } {
+    let abs = inside_vault(root, relative)?
+    let existing = abs.clone()
+    while !path_present(existing) {
+        let parent = path_dirname(existing)
+        if parent == existing {
+            break
+        }
+        existing = parent
+    }
+    let resolved = std.sys.Fs.resolve(existing) catch {
+        _ => fail VaultError.WriteRefused { message: "'$relative' is a link to nothing" }
+    }
+    let real_root = std.sys.Fs.resolve(root) catch {
+        _ => fail VaultError.Io { message: "failed to resolve vault root '$root'" }
+    }
+    let tail = path_relative(existing, abs)
+    let real = if tail.is_empty() { resolved } else { path_join(resolved, tail) }
+    if !within(real_root, real) {
+        fail VaultError.WriteRefused {
+            message: "'$relative' resolves to $real, which is outside the vault"
+        }
+    }
+    real
+}
+
+/// Atomically write `text` to `real_path` (temp file in same folder + fsync + rename),
+/// preserving mode bits on replace.
+pub fn atomic_write(real_path: str, text: str, mode: u32) needs { std.sys.Fs } fails { VaultError } {
+    let af = std.sys.AtomicFile.create(real_path, mode) catch {
+        _ => fail VaultError.Io { message: "failed to create temp file for '$real_path'" }
+    }
+    try {
+        af.write_all(text)?
+    } catch {
+        std.sys.IoError { .. } => {
+            af.abort()
+            fail VaultError.Io { message: "failed to write temp file for '$real_path'" }
+        }
+    }
+    af.commit_durable(.Stable) catch {
+        _ => fail VaultError.Io { message: "failed to commit '$real_path'" }
+    }
+}
+
+priv fn atomic_replace(root: str, file: VaultFile, text: str) needs { std.sys.Fs, DirtySink } fails { VaultError } {
+    let rp = file.real_path()
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(rp)) catch {
+        _ => fail VaultError.Io { message: "stat failed on '$rp'" }
+    }
+    let mode: u32 = if st.mode != 0 { (st.mode & 0o7777).to_u32() } else { 0o644 }
+    atomic_write(rp, text, mode)?
+    DirtySink.mark_dirty(root)
+}
+
+/// Create the note at `relative` atomically via temp file + exclusive hard link (`link(2)`),
+/// failing `WriteRefused` if anything already exists there.
+pub fn create_note(root: str, relative: str, text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, DirtySink } fails { VaultError } {
+    let real = new_target(root, relative)?
+    let folder = path_dirname(real)
+    std.sys.Fs.make_dir_all(folder) catch {
+        _ => fail VaultError.Io { message: "failed to create directory '$folder'" }
+    }
+    let rand_hex = random_hex8()?
+    let tmp_name = ".${path_basename(real)}.${std.sys.Clock.now()}.$rand_hex.tmp"
+    let tmp_path = path_join(folder, tmp_name)
+    let fd = std.sys.Fs.open(tmp_path, .CreateNew) catch {
+        _ => fail VaultError.Io { message: "failed to create temp file '$tmp_path'" }
+    }
+    try {
+        std.sys.Fs.write_all(fd, text)?
+        std.sys.Fs.sync(fd, .Stable)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            let _ = remove_best_effort(tmp_path)
+            fail VaultError.Io { message: "failed to write temp file '$tmp_path'" }
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    let link_res = try std.sys.Fs.link_os(std.path.OsPath.from_str(tmp_path), std.path.OsPath.from_str(real))
+    let _ = remove_best_effort(tmp_path)
+    match link_res {
+        .Ok(_) => DirtySink.mark_dirty(root)
+        .Err(e) => {
+            if e.kind is .Exists {
+                fail VaultError.WriteRefused { message: "a file already exists at $relative" }
+            }
+            fail VaultError.Io { message: "failed to create '$relative'" }
+        }
+    }
+}
+
+/// Write `text` to `relative` atomically: replace if present, create if missing.
+pub fn write_note(root: str, relative: str, text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, DirtySink } fails { VaultError } {
+    let abs = inside_vault(root, relative)?
+    if !path_present(abs) {
+        create_note(root, relative, text)?
+        return
+    }
+    let file = resolve_in_vault(root, relative)?
+    atomic_replace(root, file, text)?
+}
+
+priv fn random_hex8() -> str needs { std.sys.Random } fails { VaultError } {
+    let bytes = std.sys.Random.bytes(4) catch {
+        std.os.Errno { .. } => fail VaultError.Io { message: "failed to read OS entropy" }
+    }
+    let b = std.text.Builder.new()
+    for i in 0..bytes.len() {
+        let byte = bytes[i]
+        let hi = (byte >> 4) & 0x0F
+        let lo = byte & 0x0F
+        b.push_byte(if hi < 10 { '0' + hi } else { 'a' + (hi - 10) })
+        b.push_byte(if lo < 10 { '0' + lo } else { 'a' + (lo - 10) })
+    }
+    b.finish()
+}
+
+priv fn default_trash_name(real: str, now: std.time.Timestamp) -> str needs { std.sys.Random } fails { VaultError } {
+    let ext = path_extname(real)
+    let stem = path_basename_no_ext(real, ext)
+    let stamp = format_utc_timestamp(now, true)
+    let suffix = random_hex8()?
+    "$stem-$stamp-$suffix$ext"
+}
+
+/// Move the note at `relative` into `.trash/` exclusively via link+unlink.
+/// Never overwrites an existing file; refuses missing files, dot folders, or non-directory `.trash`.
+pub fn delete_note(
+    root: str,
+    relative: str,
+    custom_trash_name: Option<str>,
+) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, DirtySink } fails { VaultError } {
+    let abs = inside_vault(root, relative)?
+    if !path_present(abs) {
+        fail VaultError.WriteRefused { message: "no file at $relative" }
+    }
+    let file = resolve_in_vault(root, relative)?
+    let real_root = std.sys.Fs.resolve(root) catch {
+        _ => fail VaultError.Io { message: "failed to resolve vault root" }
+    }
+    let trash_dir = path_join(real_root, TRASH_DIR)
+    if !path_present(trash_dir) {
+        std.sys.Fs.make_dir_all(trash_dir) catch {
+            _ => fail VaultError.Io { message: "failed to create .trash directory" }
+        }
+    }
+    let trash_st = std.sys.Fs.lstat(trash_dir) catch {
+        _ => fail VaultError.WriteRefused { message: "'$TRASH_DIR' is not a folder inside the vault" }
+    }
+    if !(trash_st.kind is .Dir) {
+        fail VaultError.WriteRefused { message: "'$TRASH_DIR' is not a folder inside the vault" }
+    }
+    let now = std.sys.Clock.wall()
+    let attempts: u64 = if custom_trash_name.is_some() { 1 } else { MAX_TRASH_ATTEMPTS }
+    let rp = file.real_path()
+    for _ in 0..attempts {
+        let name = match custom_trash_name {
+            .Some(n) => n.clone()
+            .None => default_trash_name(rp, now)?
+        }
+        if name.is_empty() || name == "." || name == ".." || name.contains("/") || name.contains("\\") {
+            fail VaultError.WriteRefused { message: "invalid trash file name ${json_quote(name)}" }
+        }
+        let target = path_join(trash_dir, name)
+        match (try std.sys.Fs.link_os(std.path.OsPath.from_str(rp), std.path.OsPath.from_str(target))) {
+            .Ok(_) => {
+                match (try std.sys.Fs.remove(rp)) {
+                    .Ok(_) => {
+                        DirtySink.mark_dirty(root)
+                        return "$TRASH_DIR/$name"
+                    }
+                    .Err(_) => {
+                        let _ = remove_best_effort(target)
+                        fail VaultError.Io { message: "failed to unlink '$relative' after moving to .trash" }
+                    }
+                }
+            }
+            .Err(e) => {
+                if e.kind is .Exists {
+                    continue
+                }
+                fail VaultError.Io { message: "failed to link '$relative' into .trash" }
+            }
+        }
+    }
+    fail VaultError.WriteRefused {
+        message: "could not move '$relative' to $TRASH_DIR/ without overwriting an existing file"
+    }
+}
+
+priv fn frontmatter_of(text: str) -> llmos_frontmatter.Frontmatter fails { VaultError } {
+    try {
+        llmos_frontmatter.Frontmatter.parse(text)?
+    } catch {
+        llmos_frontmatter.FrontmatterError.Missing { .. } => {
+            llmos_frontmatter.Frontmatter.create(llmos_frontmatter.Properties.new(), text)
+        }
+        e => fail VaultError.Frontmatter { error: e }
+    }
+}
+
+priv fn is_list_property(key: str) -> bool {
+    key == "categories" || key == "project" || key == "topics"
+}
+
+/// Replace a note's text under the vault note lock; writes only if changed.
+pub fn rewrite_note(
+    root: str,
+    relative: str,
+    rewrite: str -> str fails E,
+) -> bool needs { std.sys.Fs, NoteLock, DirtySink } fails { VaultError, E } {
+    with_note_lock(root, NOTE_LOCK_WAIT_MS) { =>
+        let file = resolve_in_vault(root, relative)?
+        let text = read_text_file(file)?
+        let rewritten = rewrite(text)?
+        if rewritten == text {
+            false
+        } else {
+            atomic_replace(root, file, rewritten)?
+            true
+        }
+    }?
+}
+
+priv fn parse_optional_frontmatter(text: str) -> Option<llmos_frontmatter.Frontmatter> fails { VaultError } {
+    try {
+        .Some(llmos_frontmatter.Frontmatter.parse(text)?)
+    } catch {
+        llmos_frontmatter.FrontmatterError.Missing { .. } => .None
+        e => fail VaultError.Frontmatter { error: e }
+    }
+}
+
+priv fn edit_body(
+    root: str,
+    relative: str,
+    edit: str -> str fails E,
+) needs { std.sys.Fs, NoteLock, DirtySink } fails { VaultError, E } {
+    let _ = with_note_lock(root, NOTE_LOCK_WAIT_MS) { =>
+        let file = resolve_in_vault(root, relative)?
+        let text = read_text_file(file)?
+        let fm_opt = parse_optional_frontmatter(text)?
+        if fm_opt is .Some(fm) {
+            let mut_fm = fm.clone()
+            mut_fm.body = edit(mut_fm.body)?
+            let out = mut_fm.to_string() catch {
+                e => fail VaultError.Frontmatter { error: e }
+            }
+            atomic_replace(root, file, out)?
+        } else {
+            let edited = edit(text)?
+            let out = if edited.ends_with("\n") { edited } else { "$edited\n" }
+            atomic_replace(root, file, out)?
+        }
+    }?
+}
+
+pub struct PropertyEdit {
+    pub key: str
+    pub value: str
+}
+
+/// Set property `edit.key` to `edit.value` (link fields append uniquely; scalars replace).
+pub fn set_property(
+    root: str,
+    relative: str,
+    edit: PropertyEdit,
+) needs { std.sys.Fs, NoteLock, DirtySink } fails { VaultError } {
+    let _ = with_note_lock(root, NOTE_LOCK_WAIT_MS) { =>
+        let file = resolve_in_vault(root, relative)?
+        let fm = frontmatter_of(read_text_file(file)?)?
+        if is_list_property(edit.key) {
+            fm.append_unique(edit.key, edit.value) catch {
+                e => fail VaultError.Frontmatter { error: e }
+            }
+        } else {
+            fm.set_scalar(edit.key, edit.value) catch {
+                e => fail VaultError.Frontmatter { error: e }
+            }
+        }
+        let out = fm.to_string() catch {
+            e => fail VaultError.Frontmatter { error: e }
+        }
+        atomic_replace(root, file, out)?
+    }?
+}
+
+pub struct RunStamp {
+    pub key: str
+    pub date: str
+    pub dry_run: bool = false
+}
+
+/// Record a run (`stamp.key` and `updated` set to `stamp.date` in one write; with `dry_run` validates without writing).
+pub fn record_run(
+    root: str,
+    relative: str,
+    stamp: RunStamp,
+) needs { std.sys.Fs, NoteLock, DirtySink } fails { VaultError } {
+    if stamp.dry_run {
+        let file = resolve_in_vault(root, relative)?
+        let fm = frontmatter_of(read_text_file(file)?)?
+        fm.set_scalar(stamp.key, stamp.date) catch { e => fail VaultError.Frontmatter { error: e } }
+        fm.set_scalar("updated", stamp.date) catch { e => fail VaultError.Frontmatter { error: e } }
+        let _ = fm.to_string() catch { e => fail VaultError.Frontmatter { error: e } }
+        return
+    }
+    let _ = with_note_lock(root, NOTE_LOCK_WAIT_MS) { =>
+        let file = resolve_in_vault(root, relative)?
+        let fm = frontmatter_of(read_text_file(file)?)?
+        fm.set_scalar(stamp.key, stamp.date) catch { e => fail VaultError.Frontmatter { error: e } }
+        fm.set_scalar("updated", stamp.date) catch { e => fail VaultError.Frontmatter { error: e } }
+        let out = fm.to_string() catch { e => fail VaultError.Frontmatter { error: e } }
+        atomic_replace(root, file, out)?
+    }?
+}
+
+/// Remove property `key`; returns `false` (writing nothing) if absent.
+pub fn remove_property(
+    root: str,
+    relative: str,
+    key: str,
+) -> bool needs { std.sys.Fs, NoteLock, DirtySink } fails { VaultError } {
+    with_note_lock(root, NOTE_LOCK_WAIT_MS) { =>
+        let file = resolve_in_vault(root, relative)?
+        let fm = frontmatter_of(read_text_file(file)?)?
+        let existed = fm.delete(key) catch { e => fail VaultError.Frontmatter { error: e } }
+        if !existed {
+            false
+        } else {
+            let out = fm.to_string() catch { e => fail VaultError.Frontmatter { error: e } }
+            atomic_replace(root, file, out)?
+            true
+        }
+    }?
+}
+
+/// Append `content` to a note's body (leaving a note without frontmatter without one).
+pub fn append_note(
+    root: str,
+    relative: str,
+    content: str,
+) needs { std.sys.Fs, NoteLock, DirtySink } fails { VaultError } {
+    edit_body(root, relative) { body =>
+        if body.is_empty() {
+            content.clone()
+        } else {
+            let end = body.len()
+            while end > 0 && body.byte(end - 1) == '\n' { end -= 1 }
+            "${slice_str(body, 0, end)}\n$content"
+        }
+    }?
+}
+
+/// Append `thought` under `## Thoughts` of a daily note before `llmos-activity` markers.
+pub fn append_thought(
+    root: str,
+    relative: str,
+    thought: str,
+) needs { std.sys.Fs, NoteLock, DirtySink } fails { VaultError } {
+    edit_body(root, relative) { body =>
+        body_with_thought(body, thought)?
+    }?
+}
+
+/// Stamp `updated: date` on a note with frontmatter (notes without frontmatter stay untouched).
+pub fn stamp_note(
+    root: str,
+    relative: str,
+    date: str,
+) -> bool needs { std.sys.Fs, NoteLock, DirtySink } fails { VaultError } {
+    with_note_lock(root, NOTE_LOCK_WAIT_MS) { =>
+        let file = resolve_in_vault(root, relative)?
+        let text = read_text_file(file)?
+        let stamped_opt: Option<str> = try {
+            let fm = llmos_frontmatter.Frontmatter.parse(text)?
+            fm.set_scalar("updated", date)?
+            .Some(fm.to_string()?)
+        } catch {
+            llmos_frontmatter.FrontmatterError.Missing { .. } => .None
+            e => fail VaultError.Frontmatter { error: e }
+        }
+        match stamped_opt {
+            .None => false
+            .Some(stamped) => {
+                if stamped == text {
+                    false
+                } else {
+                    atomic_replace(root, file, stamped)?
+                    true
+                }
+            }
+        }
+    }?
+}
+
+/// Add each `(key, values)` stamp not already present on the note.
+pub fn stamp_properties(
+    root: str,
+    relative: str,
+    stamps: [(str, Vec<str>)],
+) -> bool needs { std.sys.Fs, NoteLock, DirtySink } fails { VaultError } {
+    with_note_lock(root, NOTE_LOCK_WAIT_MS) { =>
+        let file = resolve_in_vault(root, relative)?
+        let fm = frontmatter_of(read_text_file(file)?)?
+        let current = fm.properties() catch { e => fail VaultError.Frontmatter { error: e } }
+        let changed = false
+        for pair in stamps {
+            if current.contains(pair.0) {
+                continue
+            }
+            for v in pair.1 {
+                fm.append_unique(pair.0, v) catch { e => fail VaultError.Frontmatter { error: e } }
+            }
+            changed = true
+        }
+        if changed {
+            let out = fm.to_string() catch { e => fail VaultError.Frontmatter { error: e } }
+            atomic_replace(root, file, out)?
+        }
+        changed
+    }?
+}

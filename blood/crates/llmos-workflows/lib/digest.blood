@@ -1,0 +1,842 @@
+namespace llmos_workflows;
+
+pub const LOCAL_TZ: str = "America/Los_Angeles"
+pub const GH_TIMEOUT_NS: u64 = 60000000000
+pub const OPENCODE_TIMEOUT_NS: u64 = 600000000000
+pub const SUMMARY_ATTEMPTS: u64 = 3
+
+/// Service for invoking `gh` (`cli/src/digest.ts:Gh`).
+pub service GhRunner {
+    fn run_gh(args: [str]) -> llmos_workflows_core.GhValue fails { llmos_workflows_core.DigestError };
+}
+
+/// Service for invoking the model summarizer (`cli/src/digest.ts:Summarizer`).
+pub service DigestSummarizer {
+    fn summarize(
+        grouped: [llmos_workflows_core.ProjectBucket],
+        day: i64,
+    ) -> str fails { llmos_workflows_core.DigestError };
+}
+
+/// Service for vault note write locking (`withNoteLock` in `cli/src/write.ts`).
+pub service NoteLocker {
+    fn enter(root: str) fails { llmos_workflows_core.DigestError };
+    fn leave(root: str);
+}
+
+pub layer NoopNoteLocker: NoteLocker {
+    fn enter(_root: str) {}
+    fn leave(_root: str) {}
+}
+
+/// Load `America/Los_Angeles` tzdata via `pkg/time`.
+pub fn load_la_tz() -> time.TimeZone needs { std.sys.Fs } fails { llmos_workflows_core.DigestError } {
+    try {
+        time.load_system(LOCAL_TZ)?
+    } catch {
+        time.TzError { .. } => fail llmos_workflows_core.digest_err("cannot load timezone $LOCAL_TZ")
+        std.sys.IoError { .. } => fail llmos_workflows_core.digest_err("cannot read timezone $LOCAL_TZ")
+    }
+}
+
+priv fn push_two_digits(mut b: std.bytes.Bytes, v: i64) {
+    let n = if v < 0 { 0 - v } else { v }
+    b.push_byte((48 + (n / 10) % 10).to_u8())
+    b.push_byte((48 + (n % 10)).to_u8())
+}
+
+pub fn format_utc_offset(offset_secs: i32) -> str {
+    let b = std.bytes.Bytes.with_capacity(6)
+    let neg = offset_secs < 0
+    let abs_s: i64 = if neg { 0 - offset_secs.to_i64() } else { offset_secs.to_i64() }
+    b.push_byte(if neg { 45 } else { 43 })
+    push_two_digits(mut b, abs_s / 3600)
+    b.push_byte(58)
+    push_two_digits(mut b, (abs_s % 3600) / 60)
+    b.to_str() ?? "+00:00"
+}
+
+/// Offset of a local wall time (seconds since epoch read as UTC), choosing the
+/// pre-transition offset for repeated/skipped DST wall times (`cli/src/digest.ts:offsetForWall`).
+pub fn offset_for_wall(tz: time.TimeZone, wall_secs: i64) -> i32 {
+    match tz.resolve_local(wall_secs) {
+        .Unique(zi) => zi.offset_secs,
+        .Ambiguous { earlier, .. } => earlier.offset_secs,
+        .Gap { before, .. } => before.offset_secs,
+    }
+}
+
+/// Local calendar day as a `gh` date range with explicit PDT/PST offsets (`cli/src/digest.ts:dayRange`).
+pub fn day_range(tz: time.TimeZone, day: i64) -> str {
+    let iso = llmos_workflows_core.iso_date(day)
+    let start_wall = day * 86400
+    let end_wall = start_wall + 86399
+    let off_start = format_utc_offset(offset_for_wall(tz, start_wall))
+    let off_end = format_utc_offset(offset_for_wall(tz, end_wall))
+    "${iso}T00:00:00${off_start}..${iso}T23:59:59${off_end}"
+}
+
+priv fn parse_digits(s: str, from: u64, len: u64) -> Option<i64> {
+    if from + len > s.len() {
+        return .None
+    }
+    let acc: i64 = 0
+    for i in from..(from + len) {
+        let ch = s.byte(i)
+        if ch < 48 || ch > 57 {
+            return .None
+        }
+        acc = acc * 10 + (ch - 48).to_i64()
+    }
+    .Some(acc)
+}
+
+/// Parse RFC3339 timestamp (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|[+-]HH:MM)`) into UTC unix seconds.
+priv fn parse_rfc3339_unix_secs(ts: str) -> Option<i64> {
+    let n = ts.len()
+    if n < 20 || ts.byte(4) != 45 || ts.byte(7) != 45 || ts.byte(10) != 84
+        || ts.byte(13) != 58 || ts.byte(16) != 58 {
+        return .None
+    }
+    let .Some(yr) = parse_digits(ts, 0, 4) else { return .None }
+    let .Some(mo) = parse_digits(ts, 5, 2) else { return .None }
+    let .Some(dy) = parse_digits(ts, 8, 2) else { return .None }
+    let .Some(hr) = parse_digits(ts, 11, 2) else { return .None }
+    let .Some(mi) = parse_digits(ts, 14, 2) else { return .None }
+    let .Some(se) = parse_digits(ts, 17, 2) else { return .None }
+    if mo < 1 || mo > 12 || dy < 1 || dy > 31 || hr > 23 || mi > 59 || se > 59 {
+        return .None
+    }
+    let pos: u64 = 19
+    if pos < n && ts.byte(pos) == 46 {
+        pos += 1
+        let fstart = pos
+        while pos < n && ts.byte(pos) >= 48 && ts.byte(pos) <= 57 {
+            pos += 1
+        }
+        if pos == fstart {
+            return .None
+        }
+    }
+    let tz_off: i64 = if pos + 1 == n && ts.byte(pos) == 90 {
+        0
+    } else if pos + 6 == n && (ts.byte(pos) == 43 || ts.byte(pos) == 45) && ts.byte(pos + 3) == 58 {
+        let sign: i64 = if ts.byte(pos) == 45 { -1 } else { 1 }
+        let .Some(oh) = parse_digits(ts, pos + 1, 2) else { return .None }
+        let .Some(om) = parse_digits(ts, pos + 4, 2) else { return .None }
+        sign * (oh * 3600 + om * 60)
+    } else {
+        return .None
+    }
+    let day = llmos_workflows_core.days_from_civil(yr, mo, dy)
+    .Some(day * 86400 + hr * 3600 + mi * 60 + se - tz_off)
+}
+
+/// Whether a `gh` timestamp falls on `day` in `tz` (`America/Los_Angeles`).
+pub fn on_day(
+    tz: time.TimeZone,
+    val_opt: Option<llmos_workflows_core.GhValue>,
+    day: i64,
+) -> bool fails { llmos_workflows_core.DigestError } {
+    let .Some(val) = val_opt else {
+        return false
+    }
+    match val {
+        .Null => return false,
+        .Str(units) => {
+            let s = llmos_workflows_core.u16_to_str_lossy(units.view_of())
+            if s.is_empty() {
+                return false
+            }
+            let .Some(unix_secs) = parse_rfc3339_unix_secs(s) else {
+                let q = std.json.encode(s)
+                fail llmos_workflows_core.digest_err("gh returned an unexpected timestamp: $q")
+            }
+            let zi = tz.offset_at(unix_secs)
+            let local_secs = unix_secs + zi.offset_secs.to_i64()
+            let local_day = if local_secs >= 0 {
+                local_secs / 86400
+            } else {
+                (local_secs - 86399) / 86400
+            }
+            local_day == day
+        },
+        _ => fail llmos_workflows_core.digest_err("gh returned an unexpected timestamp"),
+    }
+}
+
+pub layer SystemGhRunner: GhRunner needs { std.sys.Process } {
+    fn run_gh(args: [str]) -> llmos_workflows_core.GhValue fails { llmos_workflows_core.DigestError } {
+        let argv: Vec<str> = Vec.with_capacity(args.len())
+        for a in args {
+            argv.push(a.clone())
+        }
+        let cmd = std.sys.Command {
+            program: "gh",
+            args: argv,
+            cwd: "",
+            env: .None,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: GH_TIMEOUT_NS,
+            raw_win_args: .None,
+        }
+        let res = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.TimedOut {
+                    fail llmos_workflows_core.digest_err("gh failed: timed out after 60 s")
+                }
+                fail llmos_workflows_core.digest_err("gh failed to execute")
+            }
+        }
+        let ok_exit = res.status == std.sys.Exit.Code { code: 0 }
+        if res.timed_out || !ok_exit {
+            let prefix_parts: Vec<str> = []
+            let lim = if args.len() < 3 { args.len() } else { 3 }
+            for i in 0..lim {
+                prefix_parts.push(args[i].clone())
+            }
+            let head = std.text.join(prefix_parts, " ")
+            let detail = if res.timed_out { "timed out after 60 s" } else { res.stderr.trim() }
+            fail llmos_workflows_core.digest_err("gh $head failed: $detail")
+        }
+        llmos_workflows_core.parse_gh_json(res.stdout)?
+    }
+}
+
+priv fn build_opencode_env() -> Vec<str> needs { std.sys.Env } {
+    let entries = std.sys.Env.vars_bytes()
+    let out: Vec<str> = Vec.with_capacity(entries.len() + 1)
+    for e in entries {
+        let k = (try e.key.to_str()).ok() ?? ""
+        let v = (try e.value.to_str()).ok() ?? ""
+        if !k.is_empty() && k != "OPENCODE_CONFIG_CONTENT" {
+            out.push("$k=$v")
+        }
+    }
+    out.push("OPENCODE_CONFIG_CONTENT=${llmos_workflows_core.OPENCODE_CONFIG_JSON}")
+    out
+}
+
+pub layer SystemOpencodeSummarizer(bin: str): DigestSummarizer needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    fn summarize(
+        grouped: [llmos_workflows_core.ProjectBucket],
+        day: i64,
+    ) -> str fails { llmos_workflows_core.DigestError } {
+        let prompt = llmos_workflows_core.summary_prompt(grouped, day)?
+        let tmp_base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let pid = std.sys.Process.pid()
+        let scratch = join2(tmp_base, "llmos-digest-blood-$pid-$day")
+        try {
+            std.sys.Fs.make_dir_all(scratch)?
+        } catch {
+            std.sys.IoError { .. } => fail llmos_workflows_core.digest_err("cannot create digest scratch dir")
+        }
+        defer {
+            let _ = try std.sys.Fs.remove_tree(scratch)
+        }
+        let env_vec = build_opencode_env()
+        let cmd = std.sys.Command {
+            program: bin.clone(),
+            args: [
+                "run",
+                "--standalone",
+                "--agent",
+                llmos_workflows_core.OPENCODE_AGENT,
+                "--format",
+                "json",
+                "--model",
+                llmos_workflows_core.DIGEST_MODEL,
+            ],
+            cwd: scratch.clone(),
+            env: .Some(move env_vec),
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: OPENCODE_TIMEOUT_NS,
+            raw_win_args: .None,
+        }
+        let child = try {
+            std.sys.spawn_stdin(cmd)?
+        } catch {
+            std.sys.IoError { .. } => fail llmos_workflows_core.digest_err("opencode run failed to spawn")
+        }
+        let prompt_bytes = std.bytes.of_str(prompt)
+        let write_ok = try {
+            child.write_all(prompt_bytes.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        child.close_stdin()
+        let _ = write_ok
+        let res = try {
+            child.close()?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.TimedOut {
+                    fail llmos_workflows_core.digest_err("opencode run timed out after 600 s")
+                }
+                fail llmos_workflows_core.digest_err("opencode run failed")
+            }
+        }
+        if res.timed_out {
+            fail llmos_workflows_core.digest_err("opencode run timed out after 600 s")
+        }
+        let ok_exit = res.status == std.sys.Exit.Code { code: 0 }
+        if !ok_exit {
+            let s1 = res.stderr.trim()
+            let s2 = llmos_workflows_core.opencode_error(res.stdout)
+            let reason = if s1.is_empty() {
+                s2
+            } else if s2.is_empty() {
+                s1
+            } else {
+                "$s1; $s2"
+            }
+            let cap = if reason.len() > 500 { reason.floor_char_boundary(500) } else { reason.len() }
+            let sub: view str = reason[0..cap]
+            fail llmos_workflows_core.digest_err("opencode run failed: $sub")
+        }
+        llmos_workflows_core.parse_opencode_output(res.stdout)?
+    }
+}
+
+/// Read `github_owners` from config JSON (`cli/src/digest.ts:githubOwners`).
+pub fn github_owners(config_path: str) -> Vec<str> needs { std.sys.Fs } fails { llmos_workflows_core.DigestError } {
+    let raw = try {
+        std.sys.Fs.read_text(config_path)?
+    } catch {
+        std.sys.IoError { .. } => fail llmos_workflows_core.digest_err(
+            "set \"github_owners\" in $config_path to the GitHub users and organizations whose repositories the digest monitors, such as [\"octocat\"]",
+        )
+        std.Malformed { .. } => fail llmos_workflows_core.digest_err("invalid UTF-8 in $config_path")
+    }
+    let bytes = std.bytes.of_str(raw)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let owners: Vec<str> = try {
+        cur.field("github_owners")?.decode<Vec<str>>()?
+    } catch {
+        std.json.Bad { .. } => fail llmos_workflows_core.digest_err(
+            "set \"github_owners\" in $config_path to the GitHub users and organizations whose repositories the digest monitors, such as [\"octocat\"]",
+        )
+    }
+    let valid = !owners.is_empty()
+    if valid {
+        for o in owners {
+            if o.is_empty() {
+                valid = false
+                break
+            }
+        }
+    }
+    if !valid {
+        fail llmos_workflows_core.digest_err(
+            "set \"github_owners\" in $config_path to the GitHub users and organizations whose repositories the digest monitors, such as [\"octocat\"]",
+        )
+    }
+    owners
+}
+
+priv fn expect_obj_list(
+    move val: llmos_workflows_core.GhValue,
+    what: str,
+) -> Vec<llmos_workflows_core.GhValue> fails { llmos_workflows_core.DigestError } {
+    match move val {
+        .Arr(elems) => {
+            for item in elems {
+                if !(item is .Obj(_)) {
+                    fail llmos_workflows_core.digest_err("gh $what returned a list item that is not an object")
+                }
+            }
+            elems
+        },
+        _ => fail llmos_workflows_core.digest_err("gh $what did not return a JSON list"),
+    }
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch >= 65 && ch <= 90 {
+            b.push_byte(ch + 32)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.to_str() ?? ""
+}
+
+/// Map lowercased repo name -> all `owner/name` across `owners` (`cli/src/digest.ts:listOrgRepos`).
+pub fn list_org_repos(
+    owners: [str],
+) -> Map<str, Vec<str>> needs { GhRunner } fails { llmos_workflows_core.DigestError } {
+    let names: Map<str, Vec<str>> = Map.new()
+    for org in owners {
+        let args: Vec<str> = ["repo", "list", org.clone(), "--limit", "1000", "--json", "nameWithOwner"]
+        let list = expect_obj_list(move GhRunner.run_gh(args.view_of())?, "repo list")?
+        for repo in list {
+            let .Some(full) = llmos_workflows_core.obj_str_field(repo, "nameWithOwner") else {
+                fail llmos_workflows_core.digest_err("gh repo list returned invalid nameWithOwner")
+            }
+            let slash_opt = (try full.find("/")).ok()
+            let .Some(slash) = slash_opt else {
+                fail llmos_workflows_core.digest_err("gh repo list returned \"$full\"")
+            }
+            let short_v: view str = full[(slash + 1)..full.len()]
+            let key = lower_ascii(short_v.to_owned())
+            let existing = if names.get_view(key) is .Some(v) {
+                let copy: Vec<str> = Vec.with_capacity(v.len() + 1)
+                for idx in 0..v.len() {
+                    copy.push(v[idx].clone())
+                }
+                copy
+            } else {
+                []
+            }
+            existing.push(move full)
+            names.insert(move key, move existing)
+        }
+    }
+    names
+}
+
+/// Parse landing-note YAML frontmatter minimally: returns `(status_opt, body)` or `None`
+/// if frontmatter is missing or malformed (e.g. unclosed `[` flow collection like `eta.md`).
+priv fn parse_landing_frontmatter(text: str) -> Option<(Option<str>, str)> {
+    if !text.starts_with("---\n") {
+        return .None
+    }
+    let pos: u64 = 4
+    let n = text.len()
+    let end_opt: Option<u64> = .None
+    let body_start: u64 = 0
+    while pos < n {
+        let ls = pos
+        while pos < n && text.byte(pos) != 10 {
+            pos += 1
+        }
+        let line: view str = text[ls..pos]
+        if pos < n {
+            pos += 1
+        }
+        if line == "---" {
+            end_opt = .Some(ls)
+            body_start = pos
+            break
+        }
+    }
+    let .Some(fm_end) = end_opt else {
+        return .None
+    }
+    let fm: view str = text[4..fm_end]
+    let status: Option<str> = .None
+    // Reject obvious broken YAML lines (unclosed `[` or `{` in flow value)
+    for raw_line in fm.to_owned().lines() {
+        let t = raw_line.trim_view()
+        if t.is_empty() || t.starts_with("#") || t.starts_with("-") {
+            continue
+        }
+        if raw_line.starts_with(" ") || raw_line.starts_with("\t") {
+            continue
+        }
+        let colon_opt = (try t.find(":")).ok()
+        let .Some(colon) = colon_opt else {
+            return .None
+        }
+        let key: view str = t[0..colon]
+        let val_raw: view str = t[(colon + 1)..t.len()]
+        let val = val_raw.trim_view()
+        if val.starts_with("[") && !val.ends_with("]") {
+            return .None
+        }
+        if val.starts_with("{") && !val.ends_with("}") {
+            return .None
+        }
+        if key == "status" {
+            let unq = if val.len() >= 2 && ((val.starts_with("\"") && val.ends_with("\"")) || (val.starts_with("'") && val.ends_with("'"))) {
+                let inner: view str = val[1..(val.len() - 1)]
+                inner.to_owned()
+            } else {
+                val.to_owned()
+            }
+            status = .Some(move unq)
+        }
+    }
+    let body_v: view str = text[body_start..n]
+    .Some((move status, body_v.to_owned()))
+}
+
+priv fn first_h1_title(body: str, fallback: str) -> str {
+    for line in body.lines() {
+        if line.starts_with("# ") {
+            let rest: view str = line[2..line.len()]
+            let trimmed = rest.trim_view()
+            if !trimmed.is_empty() {
+                return trimmed.to_owned()
+            }
+        }
+    }
+    fallback.clone()
+}
+
+priv fn sort_strs_by_codepoint(mut xs: Vec<str>) {
+    let n = xs.len()
+    for i in 1..n {
+        let j = i
+        while j > 0 && llmos_workflows_core.cmp_str_by_codepoint(xs[j - 1], xs[j]) == Ordering.Greater {
+            let tmp = std.mem.replace(mut xs[j - 1], "")
+            let cur = std.mem.replace(mut xs[j], move tmp)
+            let _ = std.mem.replace(mut xs[j - 1], move cur)
+            j -= 1
+        }
+    }
+}
+
+/// Return `(monitored, unseen)` active projects from `projects/<slug>/<slug>.md`.
+pub fn read_projects(
+    root: str,
+    org_repos: Map<str, Vec<str>>,
+) -> (Vec<llmos_workflows_core.Project>, Vec<llmos_workflows_core.Project>) needs { std.sys.Fs } fails { llmos_workflows_core.DigestError } {
+    let monitored: Vec<llmos_workflows_core.Project> = []
+    let unseen: Vec<llmos_workflows_core.Project> = []
+    let projects_dir = join2(root, "projects")
+    let raw_entries = try {
+        std.sys.Fs.list(projects_dir)?
+    } catch {
+        std.sys.IoError { .. } => []
+    }
+    let slugs: Vec<str> = []
+    for e in raw_entries {
+        if e.kind == std.sys.FileKind.Dir {
+            slugs.push(e.name.clone())
+        }
+    }
+    sort_strs_by_codepoint(mut slugs)
+    for slug in slugs {
+        let note_path = join2(projects_dir, "$slug/$slug.md")
+        let exists = try {
+            std.sys.Fs.exists(note_path)?
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !exists {
+            continue
+        }
+        let raw_opt: Option<str> = try {
+            .Some(normalize_newlines(std.sys.Fs.read_text(note_path)?))
+        } catch {
+            std.sys.IoError { .. } => .None
+            std.Malformed { .. } => .None
+        }
+        let .Some(content) = raw_opt else {
+            continue
+        }
+        let .Some((status_opt, body)) = parse_landing_frontmatter(content) else {
+            continue
+        }
+        let is_active = if status_opt is .Some(st) { st == "active" } else { false }
+        if !is_active {
+            continue
+        }
+        let key = lower_ascii(slug)
+        let repos: Vec<str> = if org_repos.get_view(key) is .Some(rv) {
+            let cp: Vec<str> = Vec.with_capacity(rv.len())
+            for idx in 0..rv.len() {
+                cp.push(rv[idx].clone())
+            }
+            cp
+        } else {
+            []
+        }
+        if repos.len() > 1 {
+            let joined = std.text.join(repos, ", ")
+            fail llmos_workflows_core.digest_err("project \"$slug\" matches several repos: $joined")
+        }
+        let title = first_h1_title(body, slug)
+        let proj = llmos_workflows_core.Project { slug: slug.clone(), title, repos }
+        if proj.repos.is_empty() {
+            unseen.push(move proj)
+        } else {
+            monitored.push(move proj)
+        }
+    }
+    if monitored.is_empty() {
+        fail llmos_workflows_core.digest_err("no monitored projects found -- no active project matches a repo")
+    }
+    (monitored, unseen)
+}
+
+priv fn pr_dedup_key(pr: llmos_workflows_core.GhValue) -> str fails { llmos_workflows_core.DigestError } {
+    let repo_s = if llmos_workflows_core.obj_get_view(pr, "repository") is .Some(r) {
+        llmos_workflows_core.obj_str_field(r, "nameWithOwner") ?? ""
+    } else {
+        ""
+    }
+    let num = llmos_workflows_core.obj_field_to_str(pr, "number")?
+    "$repo_s#$num"
+}
+
+priv fn run_gh_search(
+    kind: str,
+    repos: [str],
+    qualifier: str,
+    range: str,
+    fields: str,
+) -> Vec<llmos_workflows_core.GhValue> needs { GhRunner } fails { llmos_workflows_core.DigestError } {
+    let args: Vec<str> = ["search", kind.clone()]
+    for r in repos {
+        args.push("--repo")
+        args.push(r.clone())
+    }
+    args.push(qualifier.clone())
+    args.push(range.clone())
+    args.push("--json")
+    args.push(fields.clone())
+    args.push("--limit")
+    args.push("100")
+    expect_obj_list(move GhRunner.run_gh(args.view_of())?, "search $kind")?
+}
+
+pub fn fetch_activity(
+    tz: time.TimeZone,
+    day: i64,
+    repos: [str],
+) -> llmos_workflows_core.Activity needs { GhRunner } fails { llmos_workflows_core.DigestError } {
+    let range = day_range(tz, day)
+    let pr_fields = "number,title,body,url,repository,state"
+
+    let merged = run_gh_search("prs", repos, "--merged-at", range, pr_fields)?
+    let opened_raw = run_gh_search("prs", repos, "--created", range, pr_fields)?
+    let issues_raw = run_gh_search("issues", repos, "--updated", range, "number,title,body,url,repository,state,createdAt,closedAt")?
+    let commits = run_gh_search("commits", repos, "--author-date", range, "sha,commit,repository,url")?
+
+    let merged_keys: Vec<str> = []
+    for pr in merged {
+        merged_keys.push(pr_dedup_key(pr)?)
+    }
+    let opened: Vec<llmos_workflows_core.GhValue> = []
+    for pr in move opened_raw {
+        let k = pr_dedup_key(pr)?
+        let seen = for mk in merged_keys {
+            if mk == k {
+                break true
+            }
+        } else {
+            false
+        }
+        if !seen {
+            opened.push(move pr)
+        }
+    }
+    let issues_created: Vec<llmos_workflows_core.GhValue> = []
+    let issues_closed: Vec<llmos_workflows_core.GhValue> = []
+    for issue in issues_raw {
+        if on_day(tz, llmos_workflows_core.obj_get_view(issue, "createdAt"), day)? {
+            issues_created.push(llmos_workflows_core.gh_clone(issue))
+        }
+        if on_day(tz, llmos_workflows_core.obj_get_view(issue, "closedAt"), day)? {
+            issues_closed.push(llmos_workflows_core.gh_clone(issue))
+        }
+    }
+    llmos_workflows_core.Activity {
+        merged_prs: merged,
+        opened_prs: opened,
+        issues_created,
+        issues_closed,
+        commits,
+    }
+}
+
+pub fn complete_summary(
+    grouped: [llmos_workflows_core.ProjectBucket],
+    day: i64,
+) -> str needs { DigestSummarizer } fails { llmos_workflows_core.DigestError } {
+    let expected = llmos_workflows_core.expected_references(grouped)?
+    for attempt in 1..=SUMMARY_ATTEMPTS {
+        let prose = DigestSummarizer.summarize(grouped, day)?
+        let res = try llmos_workflows_core.check_completeness(
+            llmos_workflows_core.neutralize(prose),
+            expected.view_of(),
+        )
+        match move res {
+            .Ok(_) => return prose,
+            .Err(e) => {
+                if attempt == SUMMARY_ATTEMPTS {
+                    fail e
+                }
+            },
+        }
+    }
+    fail llmos_workflows_core.digest_err("summary failed")
+}
+
+/// Write `content` to `path` via a sibling temp file + atomic rename, cleaning up on error.
+pub fn atomic_write(path: str, content: str) needs { std.sys.Fs } fails { llmos_workflows_core.DigestError } {
+    let dir = path_dir_local(path)
+    let base = path_base_local(path)
+    let tmp = join2(dir, ".$base.tmp")
+    let bytes = std.bytes.of_str(content)
+    let ok = try {
+        std.sys.Fs.write(tmp, bytes)?
+        std.sys.Fs.rename(tmp, path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            let _ = try std.sys.Fs.remove(tmp)
+            false
+        }
+    }
+    if !ok {
+        fail llmos_workflows_core.digest_err("atomic write failed for $path")
+    }
+}
+
+priv fn path_base_local(p: str) -> str {
+    let i = p.len()
+    while i > 0 {
+        i -= 1
+        if p.byte(i) == 47 {
+            let sub: view str = p[(i + 1)..p.len()]
+            return sub.to_owned()
+        }
+    }
+    p.clone()
+}
+
+priv fn path_dir_local(p: str) -> str {
+    let i = p.len()
+    while i > 0 {
+        i -= 1
+        if p.byte(i) == 47 {
+            if i == 0 {
+                return "/"
+            }
+            let sub: view str = p[0..i]
+            return sub.to_owned()
+        }
+    }
+    "."
+}
+
+/// Mutant mode for `verify.breaks` proofs (production `process_day` always uses `.Real`).
+@derive(std.Eq, Copy)
+pub enum DigestWriteMode {
+    Real,
+    StaleSnapshot,
+    StaleExistingOnly,
+    StaleAbsentOnly,
+}
+
+/// Core `processDay` implementation (`cli/src/digest.ts:processDay`).
+/// Reads the note AGAIN under `NoteLocker` after the model call so concurrent thoughts survive.
+pub fn process_day_with_mode(
+    day: i64,
+    root: str,
+    owners: [str],
+    tz: time.TimeZone,
+    mode: DigestWriteMode,
+) -> str needs { std.sys.Fs, GhRunner, DigestSummarizer, NoteLocker } fails { llmos_workflows_core.DigestError } {
+    let org_repos = list_org_repos(owners)?
+    let (monitored, unseen) = read_projects(root, org_repos)?
+    let repos: Vec<str> = []
+    for p in monitored {
+        for r in p.repos {
+            repos.push(r.clone())
+        }
+    }
+    let activity = fetch_activity(tz, day, repos.view_of())?
+    let grouped = llmos_workflows_core.group_by_project(activity, monitored.view_of())?
+    let iso = llmos_workflows_core.iso_date(day)
+    let daily_dir = join2(root, llmos_workflows_core.DAILY_DIR)
+    let note_path = join2(daily_dir, "$iso.md")
+
+    let note_exists_before = try {
+        std.sys.Fs.exists(note_path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+
+    if grouped.is_empty() {
+        return if note_exists_before {
+            "silent (note untouched)"
+        } else {
+            "silent (no note created)"
+        }
+    }
+
+    let hash = llmos_workflows_core.block_hash(grouped.view_of(), unseen.view_of())
+    let pre_text = if note_exists_before {
+        try {
+            normalize_newlines(std.sys.Fs.read_text(note_path)?)
+        } catch {
+            std.sys.IoError { .. } => fail llmos_workflows_core.digest_err("cannot read $note_path")
+            std.Malformed { .. } => fail llmos_workflows_core.digest_err("invalid UTF-8 in $note_path")
+        }
+    } else {
+        ""
+    }
+    if llmos_workflows_core.existing_hash(pre_text) is .Some(eh) {
+        if eh == hash {
+            return "unchanged (hash match, no model call)"
+        }
+    }
+
+    let prose = complete_summary(grouped.view_of(), day)?
+    let block = llmos_workflows_core.build_block(prose, unseen.view_of(), hash)
+
+    NoteLocker.enter(root)?
+    defer NoteLocker.leave(root)
+
+    let exists_now = if mode == DigestWriteMode.StaleSnapshot || mode == DigestWriteMode.StaleAbsentOnly {
+        !pre_text.is_empty()
+    } else {
+        try {
+            std.sys.Fs.exists(note_path)?
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+
+    if exists_now {
+        let current_text = if mode == DigestWriteMode.StaleSnapshot || mode == DigestWriteMode.StaleExistingOnly {
+            pre_text.clone()
+        } else {
+            try {
+                normalize_newlines(std.sys.Fs.read_text(note_path)?)
+            } catch {
+                std.sys.IoError { .. } => fail llmos_workflows_core.digest_err("cannot read $note_path")
+                std.Malformed { .. } => fail llmos_workflows_core.digest_err("invalid UTF-8 in $note_path")
+            }
+        }
+        let updated = llmos_workflows_core.replace_block(current_text, block)?
+        atomic_write(note_path, updated)?
+        return "updated"
+    }
+
+    try {
+        std.sys.Fs.make_dir_all(daily_dir)?
+    } catch {
+        std.sys.IoError { .. } => fail llmos_workflows_core.digest_err("cannot create $daily_dir")
+    }
+    let tpl = try {
+        expand_daily_template(root, iso)?
+    } catch {
+        TemplateError { message } => fail llmos_workflows_core.digest_err(message)
+    }
+    let created = llmos_workflows_core.replace_block(tpl, block)?
+    atomic_write(note_path, created)?
+    "created"
+}
+
+/// Run the digest pipeline for one day (`cli/src/digest.ts:processDay`).
+pub fn process_day(
+    day: i64,
+    root: str,
+    owners: [str],
+    tz: time.TimeZone,
+) -> str needs { std.sys.Fs, GhRunner, DigestSummarizer, NoteLocker } fails { llmos_workflows_core.DigestError } {
+    process_day_with_mode(day, root, owners, tz, DigestWriteMode.Real)?
+}

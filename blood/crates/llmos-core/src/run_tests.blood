@@ -1,0 +1,168 @@
+namespace llmos_core.run
+
+priv struct RecordedCmd {
+    program: str,
+    timeout_ns: u64,
+}
+
+priv struct MockProcessState {
+    calls: Vec<RecordedCmd>,
+    force_timeout: bool,
+    stdout: str,
+    exit_code: u8,
+}
+
+priv layer MockProcess(state: std.sync.Shared<std.sync.Mutex<MockProcessState>>): std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let (should_timeout, out_text, code) = std.sync.Shared.with_mutex<MockProcessState, (bool, str, u8)>(
+            state,
+            |mut st: MockProcessState| {
+                st.calls.push(RecordedCmd {
+                    program: cmd.program.clone(),
+                    timeout_ns: cmd.timeout_ns,
+                })
+                (st.force_timeout, st.stdout.clone(), st.exit_code)
+            },
+        )
+        if should_timeout {
+            fail std.sys.IoError { kind: std.sys.IoKind.TimedOut, path: cmd.program.clone() }
+        }
+        std.sys.Output {
+            status: std.sys.Exit.Code { code },
+            stdout: out_text,
+            stderr: "",
+        }
+    }
+    fn self_path() -> str fails { std.sys.IoError } {
+        fail std.sys.IoError { kind: std.sys.IoKind.NotFound, path: "" }
+    }
+    fn pid() -> u32 { 42u32 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+test "mocked Process trims timeout to deadline and skips when <= MIN_START_MS" {
+    let st = std.sync.Shared.new_mutex<MockProcessState>(MockProcessState {
+        calls: [],
+        force_timeout: false,
+        stdout: "ok\n",
+        exit_code: 0u8,
+    })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { MockProcess(st), std.sys.Clock.Test, Deadline.Live } {
+        assert remaining_ms().is_none()
+
+        // Unbounded with no deadline passes timeout_ns = 0.
+        let r0 = run("echo", ["hi"], RunOptions { timeout: .Unbounded })?
+        assert r0.exit_code == .Some(0u8)
+        assert r0.stdout == "ok\n"
+        assert !r0.skipped
+        assert !r0.timed_out
+
+        // Arm deadline 300 ms from now; a 60s call is trimmed to 300ms (300_000_000 ns).
+        set_deadline(now_ms() + 300u64)
+        assert remaining_ms() == .Some(300i64)
+        let _r1 = run("git", ["status"], RunOptions { timeout: .Ms { ms: 60_000u64 } })?
+
+        // Advance clock by 250 ms -> remaining is 50 ms == MIN_START_MS -> skipped!
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 250_000_000i64 })
+        assert remaining_ms() == .Some(50i64)
+        let skipped = run("echo", ["never"], RunOptions { timeout: .Ms { ms: 60_000u64 } })?
+        assert skipped.skipped
+        assert !skipped.timed_out
+        assert skipped.exit_code.is_none()
+        assert skipped.stdout == ""
+
+        clear_deadline()
+        assert remaining_ms().is_none()
+    }
+    let recorded: Vec<(str, u64)> = std.sync.Shared.with_mutex<MockProcessState, Vec<(str, u64)>>(
+        st,
+        |mut s: MockProcessState| {
+            let out: Vec<(str, u64)> = []
+            for c in s.calls {
+                out.push((c.program.clone(), c.timeout_ns))
+            }
+            out
+        },
+    )
+    // Only 2 calls should have reached Process; the 3rd was skipped before spawn!
+    assert recorded.len() == 2u64
+    assert recorded[0u64].0 == "echo"
+    assert recorded[0u64].1 == 0u64
+    assert recorded[1u64].0 == "git"
+    assert recorded[1u64].1 == 300_000_000u64
+}
+
+test "mocked Process TimedOut maps to timed_out: true" {
+    let st = std.sync.Shared.new_mutex<MockProcessState>(MockProcessState {
+        calls: [],
+        force_timeout: true,
+        stdout: "",
+        exit_code: 0u8,
+    })
+    defer std.sync.Shared.release_mutex(move st)
+    provide { MockProcess(st), std.sys.Clock.Test, Deadline.None } {
+        let res = run("sleep", ["5"], RunOptions { timeout: .Ms { ms: 200u64 } })?
+        assert res.timed_out
+        assert !res.skipped
+        assert res.exit_code.is_none()
+    }
+}
+
+test "a real call stops at its own timeout limit" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, Deadline.None } {
+        let started: u64 = now_ms()
+        let res = run("sleep", ["5"], RunOptions { timeout: .Ms { ms: 200u64 } })?
+        let elapsed: u64 = now_ms() - started
+        assert res.timed_out
+        assert !res.skipped
+        assert elapsed < 2_000u64
+    }
+}
+
+test "the deadline cuts a real call short and skips calls after it" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, Deadline.Live } {
+        set_deadline(now_ms() + 300u64)
+        let started: u64 = now_ms()
+        let first = run("sleep", ["5"], RunOptions { timeout: .Ms { ms: 60_000u64 } })?
+        assert first.timed_out
+        assert now_ms() - started < 2_000u64
+        if remaining_ms() is .Some(rem) {
+            assert rem <= 50i64
+        } else {
+            assert false
+        }
+
+        let second_start: u64 = now_ms()
+        let skipped = run("echo", ["ran"], RunOptions { timeout: .Ms { ms: 60_000u64 } })?
+        assert skipped.skipped
+        assert !skipped.timed_out
+        assert skipped.stdout == ""
+        assert now_ms() - second_start < 100u64
+    }
+}
+
+test "run, start, and start_detached succeed on real host processes" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, Deadline.Live } {
+        set_deadline(now_ms() + 5_000u64)
+        let res = run("echo", ["ran"], RunOptions { timeout: .Ms { ms: 20_000u64 } })?
+        assert res.exit_code == .Some(0u8)
+        assert res.stdout == "ran\n"
+
+        let child = start("echo", ["streamed"], StartOptions {
+            timeout: .Ms { ms: 5_000u64 },
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Null,
+        })?
+        let out = std.sys.IoChild.close(move child)?
+        assert out.status == std.sys.Exit.Code { code: 0u8 }
+        assert out.stdout == "streamed\n"
+
+        let pid = start_detached("true", [], DetachedOptions {})?
+        assert pid > 0u32
+    }
+}

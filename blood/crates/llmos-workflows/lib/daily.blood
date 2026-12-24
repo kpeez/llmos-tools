@@ -1,0 +1,34 @@
+namespace llmos_workflows;
+
+/// The last `n` daily note vault-relative paths, most recent first (`cli/src/daily.ts:readRecentDailies`).
+pub fn read_recent_daily_paths(root: str, n: u64) -> Vec<str> needs { std.sys.Fs } {
+    let folder = join2(root, llmos_workflows_core.DAILY_DIR)
+    let is_dir = try {
+        let st = std.sys.Fs.stat(folder)?
+        st.kind == std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !is_dir {
+        return []
+    }
+    let entries = try {
+        std.sys.Fs.list(folder)?
+    } catch {
+        std.sys.IoError { .. } => return []
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".md") {
+            names.push(e.name.clone())
+        }
+    }
+    names.sort()
+    names.reverse()
+    let out: Vec<str> = []
+    let take = if n < names.len() { n } else { names.len() }
+    for i in 0..take {
+        out.push("${llmos_workflows_core.DAILY_DIR}/${names[i]}")
+    }
+    out
+}

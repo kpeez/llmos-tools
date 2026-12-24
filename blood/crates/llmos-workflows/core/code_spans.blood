@@ -1,0 +1,109 @@
+namespace llmos_workflows_core;
+
+@derive(std.Eq, std.Show)
+pub struct CodeSpan {
+    pub start: u64,
+    pub end: u64,
+    pub content: str,
+}
+
+/// ASCII punctuation, the characters a backslash escapes (CommonMark).
+priv fn is_escapable(b: u8) -> bool {
+    (b >= 33 && b <= 47) || (b >= 58 && b <= 64) || (b >= 91 && b <= 96) || (b >= 123 && b <= 126)
+}
+
+priv fn run_end(text: str, from: u64) -> u64 {
+    let n = text.len()
+    let end = from
+    while end < n && text.byte(end) == 96 {
+        end += 1
+    }
+    end
+}
+
+priv fn is_blank_line_at(text: str, at: u64) -> bool {
+    let n = text.len()
+    if at >= n || text.byte(at) != 10 {
+        return false
+    }
+    let i = at + 1
+    while i < n && (text.byte(i) == 32 || text.byte(i) == 9) {
+        i += 1
+    }
+    i < n && text.byte(i) == 10
+}
+
+priv fn close_end(text: str, from: u64, length: u64) -> Option<u64> {
+    let n = text.len()
+    let i = from
+    while i < n {
+        let b = text.byte(i)
+        if b == 10 {
+            if is_blank_line_at(text, i) {
+                return .None
+            }
+            i += 1
+        } else if b == 96 {
+            let end = run_end(text, i)
+            if end - i == length {
+                return .Some(end)
+            }
+            i = end
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+/// CommonMark inline code spans of `text`, left to right (`cli/src/code-spans.ts`).
+pub fn code_spans(text: str) -> Vec<CodeSpan> {
+    let spans: Vec<CodeSpan> = []
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == 92 && i + 1 < n && is_escapable(text.byte(i + 1)) {
+            i += 2
+        } else if b == 96 {
+            let open = run_end(text, i)
+            let length = open - i
+            if close_end(text, open, length) is .Some(end) {
+                let inner: view str = text[open..end - length]
+                spans.push(CodeSpan { start: i, end, content: inner.to_owned() })
+                i = end
+            } else {
+                i = open
+            }
+        } else {
+            i += 1
+        }
+    }
+    spans
+}
+
+/// `text` with every inline code span blanked to spaces; line breaks and offsets are kept.
+pub fn blank_code_spans(text: str) -> str {
+    let spans = code_spans(text)
+    if spans.is_empty() {
+        return text.clone()
+    }
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    let copied: u64 = 0
+    for sp in spans {
+        let pre: view str = text[copied..sp.start]
+        b.push_str(pre)
+        for k in sp.start..sp.end {
+            let ch = text.byte(k)
+            if ch == 10 {
+                b.push_byte(10)
+            } else {
+                b.push_byte(32)
+            }
+        }
+        copied = sp.end
+    }
+    let tail: view str = text[copied..text.len()]
+    b.push_str(tail)
+    b.to_str() ?? ""
+}

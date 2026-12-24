@@ -1,0 +1,283 @@
+namespace llmos_workflows;
+
+priv struct MockObsState {
+    mode: u64,
+    links_on: bool,
+    count: u64,
+    dirty: u64,
+    root: str,
+}
+
+priv fn make_mock_obs(mode: u64, links_on: bool, root: str) -> MockObsState {
+    MockObsState { mode, links_on, count: 0, dirty: 0, root: root.clone() }
+}
+
+priv service MockObsCtrl {
+    fn call(argv: [str]) -> ObsidianOutput fails { ObsidianError };
+    fn mark_dirty();
+    fn call_count() -> u64;
+    fn dirty_count() -> u64;
+}
+
+priv layer MockObsStore(st: std.sync.Shared<std.sync.Mutex<MockObsState>>): MockObsCtrl needs { std.sys.Fs } {
+    fn call(argv: [str]) -> ObsidianOutput fails { ObsidianError } {
+        let mode: u64 = 0
+        let links_on = true
+        let root = ""
+        std.sync.Shared.with_mutex<MockObsState, ()>(st) { mut m =>
+            m.count += 1
+            mode = m.mode
+            links_on = m.links_on
+            root = m.root.clone()
+        }
+        if mode == 1 {
+            return ObsidianOutput {
+                exit_code: 1,
+                stdout: "",
+                stderr: "The CLI is unable to find Obsidian. Please make sure Obsidian is running and try again.\n",
+            }
+        }
+        if argv.len() >= 2 && argv[1] == "eval" {
+            if argv.len() >= 3 && argv[2].contains("setConfig") {
+                if mode == 2 {
+                    std.sync.Shared.with_mutex<MockObsState, ()>(st) { mut m =>
+                        m.links_on = true
+                    }
+                }
+                return ObsidianOutput { exit_code: 0, stdout: "=> undefined\n", stderr: "" }
+            }
+            let val = if links_on { "=> true\n" } else { "=> false\n" }
+            return ObsidianOutput { exit_code: 0, stdout: val, stderr: "" }
+        }
+        if mode == 4 {
+            return ObsidianOutput { exit_code: 0, stdout: "Error: target folder locked\n", stderr: "" }
+        }
+        if mode == 5 {
+            return ObsidianOutput { exit_code: 0, stdout: "", stderr: "" }
+        }
+        let from_rel = ""
+        let to_rel = ""
+        for a in argv {
+            if a.starts_with("path=") {
+                let s: view str = a[5..a.len()]
+                from_rel = s.to_owned()
+            } else if a.starts_with("to=") {
+                let s: view str = a[3..a.len()]
+                to_rel = s.to_owned()
+            }
+        }
+        let dest_rel = if to_rel.ends_with("/") {
+            "${trim_slashes(to_rel)}/alpha.md"
+        } else {
+            to_rel.clone()
+        }
+        let src = join2(root, from_rel)
+        let dst = join2(root, dest_rel)
+        let dst_dir = join2(root, "archive")
+        let _ = try std.sys.Fs.make_dir_all(dst_dir)
+        let _ = try std.sys.Fs.rename(src, dst)
+        if mode == 6 {
+            return ObsidianOutput {
+                exit_code: EXIT_TIMEOUT,
+                stdout: "",
+                stderr: "obsidian-cli timed out after 30 s",
+            }
+        }
+        ObsidianOutput { exit_code: 0, stdout: "Moved\n", stderr: "" }
+    }
+
+    fn mark_dirty() {
+        std.sync.Shared.with_mutex<MockObsState, ()>(st) { mut m =>
+            m.dirty += 1
+        }
+    }
+
+    fn call_count() -> u64 {
+        let n: u64 = 0
+        std.sync.Shared.with_mutex<MockObsState, ()>(st) { mut m =>
+            n = m.count
+        }
+        n
+    }
+
+    fn dirty_count() -> u64 {
+        let n: u64 = 0
+        std.sync.Shared.with_mutex<MockObsState, ()>(st) { mut m =>
+            n = m.dirty
+        }
+        n
+    }
+}
+
+priv layer MockObsRunner: ObsidianRunner needs { MockObsCtrl } {
+    fn run(argv: [str]) -> ObsidianOutput fails { ObsidianError } {
+        MockObsCtrl.call(argv)?
+    }
+}
+
+priv layer MockDirty: DirtyMarker needs { MockObsCtrl } {
+    fn mark_dirty(_root: str) {
+        MockObsCtrl.mark_dirty()
+    }
+}
+
+priv fn seed_note(root: str, rel: str, content: str) needs { std.sys.Fs } {
+    let full = join2(root, rel)
+    let slash_opt = (try full.rfind("/")).ok()
+    if slash_opt is .Some(at) {
+        if at > 0 {
+            let dir: view str = full[0..at]
+            let _ = try std.sys.Fs.make_dir_all(dir.to_owned())
+        }
+    }
+    let _ = try std.sys.Fs.write(full, std.bytes.of_str(content))
+}
+
+test "template file loading respects .obsidian/templates.json and daily-notes.json" {
+    provide { std.sys.MemFs } {
+        seed_note("/vault", ".obsidian/templates.json", "{\"folder\": \"tpl/\", \"dateFormat\": \"DD/MM/YY\", \"timeFormat\": \"HH:mm:ss\"}")
+        seed_note("/vault", ".obsidian/daily-notes.json", "{\"template\": \"tpl/day\"}")
+        seed_note("/vault", "tpl/day.md", "# {{title}} ({{date}} {{time}})\n")
+
+        let got = expand_daily_template("/vault", "2026-03-05")?
+        assert got == "# 2026-03-05 (05/03/26 00:00:00)\n"
+
+        seed_note("/vault", ".obsidian/templates.json", "{not json")
+        assert (try expand_daily_template("/vault", "2026-03-05")).is_err()
+    }
+}
+
+test "obsidian move_note covers not-running exit 3, autoUpdateLinks, errors, folder, and timeout recovery" {
+    assert EXIT_OBSIDIAN_NOT_RUNNING == 3
+    {
+        let st = std.sync.Shared.new_mutex<MockObsState>(make_mock_obs(1, true, "/vault"))
+        defer std.sync.Shared.release_mutex(move st)
+        provide { std.sys.MemFs, MockObsStore(st), MockObsRunner, MockDirty } {
+            seed_note("/vault", "notes/alpha.md", "# Alpha\n")
+            let r = try move_note("/vault", "notes/alpha.md", "archive/alpha.md")
+            assert r is .Err(.NotRunning(_))
+            assert std.sys.Fs.exists("/vault/notes/alpha.md")?
+        }
+    }
+    {
+        let st = std.sync.Shared.new_mutex<MockObsState>(make_mock_obs(2, false, "/vault"))
+        defer std.sync.Shared.release_mutex(move st)
+        provide { std.sys.MemFs, MockObsStore(st), MockObsRunner, MockDirty } {
+            seed_note("/vault", "notes/alpha.md", "# Alpha\n")
+            let moved = move_note("/vault", "notes/alpha.md", "archive/alpha.md")?
+            assert moved.status == MoveStatus.Moved
+            assert moved.to == "archive/alpha.md"
+            assert MockObsCtrl.call_count() == 4
+            assert MockObsCtrl.dirty_count() == 1
+            assert !std.sys.Fs.exists("/vault/notes/alpha.md")?
+            assert std.sys.Fs.exists("/vault/archive/alpha.md")?
+        }
+    }
+    {
+        let st = std.sync.Shared.new_mutex<MockObsState>(make_mock_obs(3, false, "/vault"))
+        defer std.sync.Shared.release_mutex(move st)
+        provide { std.sys.MemFs, MockObsStore(st), MockObsRunner, MockDirty } {
+            seed_note("/vault", "notes/alpha.md", "# Alpha\n")
+            let r = try move_note("/vault", "notes/alpha.md", "archive/alpha.md")
+            assert r is .Err(.CliError(_))
+            assert MockObsCtrl.call_count() == 3
+            assert std.sys.Fs.exists("/vault/notes/alpha.md")?
+        }
+    }
+    {
+        let st = std.sync.Shared.new_mutex<MockObsState>(make_mock_obs(4, true, "/vault"))
+        defer std.sync.Shared.release_mutex(move st)
+        provide { std.sys.MemFs, MockObsStore(st), MockObsRunner, MockDirty } {
+            seed_note("/vault", "notes/alpha.md", "# Alpha\n")
+            assert (try move_note("/vault", "notes/alpha.md", "archive/alpha.md")) is .Err(.CliError(_))
+        }
+    }
+    {
+        let st = std.sync.Shared.new_mutex<MockObsState>(make_mock_obs(5, true, "/vault"))
+        defer std.sync.Shared.release_mutex(move st)
+        provide { std.sys.MemFs, MockObsStore(st), MockObsRunner, MockDirty } {
+            seed_note("/vault", "notes/alpha.md", "# Alpha\n")
+            assert (try move_note("/vault", "notes/alpha.md", "archive/alpha.md")) is .Err(.CliError(_))
+        }
+    }
+    {
+        let st = std.sync.Shared.new_mutex<MockObsState>(make_mock_obs(0, true, "/vault"))
+        defer std.sync.Shared.release_mutex(move st)
+        provide { std.sys.MemFs, MockObsStore(st), MockObsRunner, MockDirty } {
+            seed_note("/vault", "notes/alpha.md", "# Alpha\n")
+            seed_note("/vault", "archive/taken.md", "# Taken\n")
+            assert (try move_note("/vault", "notes/alpha.md", "archive/taken.md")) is .Err(.CliError(_))
+            assert MockObsCtrl.call_count() == 0
+            let into = move_note("/vault", "notes/alpha.md", "archive/")?
+            assert into.to == "archive/alpha.md"
+            assert into.status == MoveStatus.Moved
+        }
+    }
+    {
+        let st = std.sync.Shared.new_mutex<MockObsState>(make_mock_obs(6, true, "/vault"))
+        defer std.sync.Shared.release_mutex(move st)
+        provide { std.sys.MemFs, MockObsStore(st), MockObsRunner, MockDirty } {
+            seed_note("/vault", "notes/alpha.md", "# Alpha\n")
+            let timed = move_note("/vault", "notes/alpha.md", "archive/alpha.md")?
+            assert timed.status == MoveStatus.TimedOutMoved
+            assert timed.to == "archive/alpha.md"
+            assert MockObsCtrl.dirty_count() == 1
+        }
+    }
+}
+
+test "read_recent_daily_paths sorts newest first" {
+    provide { std.sys.MemFs } {
+        seed_note("/vault", "daily/2026-07-15.md", "a\n")
+        seed_note("/vault", "daily/2026-07-17.md", "b\n")
+        seed_note("/vault", "daily/2026-07-16.md", "c\n")
+        let got = read_recent_daily_paths("/vault", 2)
+        assert got == ["daily/2026-07-17.md", "daily/2026-07-16.md"]
+    }
+}
+
+test "digest America/Los_Angeles DST day_range and on_day boundaries" {
+    provide { std.sys.SystemFs } {
+        let tz = load_la_tz()?
+        let spring = llmos_workflows_core.parse_day("2026-03-08") ?? 0
+        let fall = llmos_workflows_core.parse_day("2026-11-01") ?? 0
+        let summer = llmos_workflows_core.parse_day("2026-07-16") ?? 0
+
+        assert day_range(tz, spring) == "2026-03-08T00:00:00-08:00..2026-03-08T23:59:59-07:00"
+        assert day_range(tz, fall) == "2026-11-01T00:00:00-07:00..2026-11-01T23:59:59-08:00"
+        assert day_range(tz, summer) == "2026-07-16T00:00:00-07:00..2026-07-16T23:59:59-07:00"
+
+        let s1 = llmos_workflows_core.GhValue.Str(llmos_workflows_core.str_to_u16("2026-03-08T07:59:59Z"))
+        let s2 = llmos_workflows_core.GhValue.Str(llmos_workflows_core.str_to_u16("2026-03-08T08:00:00Z"))
+        let s3 = llmos_workflows_core.GhValue.Str(llmos_workflows_core.str_to_u16("2026-03-09T06:59:59Z"))
+        let s4 = llmos_workflows_core.GhValue.Str(llmos_workflows_core.str_to_u16("2026-03-09T07:00:00Z"))
+        assert !on_day(tz, .Some(s1), spring)?
+        assert on_day(tz, .Some(s2), spring)?
+        assert on_day(tz, .Some(s3), spring)?
+        assert !on_day(tz, .Some(s4), spring)?
+
+        let f1 = llmos_workflows_core.GhValue.Str(llmos_workflows_core.str_to_u16("2026-11-01T06:59:59Z"))
+        let f2 = llmos_workflows_core.GhValue.Str(llmos_workflows_core.str_to_u16("2026-11-01T07:00:00Z"))
+        let f3 = llmos_workflows_core.GhValue.Str(llmos_workflows_core.str_to_u16("2026-11-02T07:59:59Z"))
+        let f4 = llmos_workflows_core.GhValue.Str(llmos_workflows_core.str_to_u16("2026-11-02T08:00:00Z"))
+        assert !on_day(tz, .Some(f1), fall)?
+        assert on_day(tz, .Some(f2), fall)?
+        assert on_day(tz, .Some(f3), fall)?
+        assert !on_day(tz, .Some(f4), fall)?
+    }
+}
+
+test "parse_opencode_output enforces tool-less single final text event" {
+    let ok = "{\"type\":\"step_start\"}\n{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\"  ### Alpha  \"}}\n{\"type\":\"step_finish\"}\n"
+    assert llmos_workflows_core.parse_opencode_output(ok)? == "### Alpha"
+
+    let tool = "{\"type\":\"tool_use\",\"part\":{\"tool\":\"bash\"}}\n{\"type\":\"text\",\"part\":{\"type\":\"text\",\"text\":\"ok\"}}\n"
+    assert (try llmos_workflows_core.parse_opencode_output(tool)).is_err()
+    assert (try llmos_workflows_core.parse_opencode_output("")).is_err()
+    assert (try llmos_workflows_core.parse_opencode_output("not json\n")).is_err()
+
+    let err_v2 = "{\"type\":\"error\",\"error\":{\"type\":\"unknown\",\"message\":\"Agent not found: \\\"llmos-digest\\\"\"}}"
+    assert llmos_workflows_core.opencode_error(err_v2) == "Agent not found: \"llmos-digest\""
+    let err_data = "{\"type\":\"error\",\"error\":{\"data\":{\"message\":\"rate limited\"}}}"
+    assert llmos_workflows_core.opencode_error(err_data) == "rate limited"
+}

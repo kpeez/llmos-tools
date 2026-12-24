@@ -1,0 +1,466 @@
+namespace llmos_workflows;
+
+pub const OBSIDIAN_TIMEOUT_NS: u64 = 30000000000
+pub const EXIT_TIMEOUT: u8 = 124
+pub const EXIT_OBSIDIAN_NOT_RUNNING: u8 = 3
+
+pub const LINK_SETTING_GET: str = "app.vault.getConfig('alwaysUpdateLinks')"
+pub const LINK_SETTING_SET: str = "app.vault.setConfig('alwaysUpdateLinks', true)"
+
+@derive(std.Eq, std.Show)
+pub struct ObsidianOutput {
+    pub exit_code: u8,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+@derive(std.Eq, std.Show)
+pub enum ObsidianError {
+    NotRunning(str),
+    CliError(str),
+}
+
+@derive(std.Eq, std.Show, Copy)
+pub enum MoveStatus {
+    Moved,
+    TimedOutMoved,
+}
+
+@derive(std.Eq, std.Show)
+pub struct MoveResult {
+    pub from: str,
+    pub to: str,
+    pub status: MoveStatus,
+    pub output: str,
+}
+
+/// Mockable service for invoking `obsidian-cli` (`cli/src/obsidian.ts:ObsidianRunner`).
+pub service ObsidianRunner {
+    fn run(argv: [str]) -> ObsidianOutput fails { ObsidianError };
+}
+
+/// Hook for marking a vault dirty after mutating calls (`cli/src/dirty.ts:markDirty`).
+pub service DirtyMarker {
+    fn mark_dirty(root: str);
+}
+
+pub layer NoopDirtyMarker: DirtyMarker {
+    fn mark_dirty(_root: str) {}
+}
+
+pub layer SystemObsidianRunner: ObsidianRunner needs { std.sys.Process } {
+    fn run(argv: [str]) -> ObsidianOutput fails { ObsidianError } {
+        let args: Vec<str> = Vec.with_capacity(argv.len())
+        for a in argv {
+            args.push(a.clone())
+        }
+        let cmd = std.sys.Command {
+            program: "obsidian-cli",
+            args,
+            cwd: "",
+            env: .None,
+            stdout: std.sys.Stream.Capture,
+            stderr: std.sys.Stream.Capture,
+            timeout_ns: OBSIDIAN_TIMEOUT_NS,
+            raw_win_args: .None,
+        }
+        let res = try {
+            std.sys.Process.run_status(cmd)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.NotFound {
+                    fail ObsidianError.NotRunning(
+                        "obsidian-cli is not on PATH -- is Obsidian installed and running?",
+                    )
+                }
+                if kind == std.sys.IoKind.TimedOut {
+                    return ObsidianOutput {
+                        exit_code: EXIT_TIMEOUT,
+                        stdout: "",
+                        stderr: "obsidian-cli timed out after 30 s",
+                    }
+                }
+                fail ObsidianError.CliError("obsidian-cli failed to spawn")
+            }
+        }
+        if res.timed_out {
+            return ObsidianOutput {
+                exit_code: EXIT_TIMEOUT,
+                stdout: "",
+                stderr: "obsidian-cli timed out after 30 s",
+            }
+        }
+        let code: u8 = match res.status {
+            .Code { code } => code,
+            .Signal { .. } => 1,
+            .Unknown => 1,
+        }
+        ObsidianOutput { exit_code: code, stdout: res.stdout, stderr: res.stderr }
+    }
+}
+
+priv fn path_base(p: str) -> str {
+    let end = p.len()
+    while end > 1 && p.byte(end - 1) == 47 {
+        end -= 1
+    }
+    let i = end
+    while i > 0 {
+        i -= 1
+        if p.byte(i) == 47 {
+            let sub: view str = p[(i + 1)..end]
+            return sub.to_owned()
+        }
+    }
+    let sub: view str = p[0..end]
+    sub.to_owned()
+}
+
+priv fn path_dir(p: str) -> str {
+    let end = p.len()
+    while end > 1 && p.byte(end - 1) == 47 {
+        end -= 1
+    }
+    let i = end
+    while i > 0 {
+        i -= 1
+        if p.byte(i) == 47 {
+            if i == 0 {
+                return "/"
+            }
+            let sub: view str = p[0..i]
+            return sub.to_owned()
+        }
+    }
+    "."
+}
+
+priv fn normalize_posix_rel(p: str) -> str {
+    let parts: Vec<str> = []
+    for seg in p.split("/") {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if !parts.is_empty() {
+                parts.truncate(parts.len() - 1)
+            }
+            continue
+        }
+        parts.push(seg.clone())
+    }
+    std.text.join(parts, "/")
+}
+
+priv fn ascii_lower_s(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let ch = s.byte(i)
+        if ch >= 65 && ch <= 90 {
+            b.push_byte(ch + 32)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn combined_output(r: ObsidianOutput) -> str {
+    let a = r.stdout.trim()
+    let b = r.stderr.trim()
+    if a.is_empty() {
+        b
+    } else if b.is_empty() {
+        a
+    } else {
+        "$a\n$b"
+    }
+}
+
+priv fn is_not_running(output: str) -> bool {
+    let lower = ascii_lower_s(output)
+    lower.contains("unable to find obsidian")
+        || lower.contains("not running")
+        || lower.contains("connection refused")
+        || lower.contains("econnrefused")
+        || lower.contains("could not connect")
+        || lower.contains("unable to connect")
+        || lower.contains("no vault is open")
+}
+
+priv fn has_cli_error_line(output: str) -> bool {
+    for line in output.lines() {
+        if line.starts_with("Error:") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_true_result(output: str) -> bool {
+    let t = output.trim_view()
+    if t == "true" {
+        return true
+    }
+    if t.starts_with("=>") {
+        let rest: view str = t[2..t.len()]
+        return rest.trim_view() == "true"
+    }
+    false
+}
+
+/// Exact filename existence check, safe for case-only renames on case-insensitive filesystems.
+priv fn exact_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        return false
+    }
+    let dir = path_dir(path)
+    let base = path_base(path)
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        std.sys.IoError { .. } => return false
+    }
+    for e in entries {
+        if e.name == base {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_dir_fs(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.kind == std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Evaluate one JavaScript expression in the running Obsidian app (`cli/src/obsidian.ts:evalObsidian`).
+pub fn eval_obsidian(root: str, code: str) -> str needs { ObsidianRunner } fails { ObsidianError } {
+    let argv: Vec<str> = [
+        "vault=${path_base(root)}",
+        "eval",
+        "code=$code",
+    ]
+    let res = ObsidianRunner.run(argv.view_of())?
+    let output = combined_output(res)
+    if is_not_running(output) {
+        fail ObsidianError.NotRunning("obsidian-cli could not reach a running Obsidian app: $output")
+    }
+    if res.exit_code != 0 || has_cli_error_line(output) {
+        let detail = if output.is_empty() { "exit ${res.exit_code}" } else { output }
+        fail ObsidianError.CliError("obsidian-cli eval failed: $detail")
+    }
+    res.stdout.trim()
+}
+
+/// Confirm `alwaysUpdateLinks` is enabled before a move (`cli/src/obsidian.ts:ensureAutoUpdateLinks`).
+pub fn ensure_auto_update_links(root: str) needs { ObsidianRunner } fails { ObsidianError } {
+    let current = eval_obsidian(root, LINK_SETTING_GET)?
+    if is_true_result(current) {
+        return
+    }
+    let _ = eval_obsidian(root, LINK_SETTING_SET)?
+    let verified = eval_obsidian(root, LINK_SETTING_GET)?
+    if !is_true_result(verified) {
+        let quoted = std.json.encode(verified)
+        fail ObsidianError.CliError(
+            "obsidian-cli could not confirm alwaysUpdateLinks is enabled (got $quoted); note was not moved",
+        )
+    }
+}
+
+priv struct CandidateDest {
+    relative: str,
+    real: str,
+}
+
+priv fn check_rel_safe(rel: str) fails { ObsidianError } {
+    if rel.is_empty() || rel.starts_with("/") {
+        fail ObsidianError.CliError("refusing invalid vault path: $rel")
+    }
+    for seg in rel.split("/") {
+        if seg == ".." || seg.starts_with(".") {
+            fail ObsidianError.CliError("refusing unsafe vault path: $rel")
+        }
+    }
+}
+
+priv fn move_candidates(
+    root: str,
+    from_path: str,
+    to: str,
+) -> Vec<CandidateDest> needs { std.sys.Fs } fails { ObsidianError } {
+    let raw_rel = trim_slashes(to)
+    if !raw_rel.is_empty() {
+        check_rel_safe(raw_rel)?
+    }
+    let raw_dest = join2(root, raw_rel)
+    if to.ends_with("/") || is_dir_fs(raw_dest) {
+        let rel = normalize_posix_rel("$raw_rel/${path_base(from_path)}")
+        check_rel_safe(rel)?
+        return [CandidateDest { relative: rel.clone(), real: join2(root, rel) }]
+    }
+    if to.ends_with(".md") {
+        let rel = normalize_posix_rel(to)
+        check_rel_safe(rel)?
+        return [CandidateDest { relative: rel.clone(), real: join2(root, rel) }]
+    }
+    let as_file = normalize_posix_rel("$to.md")
+    let as_folder = normalize_posix_rel("$to/${path_base(from_path)}")
+    check_rel_safe(as_file)?
+    check_rel_safe(as_folder)?
+    [
+        CandidateDest { relative: as_file.clone(), real: join2(root, as_file) },
+        CandidateDest { relative: as_folder.clone(), real: join2(root, as_folder) },
+    ]
+}
+
+/// Move or rename a note through `obsidian-cli` with pre-check and disk verification
+/// (`cli/src/obsidian.ts:moveNote`).
+pub fn move_note(
+    root: str,
+    from_path: str,
+    to: str,
+) -> MoveResult needs { std.sys.Fs, ObsidianRunner, DirtyMarker } fails { ObsidianError } {
+    check_rel_safe(from_path)?
+    let source_real = join2(root, from_path)
+    if !exact_file_exists(source_real) {
+        fail ObsidianError.CliError("source note does not exist: $from_path")
+    }
+    let candidates = move_candidates(root, from_path, to)?
+    let expected_label = if !candidates.is_empty() { candidates[0].relative.clone() } else { to.clone() }
+    for c in candidates {
+        if c.real == source_real {
+            fail ObsidianError.CliError("source and destination are the same note: $from_path")
+        }
+        if exact_file_exists(c.real) {
+            fail ObsidianError.CliError("destination already exists: ${c.relative}")
+        }
+    }
+
+    ensure_auto_update_links(root)?
+
+    let argv: Vec<str> = [
+        "vault=${path_base(root)}",
+        "move",
+        "path=$from_path",
+        "to=$to",
+    ]
+    let res = ObsidianRunner.run(argv.view_of())?
+    let output = combined_output(res)
+    let source_present = exact_file_exists(source_real)
+    let landed_rel: Option<str> = for c in candidates {
+        if exact_file_exists(c.real) {
+            break .Some(c.relative.clone())
+        }
+    } else {
+        .None
+    }
+
+    if res.exit_code == EXIT_TIMEOUT {
+        if !source_present {
+            if landed_rel is .Some(dest_rel) {
+                DirtyMarker.mark_dirty(root)
+                return MoveResult {
+                    from: from_path.clone(),
+                    to: move dest_rel,
+                    status: MoveStatus.TimedOutMoved,
+                    output: res.stdout,
+                }
+            }
+        }
+        if source_present {
+            fail ObsidianError.CliError(
+                "obsidian-cli move timed out; '$from_path' is still in place (Obsidian may still run it): $output",
+            )
+        }
+        fail ObsidianError.CliError(
+            "obsidian-cli move timed out; '$from_path' is gone and '$expected_label' was not found: $output",
+        )
+    }
+
+    if source_present && is_not_running(output) {
+        fail ObsidianError.NotRunning("obsidian-cli could not reach a running Obsidian app: $output")
+    }
+
+    if res.exit_code != 0 || has_cli_error_line(output) {
+        if source_present {
+            let detail = if output.is_empty() { "exit ${res.exit_code}" } else { output }
+            fail ObsidianError.CliError(
+                "obsidian-cli move failed ('$from_path' is still in place): $detail",
+            )
+        }
+        if landed_rel is .Some(dest_rel) {
+            DirtyMarker.mark_dirty(root)
+            fail ObsidianError.CliError(
+                "obsidian-cli move reported an error even though '$from_path' moved to '$dest_rel': $output",
+            )
+        }
+        let detail = if output.is_empty() { "exit ${res.exit_code}" } else { output }
+        fail ObsidianError.CliError(
+            "obsidian-cli move failed and '$from_path' is no longer at its original path: $detail",
+        )
+    }
+
+    if !source_present {
+        if landed_rel is .Some(dest_rel) {
+            DirtyMarker.mark_dirty(root)
+            return MoveResult {
+                from: from_path.clone(),
+                to: move dest_rel,
+                status: MoveStatus.Moved,
+                output: res.stdout,
+            }
+        }
+        fail ObsidianError.CliError(
+            "obsidian-cli move exited 0 and removed '$from_path', but '$expected_label' was not found",
+        )
+    }
+    if landed_rel is .Some(dest_rel) {
+        fail ObsidianError.CliError(
+            "obsidian-cli move left both '$from_path' and '$dest_rel' on disk",
+        )
+    }
+    let suffix = if output.is_empty() { "" } else { ": $output" }
+    fail ObsidianError.CliError(
+        "obsidian-cli move exited 0 but '$from_path' is still in place and '$expected_label' was not created$suffix",
+    )
+}
+
+/// Run one obsidian-cli verb on a vault-relative `path` (`cli/src/obsidian.ts:runObsidian`).
+pub fn run_obsidian(
+    root: str,
+    verb: str,
+    path: str,
+    params: [(str, str)],
+) -> str needs { ObsidianRunner, DirtyMarker } fails { ObsidianError } {
+    let argv: Vec<str> = [
+        "vault=${path_base(root)}",
+        verb.clone(),
+        "path=$path",
+    ]
+    for kv in params {
+        let (k, v) = kv
+        argv.push("$k=$v")
+    }
+    let res = ObsidianRunner.run(argv.view_of())?
+    let output = combined_output(res)
+    if is_not_running(output) {
+        fail ObsidianError.NotRunning("obsidian-cli could not reach a running Obsidian app: $output")
+    }
+    if res.exit_code != 0 || has_cli_error_line(output) {
+        let detail = if output.is_empty() { "exit ${res.exit_code}" } else { output }
+        fail ObsidianError.CliError("obsidian-cli $verb failed: $detail")
+    }
+    DirtyMarker.mark_dirty(root)
+    res.stdout
+}

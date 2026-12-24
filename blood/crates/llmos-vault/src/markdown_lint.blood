@@ -1,0 +1,752 @@
+namespace llmos_vault
+
+// ============================================================================
+// Obsidian Markdown Defect Linter (`cli/src/markdown-lint.ts`)
+// Five rules: table-column-count (MD056), empty-link (MD042), reversed-link (MD011),
+// table-wikilink-pipe, and hard-wrapped-paragraph.
+// ============================================================================
+
+@derive(Eq, Show)
+pub struct MarkdownFinding {
+    pub code: str
+    pub line: u64
+    pub message: str
+}
+
+priv fn leading_spaces_expanded(line: str) -> u64 {
+    let col: u64 = 0
+    for i in 0..line.len() {
+        let c = line.byte(i)
+        if c == ' ' { col += 1 }
+        else if c == '\t' { col += 4 - (col % 4) }
+        else { break }
+    }
+    col
+}
+
+priv fn is_fence_open_at_indent(line: str, max_indent: u64) -> Option<(u8, u64)> {
+    let n = line.len()
+    let i: u64 = 0
+    let col: u64 = 0
+    while i < n && col <= max_indent {
+        let c = line.byte(i)
+        if c == ' ' { col += 1; i += 1 }
+        else if c == '\t' { col += 4 - (col % 4); i += 1 }
+        else { break }
+    }
+    if col > max_indent || i >= n {
+        return .None
+    }
+    let ch = line.byte(i)
+    if ch != '`' && ch != '~' {
+        return .None
+    }
+    let start = i
+    while i < n && line.byte(i) == ch {
+        i += 1
+    }
+    let len = i - start
+    if len < 3 {
+        return .None
+    }
+    if ch == '`' {
+        for j in i..n {
+            if line.byte(j) == '`' {
+                return .None
+            }
+        }
+    }
+    .Some((ch, len))
+}
+
+priv fn is_fence_open(line: str) -> Option<(u8, u64)> {
+    is_fence_open_at_indent(line, 3)
+}
+
+priv fn is_fence_close_any_indent(line: str, marker: u8, min_len: u64) -> bool {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+        i += 1
+    }
+    let start = i
+    while i < n && line.byte(i) == marker {
+        i += 1
+    }
+    if i - start < min_len {
+        return false
+    }
+    while i < n {
+        let c = line.byte(i)
+        if c != ' ' && c != '\t' && c != '\r' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_fence_close(line: str, marker: u8, min_len: u64) -> bool {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && i < 3 && line.byte(i) == ' ' {
+        i += 1
+    }
+    let start = i
+    while i < n && line.byte(i) == marker {
+        i += 1
+    }
+    if i - start < min_len {
+        return false
+    }
+    while i < n {
+        let c = line.byte(i)
+        if c != ' ' && c != '\t' && c != '\r' {
+            return false
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn is_atx_heading(line: str) -> bool {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && i < 3 && line.byte(i) == ' ' {
+        i += 1
+    }
+    let start = i
+    while i < n && line.byte(i) == '#' {
+        i += 1
+    }
+    let hashes = i - start
+    hashes >= 1 && hashes <= 6 && (i == n || line.byte(i) == ' ' || line.byte(i) == '\t')
+}
+
+priv fn is_thematic_break(line: str) -> bool {
+    let trimmed = line.trim()
+    if trimmed.len() < 3 {
+        return false
+    }
+    let ch = trimmed.byte(0)
+    if ch != '-' && ch != '*' && ch != '_' {
+        return false
+    }
+    let count: u64 = 0
+    for i in 0..trimmed.len() {
+        let c = trimmed.byte(i)
+        if c == ch {
+            count += 1
+        } else if c != ' ' && c != '\t' {
+            return false
+        }
+    }
+    count >= 3
+}
+
+priv fn is_blockquote_line(line: str) -> bool {
+    let i: u64 = 0
+    let n = line.len()
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+        i += 1
+    }
+    i < n && line.byte(i) == '>'
+}
+
+/// Returns `.Some((is_ordered_non_one, leading_spaces, content_col))` if `line` starts with a list marker.
+priv fn parse_list_marker(line: str) -> Option<(bool, u64, u64)> {
+    let i: u64 = 0
+    let col: u64 = 0
+    let n = line.len()
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') {
+        if line.byte(i) == ' ' { col += 1 } else { col += 4 - (col % 4) }
+        i += 1
+    }
+    if i >= n {
+        return .None
+    }
+    let b = line.byte(i)
+    if b == '-' || b == '*' || b == '+' {
+        if i + 1 == n {
+            return .Some((false, col, col + 2))
+        }
+        if line.byte(i + 1) == ' ' || line.byte(i + 1) == '\t' {
+            let ws_col = if line.byte(i + 1) == ' ' { col + 2 } else { col + 1 + (4 - ((col + 1) % 4)) }
+            return .Some((false, col, ws_col))
+        }
+        return .None
+    }
+    if b >= '0' && b <= '9' {
+        let j = i
+        while j < n && line.byte(j) >= '0' && line.byte(j) <= '9' {
+            j += 1
+        }
+        if j - i <= 9 && j < n && (line.byte(j) == '.' || line.byte(j) == ')') {
+            let mlen = (j - i) + 1
+            if j + 1 == n {
+                let is_one = (j - i == 1 && line.byte(i) == '1')
+                return .Some((!is_one, col, col + mlen + 1))
+            }
+            if line.byte(j + 1) == ' ' || line.byte(j + 1) == '\t' {
+                let is_one = (j - i == 1 && line.byte(i) == '1')
+                let after = col + mlen
+                let ws_col = if line.byte(j + 1) == ' ' { after + 1 } else { after + (4 - (after % 4)) }
+                return .Some((!is_one, col, ws_col))
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_list_marker_line(line: str) -> bool {
+    parse_list_marker(line).is_some()
+}
+
+/// Whether `line` is a GFM footnote definition (`[^label]: ...`) or CommonMark link reference definition (`[label]: dest`).
+priv fn is_link_or_footnote_def(line: str) -> bool {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && i < 3 && line.byte(i) == ' ' { i += 1 }
+    if i >= n || line.byte(i) != '[' { return false }
+    let j = i + 1
+    while j < n && line.byte(j) != ']' && line.byte(j) != '[' { j += 1 }
+    if j <= i + 1 || j + 1 >= n || line.byte(j) != ']' || line.byte(j + 1) != ':' {
+        return false
+    }
+    // Footnote def `[^id]:` or link ref def `[id]: <dest>` with non-empty rest
+    if line.byte(i + 1) == '^' {
+        return true
+    }
+    let rest = slice_str(line, j + 2, n).trim()
+    !rest.is_empty()
+}
+
+/// Whether `line` is a `$$` display-math delimiter line (outside fences).
+priv fn is_math_fence_line(line: str) -> bool {
+    line.trim() == r"$$"
+}
+
+priv fn is_html_comment_or_block(line: str) -> bool {
+    let t = line.trim()
+    t.starts_with("<!--") || t.starts_with("<div") || t.starts_with("</div") || t.starts_with("<table") || t.starts_with("</table") || t.starts_with("<details") || t.starts_with("</details") || t.starts_with("<summary")
+}
+
+/// Count unescaped pipe cells in a GFM table row.
+priv fn count_table_cells(line: str) -> u64 {
+    let t = line.trim()
+    if t.is_empty() {
+        return 0
+    }
+    let start: u64 = if t.byte(0) == '|' { 1 } else { 0 }
+    let end = t.len()
+    if end > start && t.byte(end - 1) == '|' {
+        // Check trailing pipe is not escaped
+        let bs: u64 = 0
+        let k = end - 1
+        while k > start && t.byte(k - 1) == '\\' {
+            bs += 1
+            k -= 1
+        }
+        if bs % 2 == 0 {
+            end -= 1
+        }
+    }
+    let cells: u64 = 1
+    let i = start
+    while i < end {
+        let c = t.byte(i)
+        if c == '\\' && i + 1 < end {
+            i += 2
+        } else if c == '|' {
+            cells += 1
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    cells
+}
+
+/// Whether `line` is a GFM table delimiter row (e.g. `| --- | :---: |`).
+priv fn is_table_delimiter(line: str) -> Option<u64> {
+    let t = line.trim()
+    if t.is_empty() || !t.contains("-") {
+        return .None
+    }
+    // Must contain at least one pipe OR be `---`? GFM requires pipe or single-col only if header had pipe;
+    // require at least one pipe in delimiter or header.
+    let start: u64 = if t.byte(0) == '|' { 1 } else { 0 }
+    let end = if t.len() > start && t.byte(t.len() - 1) == '|' { t.len() - 1 } else { t.len() }
+    if start >= end {
+        return .None
+    }
+    let inner = slice_str(t, start, end)
+    let parts = inner.split("|")
+    for part in parts {
+        let cell = part.trim()
+        if cell.is_empty() {
+            return .None
+        }
+        let s: u64 = if cell.byte(0) == ':' { 1 } else { 0 }
+        let e = if cell.len() > s && cell.byte(cell.len() - 1) == ':' { cell.len() - 1 } else { cell.len() }
+        if e <= s {
+            return .None
+        }
+        for k in s..e {
+            if cell.byte(k) != '-' {
+                return .None
+            }
+        }
+    }
+    .Some(parts.len())
+}
+
+/// Find first unescaped `|` inside a `[[...]]` or `![[...]]` wikilink on a table row.
+priv fn find_unescaped_table_wikilink_pipe(line: str) -> Option<str> {
+    let clean = blank_code_spans(line)
+    let n = clean.len()
+    let i: u64 = 0
+    while i + 1 < n {
+        if clean.byte(i) == '[' && clean.byte(i + 1) == '[' {
+            let start = if i > 0 && clean.byte(i - 1) == '!' { i - 1 } else { i }
+            let j = i + 2
+            let found_pipe = false
+            while j + 1 < n {
+                if clean.byte(j) == ']' && clean.byte(j + 1) == ']' {
+                    if found_pipe {
+                        return .Some(slice_str(clean, start, j + 2))
+                    }
+                    i = j + 2
+                    break
+                }
+                if clean.byte(j) == '|' && (j == 0 || clean.byte(j - 1) != '\\') {
+                    found_pipe = true
+                }
+                j += 1
+            }
+            if j + 1 >= n {
+                break
+            }
+            continue
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Scan a non-code line for MD042 empty link destinations `[text]()` or `[text](#)`.
+priv fn check_empty_links(line: str, line_num: u64, mut out: Vec<MarkdownFinding>) {
+    let clean = blank_code_spans(line)
+    let n = clean.len()
+    let i: u64 = 0
+    while i < n {
+        if clean.byte(i) == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if clean.byte(i) == '[' {
+            // Skip wikilinks `[[...]]`
+            if i + 1 < n && clean.byte(i + 1) == '[' {
+                i += 2
+                continue
+            }
+            let close_br: Option<u64> = for j in (i + 1)..n {
+                if clean.byte(j) == ']' && (j == 0 || clean.byte(j - 1) != '\\') {
+                    break .Some(j)
+                }
+                if clean.byte(j) == '[' {
+                    break .None
+                }
+            } else { .None }
+            if close_br is .Some(cb) && cb + 1 < n && clean.byte(cb + 1) == '(' {
+                let close_p: Option<u64> = for j in (cb + 2)..n {
+                    if clean.byte(j) == ')' {
+                        break .Some(j)
+                    }
+                } else { .None }
+                if close_p is .Some(cp) {
+                    let dest = slice_str(clean, cb + 2, cp).trim()
+                    if dest.is_empty() || dest == "#" {
+                        let ctx = slice_str(clean, i, cp + 1)
+                        out.push(MarkdownFinding {
+                            code: "empty-link"
+                            line: line_num
+                            message: "Empty link destination in $ctx; give the link a target or remove the link syntax."
+                        })
+                    }
+                    i = cp + 1
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+/// Scan a non-code line for MD011 reversed links `(text)[target]`.
+priv fn check_reversed_links(line: str, line_num: u64, mut out: Vec<MarkdownFinding>) {
+    let clean = blank_code_spans(line)
+    let n = clean.len()
+    let i: u64 = 0
+    while i < n {
+        if clean.byte(i) == '\\' && i + 1 < n {
+            i += 2
+            continue
+        }
+        if clean.byte(i) == '(' {
+            let close_p: Option<u64> = for j in (i + 1)..n {
+                if clean.byte(j) == ')' {
+                    break .Some(j)
+                }
+                if clean.byte(j) == '(' {
+                    break .None
+                }
+            } else { .None }
+            if close_p is .Some(cp) && cp + 1 < n && clean.byte(cp + 1) == '[' {
+                // Avoid matching `[[...]]`
+                if cp + 2 < n && clean.byte(cp + 2) == '[' {
+                    i = cp + 1
+                    continue
+                }
+                let close_b: Option<u64> = for j in (cp + 2)..n {
+                    if clean.byte(j) == ']' {
+                        break .Some(j)
+                    }
+                    if clean.byte(j) == '[' {
+                        break .None
+                    }
+                } else { .None }
+                if close_b is .Some(cb) && cb > cp + 2 {
+                    // Not followed by `(` (which would be `[x](y)` after `(a)`) and not starting with `^` (footnote)
+                    let after_ok = cb + 1 >= n || clean.byte(cb + 1) != '('
+                    let inner_b = slice_str(clean, cp + 2, cb)
+                    if after_ok && !inner_b.starts_with("^") {
+                        let ctx = slice_str(clean, i, cb + 1)
+                        out.push(MarkdownFinding {
+                            code: "reversed-link"
+                            line: line_num
+                            message: "Reversed link syntax $ctx; write [text](target), not (text)[target]."
+                        })
+                        i = cb + 1
+                        continue
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn ends_with_hard_break(line: str) -> bool {
+    let n = line.len()
+    if n >= 2 && line.byte(n - 1) == ' ' && line.byte(n - 2) == ' ' {
+        return true
+    }
+    if n >= 1 && line.byte(n - 1) == '\\' {
+        let bs: u64 = 0
+        let k = n
+        while k > 0 && line.byte(k - 1) == '\\' {
+            bs += 1
+            k -= 1
+        }
+        return (bs % 2) == 1
+    }
+    false
+}
+
+/// Skip YAML frontmatter lines at the top of `lines` (0-based index of first body line).
+priv fn skip_frontmatter_lines(lines: [str]) -> u64 {
+    if lines.len() >= 2 {
+        let first = if lines[0].starts_with("\u{FEFF}") {
+            slice_str(lines[0], 3, lines[0].len())
+        } else {
+            lines[0].clone()
+        }
+        if first == "---" {
+            for i in 1..lines.len() {
+                if lines[i] == "---" {
+                    return i + 1
+                }
+            }
+        }
+    }
+    0
+}
+
+pub fn markdown_findings(text: str) -> Vec<MarkdownFinding> {
+    let lines = text.split("\n")
+    let n = lines.len()
+    let start_line = skip_frontmatter_lines(lines)
+    let out: Vec<MarkdownFinding> = []
+
+    // 1. Identify fenced lines (including fences indented inside list items),
+    // multi-line HTML comment blocks, mathFlow (`$$`) blocks, and activity-block lines.
+    let is_fenced: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { is_fenced.push(false) }
+    let open_fence: Option<(u8, u64, bool)> = .None
+    let in_list_ctx = false
+    for i in start_line..n {
+        let line = lines[i]
+        match open_fence {
+            .Some((m, mlen, indented_ok)) => {
+                is_fenced[i] = true
+                let closed = if indented_ok {
+                    is_fence_close_any_indent(line, m, mlen)
+                } else {
+                    is_fence_close(line, m, mlen)
+                }
+                if closed {
+                    open_fence = .None
+                }
+            }
+            .None => {
+                if is_list_marker_line(line) {
+                    in_list_ctx = true
+                } else if !line.trim().is_empty() && leading_spaces_expanded(line) == 0 {
+                    in_list_ctx = false
+                }
+                if is_fence_open(line) is .Some((m, mlen)) {
+                    open_fence = .Some((m, mlen, false))
+                    is_fenced[i] = true
+                } else if in_list_ctx && is_fence_open_at_indent(line, 16) is .Some((m, mlen)) {
+                    open_fence = .Some((m, mlen, true))
+                    is_fenced[i] = true
+                }
+            }
+        }
+    }
+
+    let is_html_comment: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { is_html_comment.push(false) }
+    let in_comment = false
+    for i in start_line..n {
+        if is_fenced[i] { continue }
+        let t = lines[i].trim()
+        if in_comment {
+            is_html_comment[i] = true
+            if t.contains("-->") {
+                in_comment = false
+            }
+        } else if t.starts_with("<!--") {
+            is_html_comment[i] = true
+            if !t.contains("-->") {
+                in_comment = true
+            }
+        }
+    }
+
+    let is_math_flow: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { is_math_flow.push(false) }
+    let in_math = false
+    for i in start_line..n {
+        if is_fenced[i] || is_html_comment[i] { continue }
+        if in_math {
+            is_math_flow[i] = true
+            if is_math_fence_line(lines[i]) {
+                in_math = false
+            }
+        } else if is_math_fence_line(lines[i]) {
+            is_math_flow[i] = true
+            in_math = true
+        }
+    }
+
+    let in_activity: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { in_activity.push(false) }
+    let act_start: Option<u64> = .None
+    for i in start_line..n {
+        if is_fenced[i] { continue }
+        let t = lines[i].trim()
+        if t.starts_with(MARKER_START) {
+            act_start = .Some(i)
+        }
+        if t.starts_with(MARKER_END) {
+            if act_start is .Some(s) {
+                for j in s..=i {
+                    in_activity[j] = true
+                }
+                act_start = .None
+            }
+        }
+    }
+
+    // 2. Identify GFM tables & check table-wikilink-pipe + table-column-count.
+    let is_table: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n { is_table.push(false) }
+    let i = start_line
+    while i + 1 < n {
+        if !is_fenced[i] && !is_fenced[i + 1] && lines[i].contains("|") {
+            if is_table_delimiter(lines[i + 1]) is .Some(delim_cols) {
+                let header_cols = count_table_cells(lines[i])
+                if header_cols == delim_cols {
+                    is_table[i] = true
+                    is_table[i + 1] = true
+                    let r = i + 2
+                    while r < n && !is_fenced[r] && !lines[r].trim().is_empty() && lines[r].contains("|") && !is_atx_heading(lines[r]) && !is_blockquote_line(lines[r]) {
+                        is_table[r] = true
+                        let line_num = r + 1
+                        if find_unescaped_table_wikilink_pipe(lines[r]) is .Some(wl) {
+                            out.push(MarkdownFinding {
+                                code: "table-wikilink-pipe"
+                                line: line_num
+                                message: "$wl splits the table cell at its alias pipe; escape the pipe as `\\|` (for example `[[target\\|label]]`)."
+                            })
+                        } else {
+                            let row_cols = count_table_cells(lines[r])
+                            if row_cols != header_cols {
+                                out.push(MarkdownFinding {
+                                    code: "table-column-count"
+                                    line: line_num
+                                    message: "This table row has the wrong number of cells (Expected: $header_cols; Actual: $row_cols); Obsidian drops or pads cells. Make every row match the header, and escape a literal pipe as `\\|`."
+                                })
+                            }
+                        }
+                        r += 1
+                    }
+                    i = r
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+
+    // 3. Check empty-link & reversed-link on every non-fenced line.
+    for idx in start_line..n {
+        if is_fenced[idx] { continue }
+        // Skip indented code blocks (4+ spaces outside list items) — approximate check
+        let line = lines[idx]
+        if line.starts_with("    ") || line.starts_with("\t") {
+            let trimmed = line.trim()
+            if !is_list_marker_line(line) && !trimmed.is_empty() {
+                // Only skip if previous line was blank or also indented code
+                let prev_blank = idx == start_line || lines[idx - 1].trim().is_empty()
+                if prev_blank {
+                    continue
+                }
+            }
+        }
+        check_empty_links(line, idx + 1, mut out)
+        check_reversed_links(line, idx + 1, mut out)
+    }
+
+    // 4. Check hard-wrapped paragraphs / list items (outside blockquotes, fences, tables, math, comments, defs, activity block).
+    let p_start: Option<u64> = .None
+    let p_has_soft_break = false
+    let p_prev_hard_break = false
+    let p_in_list = false
+    let p_list_indent: u64 = 0
+    // Open list container stack of `(marker_col, content_col)` across blank lines (CommonMark §5.2).
+    let list_stack: Vec<(u64, u64)> = []
+    let in_indented_code = false
+    let in_blockquote = false
+    for idx in start_line..n {
+        let line = lines[idx]
+        let trimmed = line.trim()
+        let is_blank = trimmed.is_empty()
+        let is_bq = is_blockquote_line(line)
+        let is_def = is_link_or_footnote_def(line)
+        let is_block_breaker = is_fenced[idx] || is_html_comment[idx] || is_math_flow[idx] || is_table[idx] || is_atx_heading(line) || is_bq || is_thematic_break(line) || is_html_comment_or_block(line) || is_def
+        let lead_sp = leading_spaces_expanded(line)
+        if is_blank || is_block_breaker {
+            if p_start is .Some(ps) && p_has_soft_break && !in_activity[ps] {
+                out.push(MarkdownFinding {
+                    code: "hard-wrapped-paragraph"
+                    line: ps + 1
+                    message: "This paragraph or list item is hard-wrapped; Obsidian shows each newline as a line break. Put the whole paragraph or item on one line."
+                })
+            }
+            p_start = .None
+            p_has_soft_break = false
+            p_prev_hard_break = false
+            p_in_list = false
+            in_blockquote = is_bq
+            if !is_blank {
+                in_indented_code = false
+                if is_atx_heading(line) || is_thematic_break(line) {
+                    list_stack.clear()
+                } else if !is_fenced[idx] {
+                    while !list_stack.is_empty() && lead_sp < list_stack[list_stack.len() - 1].1 {
+                        list_stack.truncate(list_stack.len() - 1)
+                    }
+                }
+            }
+            continue
+        }
+        // Lazy blockquote continuation lines belong to the blockquote, not a top-level paragraph.
+        if in_blockquote {
+            if parse_list_marker(line) is .Some((_, lcol, _)) && lcol < 4 {
+                in_blockquote = false
+            } else {
+                continue
+            }
+        }
+        if parse_list_marker(line) is .Some((is_non_one_ord, lcol, content_col)) {
+            let can_interrupt = if p_start.is_none() {
+                true
+            } else if p_in_list {
+                lcol < p_list_indent + 4
+            } else {
+                !is_non_one_ord && lcol < 4
+            }
+            if can_interrupt {
+                if p_start is .Some(ps) && p_has_soft_break && !in_activity[ps] {
+                    out.push(MarkdownFinding {
+                        code: "hard-wrapped-paragraph"
+                        line: ps + 1
+                        message: "This paragraph or list item is hard-wrapped; Obsidian shows each newline as a line break. Put the whole paragraph or item on one line."
+                    })
+                }
+                while !list_stack.is_empty() && lcol < list_stack[list_stack.len() - 1].1 {
+                    list_stack.truncate(list_stack.len() - 1)
+                }
+                list_stack.push((lcol, content_col))
+                p_start = .Some(idx)
+                p_has_soft_break = false
+                p_prev_hard_break = ends_with_hard_break(line)
+                p_in_list = true
+                p_list_indent = content_col
+                in_indented_code = false
+                continue
+            }
+        }
+        if p_start.is_none() {
+            while !list_stack.is_empty() && lead_sp < list_stack[list_stack.len() - 1].1 {
+                list_stack.truncate(list_stack.len() - 1)
+            }
+            let base_indent: u64 = if list_stack.is_empty() { 0 } else { list_stack[list_stack.len() - 1].1 }
+            let is_indented = lead_sp >= base_indent + 4
+            if is_indented || in_indented_code {
+                in_indented_code = true
+                continue
+            }
+            p_start = .Some(idx)
+            p_has_soft_break = false
+            p_prev_hard_break = ends_with_hard_break(line)
+            p_in_list = !list_stack.is_empty()
+            p_list_indent = base_indent
+        } else {
+            // Continuation line of current paragraph or list item
+            if !p_prev_hard_break {
+                p_has_soft_break = true
+            }
+            p_prev_hard_break = ends_with_hard_break(line)
+        }
+    }
+    if p_start is .Some(ps) && p_has_soft_break && !in_activity[ps] {
+        out.push(MarkdownFinding {
+            code: "hard-wrapped-paragraph"
+            line: ps + 1
+            message: "This paragraph or list item is hard-wrapped; Obsidian shows each newline as a line break. Put the whole paragraph or item on one line."
+        })
+    }
+
+    out.sort_by { a, b =>
+        if a.line != b.line {
+            if a.line < b.line { Ordering.Less } else { Ordering.Greater }
+        } else {
+            cmp_utf16(a.code, b.code)
+        }
+    }
+    out
+}
