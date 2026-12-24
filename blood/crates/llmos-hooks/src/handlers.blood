@@ -484,11 +484,11 @@ pub fn sync_on_start(root: str) -> Option<str> needs { std.sys.Env, VaultGit, Va
         },
         .Sync { checkout } => {
             let lock_path = join_path(checkout.common_dir, "llmos-sync.lock")
-            if !VaultLock.try_acquire(lock_path) {
+            let .Some(guard) = VaultLock.try_acquire(lock_path, 0) else {
                 return .None
             }
             defer {
-                VaultLock.release(lock_path)
+                VaultLock.release(move guard)
             }
             match VaultGit.update_checkout(checkout) {
                 .Ok => .None,
@@ -508,11 +508,11 @@ pub fn sync_on_stop(root: str) -> Option<str> needs { std.sys.Env, VaultGit, Vau
         return .None
     }
     let lock_path = join_path(checkout.common_dir, "llmos-sync.lock")
-    if !VaultLock.try_acquire(lock_path) {
+    let .Some(guard) = VaultLock.try_acquire(lock_path, 0) else {
         return .None
     }
     defer {
-        VaultLock.release(lock_path)
+        VaultLock.release(move guard)
     }
     if !paths.is_empty() {
         if (VaultGit.add_paths(checkout, paths)) is .Some(err) {
@@ -642,15 +642,19 @@ pub fn handle_post_tool_use(data_obj: str, date_str: str) -> HookResult needs { 
     let rkey_full = sha256_hex(rb)
     let rkey_v: view str = rkey_full[0..16]
     let lock_path = join_path(join_path(state_dir(), "locks"), "${rkey_v.to_owned()}.note.lock")
-    if !VaultLock.try_acquire(lock_path) {
-        lines.push("The vault's note lock was busy for ${STAMP_LOCK_WAIT_MS / 1000} s, so this hook did not stamp or normalize ${durable.len()} note(s). Another write holds the lock; the next write of each note stamps it.")
-    } else {
-        defer {
-            VaultLock.release(lock_path)
-        }
-        for t in durable {
-            let _ = FrontmatterStamper.stamp_file(t, date_str)
-        }
+    let guard_opt = VaultLock.try_acquire(lock_path, STAMP_LOCK_WAIT_MS)
+    match guard_opt {
+        .None => {
+            lines.push("The vault's note lock was busy for ${STAMP_LOCK_WAIT_MS / 1000} s, so this hook did not stamp or normalize ${durable.len()} note(s). Another write holds the lock; the next write of each note stamps it.")
+        },
+        .Some(guard) => {
+            defer {
+                VaultLock.release(move guard)
+            }
+            for t in durable {
+                let _ = FrontmatterStamper.stamp_file(t, date_str)
+            }
+        },
     }
     let findings = FrontmatterStamper.check_note_findings(root, relatives)
     for f in findings {

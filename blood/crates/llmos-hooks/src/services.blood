@@ -51,9 +51,25 @@ pub service VaultGit {
     fn publish_memory(checkout: CheckoutInfo, merge_message: str) -> PublishResult;
 }
 
+pub linear enum LockGuard {
+    Held { lock: llmos_core.lock.HeldLock },
+    Mock,
+}
+
+pub fn LockGuard.held(move lock: llmos_core.lock.HeldLock) -> LockGuard {
+    .Held { lock }
+}
+
+pub fn LockGuard.release(move guard: LockGuard) needs { std.sys.Fs } {
+    match guard {
+        .Held { lock } => llmos_core.lock.HeldLock.release(move lock),
+        .Mock => (),
+    }
+}
+
 pub service VaultLock {
-    fn try_acquire(lock_path: str) -> bool;
-    fn release(lock_path: str);
+    fn try_acquire(lock_path: str, wait_ms: u64) -> Option<LockGuard>;
+    fn release(move guard: LockGuard);
 }
 
 pub service ServiceEmbed {
@@ -247,9 +263,11 @@ pub layer VaultGit.Disabled: VaultGit {
     fn publish_memory(_checkout: CheckoutInfo, _merge_message: str) -> PublishResult { .Ok }
 }
 
-pub layer VaultLock.AlwaysAllow: VaultLock {
-    fn try_acquire(_lock_path: str) -> bool { true }
-    fn release(_lock_path: str) {}
+pub layer VaultLock.AlwaysAllow: VaultLock needs { std.sys.Fs } {
+    fn try_acquire(_lock_path: str, _wait_ms: u64) -> Option<LockGuard> { .Some(.Mock) }
+    fn release(move guard: LockGuard) {
+        LockGuard.release(move guard)
+    }
 }
 
 pub layer ServiceEmbed.Noop: ServiceEmbed {

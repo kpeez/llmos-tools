@@ -21,7 +21,7 @@ priv layer HostShellFs: llmos_shell.ShellFs needs { std.sys.Env, std.sys.Fs } {
         .Some(p)
     }
     fn is_dir(path: str) -> bool {
-        let st = std.sys.Fs.stat(path) catch {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
             std.sys.IoError { .. } => return false
         }
         st.kind == .Dir
@@ -54,12 +54,29 @@ priv layer HostShellFs: llmos_shell.ShellFs needs { std.sys.Env, std.sys.Fs } {
     }
 }
 
+priv fn guard_roots() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let roots: Vec<str> = []
+    if llmos_hooks.resolved_root() is .Some(r) {
+        roots.push(r)
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if !home.is_empty() {
+        let reg_path = llmos_core.root.default_registry_path(home)
+        let reg_roots = llmos_core.root.registered_vaults(reg_path, home) catch {
+            llmos_core.root.VaultRootError { .. } => []
+        }
+        for vr in reg_roots {
+            if !roots.contains(vr) {
+                roots.push(vr.clone())
+            }
+        }
+    }
+    roots
+}
+
 priv layer RealShellGuard: llmos_hooks.ShellGuard needs { std.sys.Env, std.sys.Fs } {
     fn check(command: str, cwd: Option<str>, process_cwd: str) -> Option<str> {
-        let roots: Vec<str> = []
-        if llmos_hooks.resolved_root() is .Some(r) {
-            roots.push(r)
-        }
+        let roots = guard_roots()
         let eff_cwd: Option<str> = match cwd {
             .Some(c) if !c.is_empty() => .Some(c.clone())
             _ => if process_cwd.is_empty() { .None } else { .Some(process_cwd.clone()) }
@@ -70,44 +87,51 @@ priv layer RealShellGuard: llmos_hooks.ShellGuard needs { std.sys.Env, std.sys.F
     }
 }
 
-priv fn stamp_file_locked(path: str, date: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
-    if !path.ends_with(".md") {
-        return false
-    }
-    if llmos_hooks.is_memory_note(path) {
-        return false
-    }
-    let root = match llmos_hooks.resolved_root() {
-        .Some(r) => r
-        .None => return false
-    }
-    let env: Map<str, str> = Map.new()
-    if std.sys.Env.var("XDG_STATE_HOME") is .Some(s) {
-        env.insert("XDG_STATE_HOME", s)
-    }
-    if std.sys.Env.var("HOME") is .Some(h) {
-        env.insert("HOME", h)
-    }
-    let home = std.sys.Env.var("HOME") ?? ""
-    let lock_path = provide { llmos_core.run.Deadline.Live } {
-        llmos_core.lock.vault_lock_path(root, "notes", "stamp", env, home) catch {
-            std.sys.IoError { .. } => return false
-        }
-    }
-    let lock_opt = llmos_core.lock.wait_lock(lock_path, 2_000) catch {
-        llmos_core.lock.LockRefused { .. } => return false
+priv fn write_in_place_nofollow(path: str, text: str) -> bool needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.WriteOnlyNoFollow) catch {
         std.sys.IoError { .. } => return false
     }
-    let held = match lock_opt {
-        .Some(h) => h
-        .None => return false
+    let st = std.sys.Fs.stat_fd(fd) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            return false
+        }
     }
-    let changed = stamp_file_inner(path, date)
-    llmos_core.lock.HeldLock.release(move held)
-    changed
+    if !(st.kind is std.sys.FileKind.File) {
+        std.sys.Fs.close_quiet(move fd)
+        return false
+    }
+    let raw = std.bytes.of_str(text)
+    let bytes = raw.view_of()
+    let written: u64 = 0
+    while written < bytes.len() {
+        let slice = bytes[written..bytes.len()]
+        let n = std.sys.Fs.write_at(fd, written, slice) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Fs.close_quiet(move fd)
+                return false
+            }
+        }
+        if n == 0 {
+            std.sys.Fs.close_quiet(move fd)
+            return false
+        }
+        written += n
+    }
+    std.sys.Fs.truncate(fd, bytes.len()) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            return false
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    true
 }
 
 priv fn stamp_file_inner(path: str, date: str) -> bool needs { std.sys.Fs } {
+    if !path.ends_with(".md") || llmos_hooks.is_memory_note(path) {
+        return false
+    }
     let text = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { .. } => return false
         std.Malformed { .. } => return false
@@ -133,18 +157,50 @@ priv fn stamp_file_inner(path: str, date: str) -> bool needs { std.sys.Fs } {
     if next == text {
         return false
     }
-    std.sys.write_text(path, next) catch {
-        std.sys.IoError { .. } => return false
-    }
-    true
+    write_in_place_nofollow(path, next)
 }
 
-priv layer RealFrontmatterStamper: llmos_hooks.FrontmatterStamper needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+priv layer RealFrontmatterStamper: llmos_hooks.FrontmatterStamper needs { std.sys.Fs } {
     fn stamp_file(path: str, date: str) -> bool {
-        stamp_file_locked(path, date)
+        // Callers (handle_post_tool_use) hold RealVaultLock on the vault note lock.
+        stamp_file_inner(path, date)
     }
     fn check_note_findings(_root: str, _relatives: Vec<str>) -> Vec<str> {
         []
+    }
+}
+
+priv layer RealVaultLock: llmos_hooks.VaultLock needs { std.sys.Fs, std.sys.Clock } {
+    fn try_acquire(lock_path: str, wait_ms: u64) -> Option<llmos_hooks.LockGuard> {
+        let parent_opt: Option<str> = match try { std.path.parent(lock_path)? } {
+            .Ok(p) => .Some(p)
+            .Err(_) => .None
+        }
+        if parent_opt is .Some(parent) {
+            if !parent.is_empty() {
+                std.sys.Fs.make_dir_all(parent) catch {
+                    std.sys.IoError { .. } => return .None
+                }
+            }
+        }
+        let lock_opt = if wait_ms == 0 {
+            llmos_core.lock.try_lock(lock_path) catch {
+                llmos_core.lock.LockRefused { .. } => return .None
+                std.sys.IoError { .. } => return .None
+            }
+        } else {
+            llmos_core.lock.wait_lock(lock_path, wait_ms) catch {
+                llmos_core.lock.LockRefused { .. } => return .None
+                std.sys.IoError { .. } => return .None
+            }
+        }
+        match lock_opt {
+            .Some(held) => .Some(llmos_hooks.LockGuard.held(move held))
+            .None => .None
+        }
+    }
+    fn release(move guard: llmos_hooks.LockGuard) {
+        llmos_hooks.LockGuard.release(move guard)
     }
 }
 
@@ -356,7 +412,7 @@ pub fn run_hook_event(event: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
         RealShellGuard
         RealFrontmatterStamper
         RealVaultGit
-        llmos_hooks.VaultLock.AlwaysAllow
+        RealVaultLock
         llmos_hooks.ServiceEmbed.Noop
     } {
         let res_opt: Option<llmos_hooks.HookResult> = if event == "session-start" {

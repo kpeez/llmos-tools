@@ -252,3 +252,134 @@ test "doctor reports failures and repairs on broken Linux host" {
     assert joined.contains("FAIL hooks:")
     assert joined.contains("FAIL hermes-profile-default:")
 }
+
+test "hook stamp writes in place preserving inode and refuses symlinks" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("llmos-stamp-inode-") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = dir.close() catch { std.sys.IoError { .. } => { assert false } }
+        }
+        let note = std.path.join(dir.path(), "note.md")
+        let link = std.path.join(dir.path(), "link.md")
+        let orig = "---\ncreated: 2026-07-01\n---\n\n# Note\n"
+        std.sys.write_text(note, orig) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        let st_before = std.sys.Fs.lstat(note) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        let changed = stamp_file_inner(note, "2026-12-23")
+        assert changed
+        let st_after = std.sys.Fs.lstat(note) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        assert st_before.inode == st_after.inode
+        assert st_before.inode_hi == st_after.inode_hi
+        let updated = std.sys.Fs.read_text(note) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+            std.Malformed { .. } => {
+                assert false
+                return
+            }
+        }
+        assert updated.contains("updated: 2026-12-23")
+        std.sys.Fs.symlink(note, link) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        assert !write_in_place_nofollow(link, "evil")
+    }
+}
+
+test "RealVaultLock rejects concurrent acquire while HeldLock is owned" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("llmos-vlock-") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = dir.close() catch { std.sys.IoError { .. } => { assert false } }
+        }
+        let lp = std.path.join(dir.path(), "sync.lock")
+        let held_opt = llmos_core.lock.try_lock(lp) catch {
+            llmos_core.lock.LockRefused { .. } => .None
+            std.sys.IoError { .. } => .None
+        }
+        let held = match held_opt {
+            .Some(h) => h
+            .None => {
+                assert false
+                return
+            }
+        }
+        let contended = provide { RealVaultLock } {
+            llmos_hooks.VaultLock.try_acquire(lp, 0)
+        }
+        match contended {
+            .Some(g) => {
+                provide { RealVaultLock } { llmos_hooks.VaultLock.release(move g) }
+                assert false
+            }
+            .None => ()
+        }
+        llmos_core.lock.HeldLock.release(move held)
+        let acquired = provide { RealVaultLock } {
+            llmos_hooks.VaultLock.try_acquire(lp, 0)
+        }
+        match acquired {
+            .Some(g) => provide { RealVaultLock } { llmos_hooks.VaultLock.release(move g) }
+            .None => assert false
+        }
+    }
+}
+
+test "HostShellFs.is_dir follows directory symlinks" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("llmos-isdir-") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        defer {
+            let _ = dir.close() catch { std.sys.IoError { .. } => { assert false } }
+        }
+        let real_d = std.path.join(dir.path(), "real")
+        let link_d = std.path.join(dir.path(), "link")
+        std.sys.Fs.create_dir(real_d) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        std.sys.Fs.symlink(real_d, link_d) catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        let ok = provide { HostShellFs } { llmos_shell.ShellFs.is_dir(link_d) }
+        assert ok
+    }
+}

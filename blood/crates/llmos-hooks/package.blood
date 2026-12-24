@@ -3,5 +3,6 @@ Package {
     entry: "llmos_hooks.main",
     src: "src",
     caps: [.Env, .Fs, .Process, .Stdio, .Clock],
+    deps: [Dep { name: "llmos_core" }],
     test_deps: [Dep { name: "verify", source: .Blood }],
 }
