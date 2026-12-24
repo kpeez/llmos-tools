@@ -2,7 +2,7 @@ namespace llmos_core
 
 /// Version string for the Blood port of llmOS core.
 pub fn version() -> str {
-    "2.17.0"
+    "2.17.1"
 }
 
 test "core version is non-empty" {
