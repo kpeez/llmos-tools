@@ -11,7 +11,15 @@
 //
 // Compile with -DLLMOS_QMD_STATIC_LINK to link static libllama.a + libggml*.a.
 
-#define _POSIX_C_SOURCE 200809L
+// POSIX.1-2008 + XSI (declares realpath() under glibc -std=c11).
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
+#ifdef __APPLE__
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1
+#endif
+#endif
 
 #include <dlfcn.h>
 #include <limits.h>
@@ -339,6 +347,26 @@ int32_t llmos_llama_init(const char *explicit_lib) {
 init_backend:
     g_llama.log_set(silent_log_callback, NULL);
     g_llama.backend_init();
+    // On Linux, upstream libggml.so discovers libggml-cpu-*.so plugins next to
+    // /proc/self/exe. When libllama.so lives in another directory (e.g. blood test
+    // or LLMOS_LLAMA_LIB), explicitly load backend plugins from its directory.
+    {
+        typedef size_t (*ggml_dev_count_fn)(void);
+        typedef void (*ggml_load_from_path_fn)(const char *);
+        ggml_dev_count_fn dev_count_fn = (ggml_dev_count_fn)dlsym(g_llama.handle, "ggml_backend_dev_count");
+        ggml_load_from_path_fn load_from_fn = (ggml_load_from_path_fn)dlsym(g_llama.handle, "ggml_backend_load_all_from_path");
+        if (dev_count_fn && load_from_fn && dev_count_fn() == 0 && g_llama_lib_path[0] != '\0') {
+            char lib_dir[PATH_MAX];
+            char resolved[PATH_MAX];
+            const char *src = realpath(g_llama_lib_path, resolved) ? resolved : g_llama_lib_path;
+            snprintf(lib_dir, sizeof(lib_dir), "%s", src);
+            char *slash = strrchr(lib_dir, '/');
+            if (slash) {
+                *slash = '\0';
+                load_from_fn(lib_dir);
+            }
+        }
+    }
     g_backend_initialized = 1;
     set_llama_err("");
     return 0;

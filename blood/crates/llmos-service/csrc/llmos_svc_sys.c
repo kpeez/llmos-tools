@@ -1,7 +1,15 @@
 // Thin POSIX C shim for llmos-service: permissions (chmod/umask), multi-fd poll,
 // signal-safe shutdown flags, SIGPIPE suppression, executable path, and detached daemon spawn.
 
-#define _POSIX_C_SOURCE 200809L
+// POSIX.1-2008 + XSI (declares realpath() under glibc -std=c11).
+#ifndef _XOPEN_SOURCE
+#define _XOPEN_SOURCE 700
+#endif
+#ifdef __APPLE__
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1
+#endif
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
