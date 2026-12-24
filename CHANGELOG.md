@@ -7,6 +7,27 @@ Newest first. Versions are the `version` field shared by
 
 ## Unreleased
 
+## 2.17.1 — 2026-12-24
+
+- Retire the legacy `@anomaly/tear` verification skills
+  (`verify-daily-digest`, `verify-llmos-service`, `verify-memory-sync`), their
+  `.claude/skills/` symlinks, and stale Bun/TypeScript references across
+  `skills/`, `docs/`, `.gitignore`, and `llmos docs` output.
+
+- Remove Hermes Agent support (`hermes/`, Hermes tests, the Hermes-only
+  `guard-bash` hook event, Hermes profile checks in `llmos doctor`, and the
+  unused `yaml` Blood package dependency). Zero Python files remain in the
+  repository.
+
+- Fix `llmos doctor` and `llmos hook session-start` heartbeats to hash and
+  verify `hooks/run-hook.sh` (Claude Code, Codex, Antigravity) and
+  `~/.config/opencode/plugins/llmos.ts` (OpenCode) instead of the deleted
+  `dist/hooks.js`.
+
+- Remove the `bun` dependency from `cli/scripts/bootstrap.sh` (using `jq` and
+  `bash scripts/install-native.sh`) and fix relative `OUT` path resolution in
+  `just blood-build`.
+
 ## 2.17.0 — 2026-12-24
 
 - Replace the TypeScript and Bun runtime with a native Blood `0.0.22` `llmos`
