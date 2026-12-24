@@ -1,12 +1,11 @@
 # Hooks
 
-The native `llmos` binary serves hook events for Claude Code and Codex through `llmos hook <event>` (`pre-tool-use`, `guard-bash`, `session-start`, `post-tool-use`, and `stop`). Each event reads JSON on stdin and answers on its own output channel.
+The native `llmos` binary serves hook events for Claude Code and Codex through `llmos hook <event>` (`pre-tool-use`, `session-start`, `post-tool-use`, and `stop`). Each event reads JSON on stdin and answers on its own output channel.
 
 ## Sub-features
 
 - `session-start` prints vault context to stdout when the cwd is inside the vault.
 - `pre-tool-use` returns `additionalContext` JSON for a tool call on a vault note. For a Bash call it also runs the guard: it exits 2 with the reason on stderr to deny a raw `mv` of a vault note or an untargeted `obsidian-cli` verb.
-- `guard-bash` is the guard alone, which the Hermes adapter runs.
 - `post-tool-use` stamps `updated` on a note a Write tool changed.
 - `stop` runs a reindex when a vault write (the CLI, the MCP server, or `post-tool-use`) set the dirty flag. Not driven here; `cli/test/hooks/reindex-after-writes.test.ts` drives it.
 
@@ -25,7 +24,6 @@ Preconditions: launch and doctor passed. The harness sets `CLAUDECODE=1`, as Cla
 - **Bash raw mv.** Payload `{"tool_name":"Bash","cwd":"<vault>","tool_input":{"command":"mv <vault>/notes/alpha.md /tmp/x.md"}}` with event `pre-tool-use`, run with `llmos hook pre-tool-use`. Exit 2. Stderr names `obsidian-cli move`.
 - **Bash untargeted.** Command `obsidian-cli read`. Exit 2. Stderr names `file=`.
 - **Bash allowed.** Command `ls`. Exit 0, no stderr.
-- **guard-bash event.** The raw mv payload with event `guard-bash`. Exit 2, the same stderr.
 - **post-tool-use.** Payload with `tool_name: "Write"` and the path of `notes/alpha.md`. Exit 0. The note now holds `updated: <today>`.
 - Run: `bun scripts/verify.ts drive hooks`. Evidence goes to `hooks/`.
 

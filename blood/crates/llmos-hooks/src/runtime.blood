@@ -12,7 +12,6 @@ pub enum HookResult {
     PreToolUse { context: Option<str>, denial: Option<str> },
     PostToolUse { context: Option<str> },
     PreInvocation { context: Option<str> },
-    GuardBash { denial: Option<str> },
     Stop,
 }
 
@@ -121,18 +120,6 @@ pub fn emit(result: HookResult, antigravity: bool, raw_obj: str) needs { HookEmi
                 emit_additional_context("PostToolUse", context)
             }
         },
-        .GuardBash { denial } => {
-            if antigravity {
-                match denial {
-                    .Some(d) if !d.is_empty() => emit_agy_decision("deny", .Some(d.clone())),
-                    _ => emit_agy_decision("allow", .None),
-                }
-            } else if denial is .Some(d) {
-                if !d.is_empty() {
-                    emit_deny(d)
-                }
-            }
-        },
         .Stop => {
             if antigravity {
                 emit_json("{}")
@@ -142,7 +129,7 @@ pub fn emit(result: HookResult, antigravity: bool, raw_obj: str) needs { HookEmi
 }
 
 pub fn session_payload(event: str, raw_obj: str, process_cwd: str) -> str needs { std.sys.Env, std.sys.Fs } {
-    if event == "guard-bash" || event == "pre-invocation" {
+    if event == "pre-invocation" {
         return raw_obj.clone()
     }
     let named: Option<str> = .None

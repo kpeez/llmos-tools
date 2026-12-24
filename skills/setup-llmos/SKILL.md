@@ -1,6 +1,6 @@
 ---
 name: setup-llmos
-description: Set up and verify llmOS access, agent-plugin activation, and hook coverage on a Mac or Linux host. Use when installing the llmOS integration for Codex, Claude, Hermes Agent, or OpenCode, repairing missing vault guidance through project symlinks, or checking the vault root, Obsidian CLI, and qmd retrieval.
+description: Set up and verify llmOS access, agent-plugin activation, and hook coverage on a Mac or Linux host. Use when installing the llmOS integration for Codex, Claude, Antigravity, or OpenCode, repairing missing vault guidance through project symlinks, or checking the vault root, Obsidian CLI, and qmd retrieval.
 ---
 
 # Setup llmOS
@@ -118,13 +118,13 @@ harness can reach `llmos`.
 
 Every time the session-start hook runs, it records a heartbeat in
 `${XDG_STATE_HOME:-~/.local/state}/llmos/hooks.json`, keyed by agent
-(`claude`, `codex`, `agy`, `hermes`, `opencode`): the time, the runtime version,
+(`claude`, `codex`, `agy`, `opencode`): the time, the runtime version,
 the binary fingerprint, and the plugin root. `llmos doctor` finds the installed
 plugin for each agent (Claude's `~/.claude/plugins/installed_plugins.json`, or
 the claude.ai account sync's `~/.claude/plugins/synced/<bucket>/` folder,
 Codex's `[plugins."llmos@llmos-tools"]` in `~/.codex/config.toml` and its
-plugin cache, Antigravity's `~/.gemini/config/plugins/llmos`, Hermes Agent's
-`~/.hermes/plugins/llmos` link, OpenCode's `~/.config/opencode/plugins/llmos.ts`) and checks the heartbeat against it:
+plugin cache, Antigravity's `~/.gemini/config/plugins/llmos`, OpenCode's
+`~/.config/opencode/plugins/llmos.ts`) and checks the heartbeat against it:
 
 - `PASS hooks-<agent>`: the installed hooks have run.
 - `FAIL hooks-<agent>`: no heartbeat, or the last one ran another binary than
@@ -187,57 +187,6 @@ Claude Code, `/mcp` lists the server as `plugin:llmos:llmos`; in Codex, `/mcp`
 lists `llmos`. Codex runs the read tools without a prompt and asks before each
 write tool (`daily_append_thought`, `file_inbox`, `set_property`); a user entry
 for that server in `config.toml` replaces those settings.
-
-## Hermes Agent
-
-Hermes Agent has no plugin marketplace for llmOS. Wire it by hand, once in
-the default profile (`~/.hermes`) and once in each profile under
-`~/.hermes/profiles/`; each profile has its own `config.yaml`, `SOUL.md`, and
-`plugins/` folder. Edit `config.yaml` as text and keep its comments. Hermes
-runs the installed binary at `~/.local/bin/llmos` and plugin copy under
-`~/.local/share/llmos/current/` (made by `install-native.sh`, above), never a
-checkout. A checkout changes with its branch and its uncommitted files.
-
-- MCP: add `llmos` under `mcp_servers` with `command:
-  ~/.local/bin/llmos` (written out in full) and `args: [mcp]`. Hermes
-  names the tools `mcp__llmos__<tool>`, as Codex does. Check with
-  `hermes -p <profile> mcp list`.
-- Skills: add `~/.local/share/llmos/current/skills` (written out in full) to
-  `skills.external_dirs`, and add `obsidian` to `skills.disabled` (the bundled skill writes raw Markdown).
-  `hermes config get skills.disabled` warns that the key is unknown; the
-  skill loader reads it anyway. Check with `hermes -p <profile> skills list`.
-- Commands: add `llmos *` to `command_allowlist`.
-- Hooks: link the adapter into the profile's `plugins/` folder and enable it:
-  `ln -s ~/.local/share/llmos/current/hermes <profile-home>/plugins/llmos`
-  (the path written out in full), then
-  `hermes -p <profile> plugins enable llmos`. `hermes plugins doctor llmos`
-  validates the plugin. `hermes chat` runs its turns in the gateway, which
-  keeps the plugins it loaded at startup. `plugins enable` does nothing for
-  a plugin that is already enabled, so after you repoint a link, run
-  `hermes gateway restart`. It refuses while a session or delegation is
-  running. `install-native.sh` moves `current`, so an install updates Hermes
-  after a `hermes gateway restart`.
-- Memory: set `memory.provider: llmos` (`hermes -p <profile> config set
-  memory.provider llmos`). The adapter plugin registers the provider, so the
-  plugin link above is all it needs. It delegates to `repisodic`, puts the
-  `repisodic session-start` block in the system prompt, and gives Hermes
-  `memory_save`, `memory_search`, and `memory_forget` backed by `repisodic`.
-  Check with `hermes -p <profile> memory status`: `Provider: llmos`, `available`.
-- `SOUL.md`: say that the vault holds all project knowledge and that shared
-  working memory lives in `repisodic`. Copy the vault paragraphs of the default
-  profile's `SOUL.md`, and keep the words "llmOS vault": the doctor looks for them.
-
-The adapter (`hermes/__init__.py`) runs `llmos hook <event>` for each Hermes
-hook with zero Bun dependency; [hooks.md](../../docs/hooks.md) lists the
-mapping. The doctor
-checks `hooks-hermes` when `~/.hermes/plugins/llmos` exists, and fails it
-when that link points at a folder that is gone. Once any profile
-links the plugin, it also checks each profile (`hermes-profile-<name>`) and names
-the pieces a profile lacks, so a profile made later is not missed. It fails a
-profile whose plugin link or skills folder resolves outside
-`~/.local/share/llmos/`, such as a checkout, or a profile without
-`memory.provider: llmos`. Start one new
-Hermes session (`hermes chat --oneshot -Q -q ok`) to record its heartbeat.
 
 ## OpenCode
 

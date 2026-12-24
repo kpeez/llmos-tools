@@ -25,7 +25,7 @@ root is the Antigravity copy: it runs the same wrapper under Antigravity's tool
 names and adds `PreInvocation` to drain any vault guidance or authoring findings
 queued by `PreToolUse` or `PostToolUse` into an `injectSteps` `systemMessage`.
 
-- `llmos hook pre-tool-use`, `llmos hook guard-bash`, and Antigravity
+- `llmos hook pre-tool-use` and Antigravity
   `llmos hook pre-invocation` run the path resolution, shell guard, and
   pending-context drain. The shell guard parses commands in `llmos-hooks`
   (`blood/crates/llmos-hooks/`) and checks `mv`, `rm`, `find`, and
@@ -47,8 +47,7 @@ A Bash call runs one process, not two. For a shell tool (`Bash`,
 `run_command`), `pre-tool-use` computes the vault context and runs the guard.
 A denial wins: exit code 2 with the reason on stderr (Antigravity: a `deny`
 decision). The context goes to stdout as before. A failure of one part never
-hides the other. The `guard-bash` event stays for a caller that sends only
-shell commands (the Hermes adapter).
+hides the other.
 
 | Event                    | Hook event      | Source        | Purpose                                                                                                     |
 | ------------------------ | --------------- | ------------- | ----------------------------------------------------------------------------------------------------------- |
@@ -87,48 +86,6 @@ the call's `workdir` resolved against the session folder (a relative
 `workdir` such as `notes` means `<session folder>/notes`; `~` and `~/rest`
 mean the home folder, as in OpenCode), or the session folder when the call
 has no `workdir`.
-
-## Hermes Agent
-
-Hermes Agent does not read `hooks/hooks.json`. The adapter plugin in
-`hermes/` (Python, standard library only) runs the native `llmos` binary
-(`llmos hook <event>`) for each Hermes hook, sends the payload the hooks read
-for Claude Code (Hermes tool names mapped to `Bash`, `Read`, `Grep`, `Write`,
-`Edit`, or `apply_patch`), and sets `PLUGIN_ROOT=~/.hermes/plugins/llmos` so the
-heartbeat names `hermes`. Each Hermes profile links
-`~/.local/share/llmos/current/hermes` into its own `plugins/` folder and
-enables it (setup-llmos, "Hermes Agent"). `scripts/install-native.sh` moves
-`current` to each new install, so Hermes runs an installed copy, never a
-checkout. When no native binary is found, the adapter fails open.
-
-| Hermes hook | Hook event | When |
-| --- | --- | --- |
-| `pre_llm_call` | `session-start` | First turn of a session only; the output is context for that turn |
-| `pre_tool_call` | `guard-bash` | `terminal` calls; exit 2 blocks the call |
-| `transform_tool_result` | `pre-tool-use` | `read_file` and `search_files` on a vault path; the context is appended to the result |
-| `transform_tool_result` | `post-tool-use` | `write_file` and `patch` on a vault path; stamps the note and appends the findings |
-| `on_session_end` | `stop` | End of every turn; runs in the background |
-| `pre_verify` | none (git in the adapter) | After `write_file` or `patch` edits: sends the agent back, at most twice, while a vault note it changed that way this turn is uncommitted or not pushed. Shared project memory is left out, and a branch with no upstream skips the push check. Shell and MCP writes do not trigger it |
-
-Hermes has no channel for context before a tool runs, so a write gets no
-authoring contract first; the `maintain-llmos` skill carries it. A Hermes
-shell hook (`hooks:` in `config.yaml`) cannot replace a tool result, which
-is why the adapter is a plugin. Every adapter error returns no result: an
-error raised in `pre_tool_call` makes Hermes block the tool call.
-
-Relative paths resolve against the call's `workdir`, then the session cwd
-that Hermes records (`get_session_cwd`), then `TERMINAL_CWD`. As for
-Claude, the guard does not follow a `cd` inside a command, and it does not
-see `execute_code` or other tools that run code.
-
-The same plugin registers a Hermes memory provider, `llmos`
-(`hermes/memory_provider.py`). Hermes uses it only in a profile whose
-`config.yaml` sets `memory.provider: llmos`. It delegates to `repisodic`:
-it injects `repisodic session-start` into the system prompt and gives Hermes
-`memory_save`, `memory_search`, and `memory_forget` backed by `repisodic`. The
-scope comes from the session's folder (`cwd`, then `TERMINAL_CWD`, else
-`personal`). Subagent, cron, and flush sessions read memory but never write
-it. `llmos doctor` fails a profile without `memory.provider: llmos`.
 
 The stamp writes through the frontmatter serializer in
 `blood/crates/llmos-core/src/frontmatter.blood`,

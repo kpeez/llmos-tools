@@ -24,7 +24,7 @@ export const VERSION_FILES = [
   "cli/package.json",
   "blood/crates/llmos-core/lib.blood",
 ];
-const SHIPPED = ["blood", "hooks", "skills", "hermes", "opencode", "scripts"];
+const SHIPPED = ["blood", "hooks", "skills", "opencode", "scripts"];
 const LEVELS = ["major", "minor", "patch"] as const;
 type Level = (typeof LEVELS)[number];
 const JSON_VERSION_LINE = /^(\s*"version":\s*")([^"]+)(")/m;

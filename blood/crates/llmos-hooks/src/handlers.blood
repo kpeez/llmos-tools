@@ -305,7 +305,7 @@ pub fn pre_tool_use_context(data_obj: str) -> Option<str> needs { std.sys.Env, s
     }
 }
 
-// ---------- Guard / guard-bash (cli/src/hooks/pre-tool-use.ts) ----------
+// ---------- Shell guard ----------
 
 priv fn guard_folders(raw_obj: str, process_cwd: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     let folders: Vec<str> = []
@@ -365,7 +365,6 @@ pub fn hook_agent(data_obj: str) -> str needs { std.sys.Env } {
     let pr = std.sys.Env.var("PLUGIN_ROOT") ?? (std.sys.Env.var("CLAUDE_PLUGIN_ROOT") ?? "")
     if pr.contains("/.codex/") { return "codex" }
     if pr.contains("/.gemini/") { return "agy" }
-    if pr.contains("/.hermes/") { return "hermes" }
     if pr.contains("/.claude/") { return "claude" }
     if pr.contains("/opencode/") { return "opencode" }
     if !(std.sys.Env.var("ANTIGRAVITY_CLI") ?? "").is_empty() { return "agy" }
@@ -417,14 +416,14 @@ priv fn find_linked_project_docs(cwd: str, root: str) -> Option<(str, str)> need
     .None
 }
 
-pub fn cloud_attach_hint(hooks_script: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+pub fn cloud_attach_hint(_hooks_script: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     let remote = std.sys.Env.var("CLAUDE_CODE_REMOTE") ?? ""
     let root = std.sys.Env.var("LLMOS_ROOT") ?? ""
     let repo = std.sys.Env.var("LLMOS_VAULT_REPO") ?? ""
     if remote != "true" || root.is_empty() || repo.is_empty() || path_exists(root) {
         return .None
     }
-    .Some("The llmOS vault is not in this cloud session yet. Before other work, attach it: call the add_repo tool for $repo, clone it to $root as the tool result says, and call register_repo_root with that directory. Then run `echo '{}' | bun $hooks_script session-start` and treat its output as session context: it gives the llmOS vault rules and starts the search index build.")
+    .Some("The llmOS vault is not in this cloud session yet. Before other work, attach it: call the add_repo tool for $repo, clone it to $root as the tool result says, and call register_repo_root with that directory. Then run `echo '{}' | llmos hook session-start` and treat its output as session context: it gives the llmOS vault rules and starts the search index build.")
 }
 
 // ---------- Dirty flag (cli/src/dirty.ts) ----------
@@ -594,10 +593,6 @@ pub fn handle_pre_tool_use(raw_obj: str, data_obj: str, process_cwd: str) -> Hoo
         .None
     }
     .PreToolUse { context: ctx, denial }
-}
-
-pub fn handle_guard_bash(raw_obj: str, process_cwd: str) -> HookResult needs { std.sys.Env, std.sys.Fs, ShellGuard } {
-    .GuardBash { denial: guard_denial(raw_obj, process_cwd) }
 }
 
 pub fn handle_pre_invocation(raw_obj: str) -> HookResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {

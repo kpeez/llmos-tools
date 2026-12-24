@@ -4,7 +4,7 @@
  * Claude Code. Install it as a real file: OpenCode skips a plugin whose file
  * is a symbolic link.
  *
- *   cp ~/.local/share/llmos/current/opencode/llmos.ts ~/.config/opencode/plugins/llmos.ts
+ *   cp <checkout>/opencode/llmos.ts ~/.config/opencode/plugins/llmos.ts
  *
  * Every adapter failure lets the tool call run; only a guard denial fails it.
  */
