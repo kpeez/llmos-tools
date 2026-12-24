@@ -1,0 +1,10 @@
+Package {
+    name: "llmos_vault"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_caps: [.Env, .Fs, .Process, .Clock, .Random]
+    deps: [
+        Dep { name: "llmos-frontmatter", source: .Path { path: "../llmos-frontmatter" }, caps: [] }
+    ]
+}

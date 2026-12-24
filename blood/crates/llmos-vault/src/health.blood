@@ -1,0 +1,293 @@
+namespace llmos_vault
+
+// ============================================================================
+// Vault Health Report (`cli/src/health.ts`)
+// ============================================================================
+
+pub const DISCOVER_NOTE: str = "categories/Knowledge.md"
+pub const DISCOVER_PROPERTY: str = "discovered"
+pub const DISCOVER_MAX_AGE_DAYS: i64 = 10
+
+pub const DIGEST_NOTE: str = "categories/Reviews.md"
+pub const DIGEST_PROPERTY: str = "digested"
+pub const DIGEST_MAX_AGE_DAYS: i64 = 3
+
+pub const RUN_RECORD_CLOCK_SKEW_DAYS: i64 = 1
+
+@derive(Copy, Eq, Show)
+pub enum Profile {
+    Llmos
+    Core
+}
+
+pub struct RunRecord {
+    pub job: str
+    pub command: str
+    pub note: str
+    pub property: str
+    pub max_age_days: i64
+}
+
+pub fn run_records() -> Vec<RunRecord> {
+    [
+        RunRecord {
+            job: "discover"
+            command: "llmos discover"
+            note: DISCOVER_NOTE
+            property: DISCOVER_PROPERTY
+            max_age_days: DISCOVER_MAX_AGE_DAYS
+        }
+        RunRecord {
+            job: "daily-activity"
+            command: "llmos daily activity"
+            note: DIGEST_NOTE
+            property: DIGEST_PROPERTY
+            max_age_days: DIGEST_MAX_AGE_DAYS
+        }
+    ]
+}
+
+@derive(Eq, Show)
+pub struct OverdueJob {
+    pub job: str
+    pub last_success: Option<str>
+    pub max_age_days: i64
+}
+
+@derive(Eq, Show)
+pub struct SchemaViolation {
+    pub path: str
+    pub message: str
+}
+
+@derive(Eq, Show)
+pub struct VaultHealth {
+    pub orphans: Vec<str>
+    pub dead_ends: Vec<str>
+    pub unresolved_links: Vec<UnresolvedLink>
+    pub schema_violations: Vec<SchemaViolation>
+    pub stale_inbox: Vec<str>
+    pub overdue_jobs: Vec<OverdueJob>
+}
+
+@derive(Eq, Show)
+pub struct QmdSection {
+    pub qmd_gaps: Vec<str>
+    pub qmd_unembedded: Option<u64>
+    pub qmd_notice: Option<str>
+}
+
+@derive(Copy)
+pub struct HealthOptions {
+    pub profile: Profile = .Llmos
+    pub stale_after_days: i64 = 14
+    pub today: i64
+}
+
+priv fn has_valid_category(note: Note, hubs: Set<str>) -> bool {
+    let .Some(cv) = note.properties.get_view("categories") else { return false }
+    match cv {
+        .List(items) => {
+            for item in items {
+                if is_valid_category(item, hubs) {
+                    return true
+                }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+priv fn is_template_note(note: Note) -> bool {
+    note.path.starts_with("$TEMPLATES_DIR/")
+}
+
+priv fn health_schema_violations(model: VaultModel, profile: Profile, new_notes: Set<str>) -> Vec<SchemaViolation> {
+    if !(profile is .Llmos) {
+        return []
+    }
+    let report = collect_errors_with_untracked(model, new_notes)
+    let out: Vec<SchemaViolation> = Vec.with_capacity(report.errors.len())
+    for err in report.errors {
+        match (try err.find(": ")) {
+            .Ok(at) => out.push(SchemaViolation {
+                path: slice_str(err, 0, at)
+                message: slice_str(err, at + 2, err.len())
+            })
+            .Err(NotFound) => out.push(SchemaViolation { path: err.clone(), message: "" })
+        }
+    }
+    out
+}
+
+priv fn stale_inbox(model: VaultModel, stale_after_days: i64, today: i64, profile: Profile) -> Vec<str> {
+    let stale: Vec<str> = []
+    for note in model.notes {
+        let inbox = match profile {
+            .Llmos => is_inbox_drop(note.path)
+            .Core => note.path.starts_with("inbox/")
+        }
+        if !inbox { continue }
+        let created_day: Option<i64> = match note.properties.get_view("created") {
+            .Some(.Str(s)) => parse_day(s)
+            _ => .None
+        }
+        let is_stale = match created_day {
+            .None => true
+            .Some(cd) => today - cd >= stale_after_days
+        }
+        if is_stale {
+            stale.push(note.path.clone())
+        }
+    }
+    stale.sort_by { a, b => cmp_utf16(a, b) }
+    stale
+}
+
+priv fn overdue_jobs(model: VaultModel, profile: Profile, today: i64) -> Vec<OverdueJob> {
+    if !(profile is .Llmos) {
+        return []
+    }
+    let out: Vec<OverdueJob> = []
+    for rec in run_records() {
+        let raw_val: Option<str> = match model.note_index_by_path(rec.note) {
+            .Some(idx) => {
+                match model.notes[idx].properties.get_view(rec.property) {
+                    .Some(.Str(s)) => .Some(s.clone())
+                    _ => .None
+                }
+            }
+            .None => .None
+        }
+        let fresh = match raw_val {
+            .Some(s) => {
+                match parse_day(s) {
+                    .Some(day) => (day - today) <= RUN_RECORD_CLOCK_SKEW_DAYS && (today - day) <= rec.max_age_days
+                    .None => false
+                }
+            }
+            .None => false
+        }
+        if !fresh {
+            out.push(OverdueJob {
+                job: rec.job.clone()
+                last_success: raw_val
+                max_age_days: rec.max_age_days
+            })
+        }
+    }
+    out
+}
+
+pub fn vault_health_with_untracked(
+    model: VaultModel,
+    options: HealthOptions,
+    new_notes: Set<str>,
+) -> VaultHealth {
+    let llmos = options.profile is .Llmos
+    let hubs = category_hubs(model)
+    let links = model.link_findings(
+        { note => llmos && has_valid_category(note, hubs) },
+        { note => llmos && is_template_note(note) },
+        { note => llmos && is_memory_note(note.path) },
+    )
+    VaultHealth {
+        orphans: links.orphans
+        dead_ends: links.dead_ends
+        unresolved_links: links.unresolved_links
+        schema_violations: health_schema_violations(model, options.profile, new_notes)
+        stale_inbox: stale_inbox(model, options.stale_after_days, options.today, options.profile)
+        overdue_jobs: overdue_jobs(model, options.profile, options.today)
+    }
+}
+
+pub fn vault_health(model: VaultModel, options: HealthOptions) -> VaultHealth needs { std.sys.Process } {
+    let new_notes = if options.profile is .Llmos { untracked_markdown(model.root) } else { Set.new() }
+    vault_health_with_untracked(model, options, new_notes)
+}
+
+pub fn qmd_section(
+    model: VaultModel,
+    indexed: Option<Set<str>>,
+    collection: str,
+    unembedded: Option<u64>,
+) -> QmdSection {
+    let .Some(idx_set) = indexed else {
+        return QmdSection {
+            qmd_gaps: []
+            qmd_unembedded: unembedded
+            qmd_notice: .Some("qmd unavailable or collection '$collection' not found; qmd-gap section skipped")
+        }
+    }
+    let gaps: Vec<str> = []
+    for note in model.notes {
+        if !idx_set.contains(note.path) {
+            gaps.push(note.path.clone())
+        }
+    }
+    for b in model.broken_links {
+        if !idx_set.contains(b.path) {
+            gaps.push(b.path.clone())
+        }
+    }
+    gaps.sort_by { a, b => cmp_utf16(a, b) }
+    QmdSection {
+        qmd_gaps: move gaps
+        qmd_unembedded: unembedded
+        qmd_notice: .None
+    }
+}
+
+pub fn is_health_clean(health: VaultHealth, qmd: QmdSection) -> bool {
+    health.orphans.is_empty()
+        && health.dead_ends.is_empty()
+        && health.unresolved_links.is_empty()
+        && health.schema_violations.is_empty()
+        && health.stale_inbox.is_empty()
+        && health.overdue_jobs.is_empty()
+        && qmd.qmd_gaps.is_empty()
+}
+
+priv fn join_comma_or_none(items: [str]) -> str {
+    if items.is_empty() {
+        return "none"
+    }
+    let b = std.text.Builder.new()
+    for i in 0..items.len() {
+        if i > 0 { b.push_str(", ") }
+        b.push_str(items[i])
+    }
+    b.finish()
+}
+
+pub fn health_summary(health: VaultHealth, qmd: QmdSection) -> str {
+    let unres_strs: Vec<str> = []
+    for l in health.unresolved_links {
+        unres_strs.push("${l.referrer} -> ${l.target}")
+    }
+    let schema_strs: Vec<str> = []
+    for v in health.schema_violations {
+        schema_strs.push("${v.path}: ${v.message}")
+    }
+    let job_strs: Vec<str> = []
+    for j in health.overdue_jobs {
+        let ls = j.last_success ?? "missing or unreadable"
+        job_strs.push("${j.job} (last success: $ls; max ${j.max_age_days} days)")
+    }
+    let out = std.text.Builder.new()
+    out.push_str("orphans (${health.orphans.len()}): ${join_comma_or_none(health.orphans)}\n")
+    out.push_str("dead-ends (${health.dead_ends.len()}): ${join_comma_or_none(health.dead_ends)}\n")
+    out.push_str("unresolved links (${health.unresolved_links.len()}): ${join_comma_or_none(unres_strs)}\n")
+    out.push_str("schema violations (${health.schema_violations.len()}): ${join_comma_or_none(schema_strs)}\n")
+    out.push_str("stale inbox (${health.stale_inbox.len()}): ${join_comma_or_none(health.stale_inbox)}\n")
+    out.push_str("overdue jobs (${health.overdue_jobs.len()}): ${join_comma_or_none(job_strs)}\n")
+    out.push_str("qmd gaps (${qmd.qmd_gaps.len()}): ${join_comma_or_none(qmd.qmd_gaps)}")
+    if qmd.qmd_unembedded is .Some(n) && n > 0 {
+        out.push_str("\nqmd unembedded: $n documents need embedding (run llmos reindex)")
+    }
+    if qmd.qmd_notice is .Some(notice) {
+        out.push_str("\nqmd notice: $notice")
+    }
+    out.finish()
+}

@@ -1,0 +1,962 @@
+namespace llmos_vault
+
+// ============================================================================
+// Shared layout constants, calendar days, code spans, path confinement,
+// SHA-256 hex, and error types for `llmos_vault`.
+// ============================================================================
+
+pub const DAILY_DIR: str = "daily"
+pub const RAW_DIR: str = "raw"
+pub const MEMORY_DIR: str = "memory"
+pub const MEMORY_INDEX: str = "MEMORY.md"
+pub const TEMPLATES_DIR: str = "categories/templates"
+pub const SCHEMA_NOTE: str = "schema.md"
+pub const AUTHORING_NOTE: str = "authoring.md"
+pub const INGEST_CONTRACT_NOTE: str = "ingest-contract.md"
+
+pub const MARKER_START: str = "<!-- llmos-activity:start"
+pub const MARKER_END: str = "<!-- llmos-activity:end -->"
+pub const THOUGHTS_HEADING: str = "## Thoughts"
+
+@derive(Eq, Show)
+pub enum VaultError {
+    NotFound { message: str }
+    Ambiguous { message: str, candidates: Vec<str> }
+    WriteRefused { message: str }
+    MachineOwnedBlock { message: str }
+    Usage { message: str }
+    Frontmatter { error: llmos_frontmatter.FrontmatterError }
+    Io { message: str }
+    Other { message: str }
+}
+
+pub fn VaultError.message(e: VaultError) -> str {
+    match e {
+        .NotFound { message } => message.clone()
+        .Ambiguous { message, .. } => message.clone()
+        .WriteRefused { message } => message.clone()
+        .MachineOwnedBlock { message } => message.clone()
+        .Usage { message } => message.clone()
+        .Frontmatter { error } => error.message()
+        .Io { message } => message.clone()
+        .Other { message } => message.clone()
+    }
+}
+
+pub fn VaultError.error_name(e: VaultError) -> str {
+    match e {
+        .NotFound { .. } => "not-found"
+        .Ambiguous { .. } => "ambiguous"
+        .WriteRefused { .. } => "WriteRefused"
+        .MachineOwnedBlock { .. } => "MachineOwnedBlock"
+        .Usage { .. } => "UsageError"
+        .Frontmatter { error } => error.error_name()
+        .Io { .. } => "IoError"
+        .Other { .. } => "Error"
+    }
+}
+
+// ============================================================================
+// String & Path Utilities
+// ============================================================================
+
+pub fn slice_str(s: str, a: u64, b: u64) -> str {
+    let v: view str = s[a..b]
+    v.to_owned()
+}
+
+/// Push the UTF-8 character starting at byte offset `i` of `s` into `out` and return the next byte offset.
+pub fn push_char_at(mut out: std.text.Builder, s: str, i: u64) -> u64 {
+    let b = s.byte(i)
+    if b < 0x80 {
+        out.push_byte(b)
+        i + 1
+    } else {
+        let d = std.text.decode_char(s, i)
+        let _ = out.push_scalar(d.c)
+        i + d.len
+    }
+}
+
+pub fn to_lower_unicode(s: str) -> str {
+    let b = std.text.Builder.new()
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let d = std.text.decode_char(s, i)
+        let lc = std.text.lower_char(d.c)
+        let _ = b.push_scalar(lc)
+        i += d.len
+    }
+    b.finish()
+}
+
+pub fn to_lower_ascii(s: str) -> str {
+    let b = std.text.Builder.new()
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = s.byte(i)
+        if ch >= 'A' && ch <= 'Z' {
+            b.push_byte(ch + 32)
+            i += 1
+        } else if ch < 0x80 {
+            b.push_byte(ch)
+            i += 1
+        } else {
+            let d = std.text.decode_char(s, i)
+            let _ = b.push_scalar(d.c)
+            i += d.len
+        }
+    }
+    b.finish()
+}
+
+pub fn normalize_line_endings(s: str) -> str {
+    if !s.contains("\r") {
+        return s.clone()
+    }
+    let b = std.text.Builder.new()
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = s.byte(i)
+        if ch == '\r' {
+            b.push_byte('\n')
+            if i + 1 < n && s.byte(i + 1) == '\n' {
+                i += 2
+            } else {
+                i += 1
+            }
+        } else if ch < 0x80 {
+            b.push_byte(ch)
+            i += 1
+        } else {
+            let d = std.text.decode_char(s, i)
+            let _ = b.push_scalar(d.c)
+            i += d.len
+        }
+    }
+    b.finish()
+}
+
+/// Compare two strings in JS UTF-16 code-unit order (matches JS `a < b ? -1 : a > b ? 1 : 0`).
+pub fn cmp_utf16(a: str, b: str) -> Ordering {
+    let ia: u64 = 0
+    let ib: u64 = 0
+    let na = a.len()
+    let nb = b.len()
+    while ia < na && ib < nb {
+        let da = std.text.decode_char(a, ia)
+        let db = std.text.decode_char(b, ib)
+        if da.c != db.c {
+            // Convert both scalar values to first UTF-16 code unit for exact JS order:
+            // BMP U+0000..U+FFFF -> code point itself; astral U+10000.. -> high surrogate 0xD800..0xDBFF
+            let ua: u32 = if da.c > 0xFFFF { 0xD800 + ((da.c - 0x10000) >> 10) } else { da.c }
+            let ub: u32 = if db.c > 0xFFFF { 0xD800 + ((db.c - 0x10000) >> 10) } else { db.c }
+            if ua != ub {
+                return if ua < ub { Ordering.Less } else { Ordering.Greater }
+            }
+            // Same high surrogate -> compare low surrogate
+            let la: u32 = 0xDC00 + ((da.c - 0x10000) & 0x3FF)
+            let lb: u32 = 0xDC00 + ((db.c - 0x10000) & 0x3FF)
+            return if la < lb { Ordering.Less } else { Ordering.Greater }
+        }
+        ia += da.len
+        ib += db.len
+    }
+    if ia < na {
+        Ordering.Greater
+    } else if ib < nb {
+        Ordering.Less
+    } else {
+        Ordering.Equal
+    }
+}
+
+/// Path order: vault-relative paths compared folder by folder (`/` treated as `\0`),
+/// using JS UTF-16 order to match `comparePaths` in `cli/src/vault.ts`.
+pub fn compare_paths(a: str, b: str) -> Ordering {
+    let ia: u64 = 0
+    let ib: u64 = 0
+    let na = a.len()
+    let nb = b.len()
+    while ia < na && ib < nb {
+        let da = std.text.decode_char(a, ia)
+        let db = std.text.decode_char(b, ib)
+        let ca: u32 = if da.c == '/' { 0 } else { da.c }
+        let cb: u32 = if db.c == '/' { 0 } else { db.c }
+        if ca != cb {
+            let ua: u32 = if ca > 0xFFFF { 0xD800 + ((ca - 0x10000) >> 10) } else { ca }
+            let ub: u32 = if cb > 0xFFFF { 0xD800 + ((cb - 0x10000) >> 10) } else { cb }
+            if ua != ub {
+                return if ua < ub { Ordering.Less } else { Ordering.Greater }
+            }
+            let la: u32 = 0xDC00 + ((ca - 0x10000) & 0x3FF)
+            let lb: u32 = 0xDC00 + ((cb - 0x10000) & 0x3FF)
+            return if la < lb { Ordering.Less } else { Ordering.Greater }
+        }
+        ia += da.len
+        ib += db.len
+    }
+    if ia < na {
+        Ordering.Greater
+    } else if ib < nb {
+        Ordering.Less
+    } else {
+        Ordering.Equal
+    }
+}
+
+pub fn json_quote(s: str) -> str {
+    let w = std.json.Writer.new()
+    w.str(s)
+    w.finish()
+}
+
+pub fn sha256_hex(data: [u8]) -> str {
+    let digest = std.crypto.sha256(data)
+    let b = std.text.Builder.new()
+    for i in 0u64..32 {
+        let byte = digest[i]
+        let hi = (byte >> 4) & 0x0F
+        let lo = byte & 0x0F
+        b.push_byte(if hi < 10 { '0' + hi } else { 'a' + (hi - 10) })
+        b.push_byte(if lo < 10 { '0' + lo } else { 'a' + (lo - 10) })
+    }
+    b.finish()
+}
+
+pub fn sha256_hex_str(s: str) -> str {
+    sha256_hex(s)
+}
+
+pub fn is_capture_note(path: str) -> bool {
+    // Matches /^raw\/[^/]+\/source\.md$/
+    if !path.starts_with("raw/") || !path.ends_with("/source.md") {
+        return false
+    }
+    let mid_start: u64 = 4
+    let mid_end = path.len() - 10
+    if mid_end <= mid_start {
+        return false
+    }
+    for i in mid_start..mid_end {
+        if path.byte(i) == '/' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn is_inbox_drop(path: str) -> bool {
+    path.starts_with("raw/") && !is_capture_note(path)
+}
+
+pub fn is_memory_note(path: str) -> bool {
+    // Matches /^projects\/[^/]+\/memory\/.+\.md$/
+    if !path.starts_with("projects/") || !path.ends_with(".md") {
+        return false
+    }
+    let slash2 = path.find_from("/", 9) catch { NotFound => return false }
+    if slash2 <= 9 {
+        return false
+    }
+    let rest: view str = path[(slash2 + 1)..]
+    rest.starts_with("memory/") && rest.len() > 10
+}
+
+pub fn path_basename(p: str) -> str {
+    let end = p.len()
+    while end > 1 && p.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let i = end
+    while i > 0 && p.byte(i - 1) != '/' {
+        i -= 1
+    }
+    slice_str(p, i, end)
+}
+
+pub fn path_basename_no_ext(p: str, suffix: str) -> str {
+    let base = path_basename(p)
+    if base.ends_with(suffix) && base.len() >= suffix.len() {
+        slice_str(base, 0, base.len() - suffix.len())
+    } else {
+        base
+    }
+}
+
+pub fn path_dirname(p: str) -> str {
+    if p.is_empty() {
+        return "."
+    }
+    let end = p.len()
+    while end > 1 && p.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let i = end
+    while i > 0 && p.byte(i - 1) != '/' {
+        i -= 1
+    }
+    if i == 0 {
+        "."
+    } else if i == 1 {
+        "/"
+    } else {
+        slice_str(p, 0, i - 1)
+    }
+}
+
+pub fn path_extname(p: str) -> str {
+    let base = path_basename(p)
+    let i = base.len()
+    while i > 0 {
+        i -= 1
+        if base.byte(i) == '.' {
+            if i == 0 {
+                return ""
+            }
+            return slice_str(base, i, base.len())
+        }
+    }
+    ""
+}
+
+pub fn path_join(a: str, b: str) -> str {
+    if a.is_empty() || a == "." {
+        return posix_normalize(b)
+    }
+    if b.is_empty() {
+        return posix_normalize(a)
+    }
+    let joined = if a.ends_with("/") { "$a$b" } else { "$a/$b" }
+    posix_normalize(joined)
+}
+
+/// Exact Node `path.posix.normalize`.
+pub fn posix_normalize(p: str) -> str {
+    if p.is_empty() {
+        return "."
+    }
+    let is_abs = p.starts_with("/")
+    let trailing_slash = p.ends_with("/")
+    let parts = p.split("/")
+    let stack: Vec<str> = []
+    for seg in parts {
+        if seg.is_empty() || seg == "." {
+            continue
+        }
+        if seg == ".." {
+            if stack.len() > 0 && stack[stack.len() - 1] != ".." {
+                stack.truncate(stack.len() - 1)
+            } else if !is_abs {
+                stack.push("..")
+            }
+        } else {
+            stack.push(seg.clone())
+        }
+    }
+    if stack.is_empty() {
+        return if is_abs { "/" } else if trailing_slash { "./" } else { "." }
+    }
+    let b = std.text.Builder.new()
+    if is_abs {
+        b.push_byte('/')
+    }
+    for i in 0..stack.len() {
+        if i > 0 {
+            b.push_byte('/')
+        }
+        b.push_str(stack[i])
+    }
+    if trailing_slash {
+        b.push_byte('/')
+    }
+    b.finish()
+}
+
+pub fn path_resolve_abs(root: str, rel: str) -> str {
+    if rel.starts_with("/") {
+        posix_normalize(rel)
+    } else if root.ends_with("/") {
+        posix_normalize("$root$rel")
+    } else {
+        posix_normalize("$root/$rel")
+    }
+}
+
+priv fn strip_trailing_slash(p: str) -> str {
+    let end = p.len()
+    while end > 1 && p.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let trimmed = slice_str(p, 0, end)
+    if trimmed == "./" { "." } else { trimmed }
+}
+
+priv fn split_clean_segments(p: str) -> Vec<str> {
+    if p == "/" || p == "." || p.is_empty() {
+        return []
+    }
+    let stripped = if p.starts_with("/") { slice_str(p, 1, p.len()) } else { p.clone() }
+    if stripped.is_empty() { [] } else { stripped.split("/") }
+}
+
+pub fn path_relative(from: str, to: str) -> str {
+    let f = strip_trailing_slash(posix_normalize(from))
+    let t = strip_trailing_slash(posix_normalize(to))
+    if f == t {
+        return ""
+    }
+    let fp = split_clean_segments(f)
+    let tp = split_clean_segments(t)
+    let common: u64 = 0
+    while common < fp.len() && common < tp.len() && fp[common] == tp[common] {
+        common += 1
+    }
+    let out: Vec<str> = []
+    for _ in common..fp.len() {
+        out.push("..")
+    }
+    for i in common..tp.len() {
+        out.push(tp[i].clone())
+    }
+    let b = std.text.Builder.new()
+    for i in 0..out.len() {
+        if i > 0 {
+            b.push_byte('/')
+        }
+        b.push_str(out[i])
+    }
+    b.finish()
+}
+
+// ============================================================================
+// Vault File Confinement (`cli/src/vault-file.ts`)
+// ============================================================================
+
+pub struct VaultFile {
+    priv real_path: str
+}
+
+pub fn VaultFile.real_path(file: VaultFile) -> str {
+    file.real_path.clone()
+}
+
+/// Whether `path` is `folder` itself or inside it.
+pub fn within(folder: str, path: str) -> bool {
+    let nf = strip_trailing_slash(posix_normalize(folder))
+    let np = strip_trailing_slash(posix_normalize(path))
+    if nf == np {
+        return true
+    }
+    if nf == "/" {
+        return np.starts_with("/")
+    }
+    if nf == "." {
+        return !np.starts_with("/") && np != ".." && !np.starts_with("../")
+    }
+    np.starts_with("$nf/")
+}
+
+pub fn has_dot_segment(rel: str) -> bool {
+    for part in rel.split("/") {
+        if part.starts_with(".") {
+            return true
+        }
+    }
+    false
+}
+
+/// Lexical containment check (matching `insideVault` in `cli/src/vault-file.ts`).
+pub fn inside_vault(root: str, relative: str) -> str fails { VaultError } {
+    let norm_root = strip_trailing_slash(posix_normalize(root))
+    if relative.is_empty() || relative.starts_with("/") {
+        fail VaultError.WriteRefused {
+            message: "'$relative' is not a path inside the vault"
+        }
+    }
+    let abs = strip_trailing_slash(path_resolve_abs(norm_root, relative))
+    if !within(norm_root, abs) || abs == norm_root {
+        fail VaultError.WriteRefused {
+            message: "'$relative' is not a path inside the vault"
+        }
+    }
+    abs
+}
+
+pub fn real_target(root: str, relative: str) -> str needs { std.sys.Fs } fails { VaultError } {
+    let abs = inside_vault(root, relative)?
+    let real_root = std.sys.Fs.resolve(root) catch {
+        e => fail VaultError.Io { message: "failed to resolve vault root '$root': ${e.path}" }
+    }
+    let real = std.sys.Fs.resolve(abs) catch {
+        e => {
+            if e.kind is .NotFound {
+                let exists_link = match (try std.sys.Fs.exists(abs)) {
+                    .Ok(v) => v
+                    .Err(std.sys.IoError { .. }) => false
+                }
+                if exists_link {
+                    fail VaultError.WriteRefused {
+                        message: "'$relative' is a link to a missing file"
+                    }
+                }
+                fail VaultError.NotFound { message: "ENOENT: '$relative'" }
+            }
+            fail VaultError.Io { message: "failed to resolve '$relative'" }
+        }
+    }
+    if !within(real_root, real) {
+        fail VaultError.WriteRefused {
+            message: "'$relative' resolves to $real, which is outside the vault"
+        }
+    }
+    real
+}
+
+/// The sole constructor of `VaultFile`: regular file inside real vault root, no dot folders.
+pub fn resolve_in_vault(root: str, relative: str) -> VaultFile needs { std.sys.Fs } fails { VaultError } {
+    let abs = inside_vault(root, relative)?
+    let lex_rel = path_relative(posix_normalize(root), abs)
+    if has_dot_segment(lex_rel) {
+        fail VaultError.WriteRefused {
+            message: "'$relative' is in a dot folder, which the vault code does not touch"
+        }
+    }
+    let real = real_target(root, relative)?
+    let real_root = std.sys.Fs.resolve(root) catch {
+        _ => fail VaultError.Io { message: "failed to resolve vault root" }
+    }
+    let real_rel = path_relative(real_root, real)
+    if has_dot_segment(real_rel) {
+        fail VaultError.WriteRefused {
+            message: "'$relative' resolves into a dot folder"
+        }
+    }
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(real)) catch {
+        e => {
+            if e.kind is .NotFound {
+                fail VaultError.NotFound { message: "ENOENT: '$relative'" }
+            }
+            fail VaultError.Io { message: "stat failed on '$relative'" }
+        }
+    }
+    if !(st.kind is .File) {
+        fail VaultError.WriteRefused {
+            message: "'$relative' is not a regular file"
+        }
+    }
+    VaultFile { real_path: real }
+}
+
+pub fn read_text_file(file: VaultFile) -> str needs { std.sys.Fs } fails { VaultError } {
+    let raw = std.sys.Fs.read_text(file.real_path) catch {
+        std.sys.IoError { .. } => fail VaultError.Io { message: "failed to read '${file.real_path}'" }
+        std.Malformed { .. } => fail VaultError.Other { message: "file '${file.real_path}' is not valid UTF-8" }
+    }
+    normalize_line_endings(raw)
+}
+
+pub fn read_walked_note(root: str, relative: str) -> str needs { std.sys.Fs } fails { VaultError } {
+    let abs = inside_vault(root, relative)?
+    let raw = std.sys.Fs.read_text(abs) catch {
+        std.sys.IoError { .. } => fail VaultError.Io { message: "failed to read '$relative'" }
+        std.Malformed { .. } => fail VaultError.Other { message: "file '$relative' is not valid UTF-8" }
+    }
+    normalize_line_endings(raw)
+}
+
+/// Case-preserving component-by-component symlink resolution (matches `realpath` in `authoring.ts`).
+pub fn realpath_case_preserving(path: str) -> str needs { std.sys.Fs } {
+    let abs = if path.starts_with("/") {
+        path.clone()
+    } else {
+        match (try std.sys.Fs.resolve(".")) {
+            .Ok(cwd) => path_join(cwd, path)
+            .Err(std.sys.IoError { .. }) => path.clone()
+        }
+    }
+    let seen: Map<str, Option<str>> = Map.new()
+    let (res, _) = join_real_path("", abs, mut seen, 0)
+    res
+}
+
+priv fn join_real_path(
+    start: str,
+    rest: str,
+    mut seen: Map<str, Option<str>>,
+    depth: u64,
+) -> (str, bool) needs { std.sys.Fs } {
+    if depth > 64 {
+        return (path_join(start, rest), false)
+    }
+    let current = start.clone()
+    let remaining = rest.clone()
+    if remaining.starts_with("/") {
+        remaining = slice_str(remaining, 1, remaining.len())
+        current = "/"
+    }
+    while !remaining.is_empty() {
+        let name: str = ""
+        match (try remaining.find("/")) {
+            .Ok(slash) => {
+                name = slice_str(remaining, 0, slash)
+                remaining = slice_str(remaining, slash + 1, remaining.len())
+            }
+            .Err(NotFound) => {
+                name = remaining.clone()
+                remaining = ""
+            }
+        }
+        if name.is_empty() || name == "." {
+            continue
+        }
+        if name == ".." {
+            if !current.is_empty() {
+                let cut_opt: Option<u64> = for idx in 0..current.len() {
+                    let rev = current.len() - 1 - idx
+                    if current.byte(rev) == '/' {
+                        break .Some(rev)
+                    }
+                } else { .None }
+                let (head, tail) = match cut_opt {
+                    .Some(cut) => {
+                        let t = slice_str(current, cut + 1, current.len())
+                        let h = if cut == 0 { "/" } else { slice_str(current, 0, cut) }
+                        (h, t)
+                    }
+                    .None => ("", current.clone())
+                }
+                if tail == ".." {
+                    current = if head.is_empty() { "../.." } else { "$head/../.." }
+                } else {
+                    current = head
+                }
+            } else {
+                current = ".."
+            }
+            continue
+        }
+        let next = if current.is_empty() {
+            name.clone()
+        } else if current == "/" {
+            "/$name"
+        } else {
+            "$current/$name"
+        }
+        let is_sym = try {
+            std.sys.Fs.lstat(next)?.kind is .Symlink
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !is_sym {
+            current = next
+            continue
+        }
+        if seen.get_view(next) is .Some(known_opt) {
+            match known_opt {
+                .Some(known) => {
+                    current = known.clone()
+                    continue
+                }
+                .None => {
+                    let tail_p = if remaining.is_empty() { next } else { "$next/$remaining" }
+                    return (tail_p, false)
+                }
+            }
+        }
+        seen.insert(next.clone(), .None)
+        let link_target = try {
+            std.sys.Fs.read_link(next)?
+        } catch {
+            std.sys.IoError { .. } => {
+                current = next
+                continue
+            }
+        }
+        let (resolved, ok) = join_real_path(current, link_target, mut seen, depth + 1)
+        if !ok {
+            let tail_p = if remaining.is_empty() { resolved } else { "$resolved/$remaining" }
+            return (tail_p, false)
+        }
+        current = resolved.clone()
+        seen.insert(next, .Some(resolved))
+    }
+    (current, true)
+}
+
+// ============================================================================
+// Calendar Days (`cli/src/daily.ts`) — Howard Hinnant civil/days algorithms
+// ============================================================================
+
+/// Civil date `(year, month 1..12, day 1..31)` to days since 1970-01-01.
+priv fn days_from_civil(y_in: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y_in - 1 } else { y_in }
+    let era = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe = y - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+/// Days since 1970-01-01 to `(year, month 1..12, day 1..31)`.
+pub fn civil_from_days(z_in: i64) -> (i64, u64, u64) {
+    let z = z_in + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if m <= 2 { y + 1 } else { y }
+    (year, m.to_u64(), d.to_u64())
+}
+
+priv fn push_pad2(mut b: std.text.Builder, n: u64) {
+    if n < 10 {
+        b.push_byte('0')
+    }
+    b.push_u64(n)
+}
+
+priv fn push_pad4(mut b: std.text.Builder, n: u64) {
+    if n < 1000 { b.push_byte('0') }
+    if n < 100 { b.push_byte('0') }
+    if n < 10 { b.push_byte('0') }
+    b.push_u64(n)
+}
+
+pub fn iso_date(day: i64) -> str {
+    let (y, m, d) = civil_from_days(day)
+    let b = std.text.Builder.new()
+    if y < 0 {
+        b.push_byte('-')
+        push_pad4(mut b, (-y).to_u64())
+    } else {
+        push_pad4(mut b, y.to_u64())
+    }
+    b.push_byte('-')
+    push_pad2(mut b, m)
+    b.push_byte('-')
+    push_pad2(mut b, d)
+    b.finish()
+}
+
+pub fn format_utc_timestamp(ts: std.time.Timestamp, compact: bool) -> str {
+    let secs = ts.ns / 1_000_000_000
+    let rem_secs = secs % 86400
+    let adj_secs = if rem_secs < 0 { rem_secs + 86400 } else { rem_secs }
+    let day = (secs - adj_secs) / 86400
+    let (y, m, d) = civil_from_days(day)
+    let hh = (adj_secs / 3600).to_u64()
+    let mm = ((adj_secs % 3600) / 60).to_u64()
+    let ss = (adj_secs % 60).to_u64()
+    let b = std.text.Builder.new()
+    push_pad4(mut b, y.to_u64())
+    if !compact { b.push_byte('-') }
+    push_pad2(mut b, m)
+    if !compact { b.push_byte('-') }
+    push_pad2(mut b, d)
+    b.push_byte('T')
+    push_pad2(mut b, hh)
+    if !compact { b.push_byte(':') }
+    push_pad2(mut b, mm)
+    if !compact { b.push_byte(':') }
+    push_pad2(mut b, ss)
+    b.push_byte('Z')
+    b.finish()
+}
+
+/// Parse strict `YYYY-MM-DD`; returns `.None` if not a real calendar date.
+pub fn parse_day(text: str) -> Option<i64> {
+    if text.len() != 10 || text.byte(4) != '-' || text.byte(7) != '-' {
+        return .None
+    }
+    for i in 0u64..10 {
+        if i == 4 || i == 7 { continue }
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            return .None
+        }
+    }
+    let y = (std.num.parse_u64(slice_str(text, 0, 4)) ?? 0).to_i64()
+    let m = (std.num.parse_u64(slice_str(text, 5, 7)) ?? 0).to_i64()
+    let d = (std.num.parse_u64(slice_str(text, 8, 10)) ?? 0).to_i64()
+    if m < 1 || m > 12 || d < 1 || d > 31 {
+        return .None
+    }
+    let day = days_from_civil(y, m, d)
+    if iso_date(day) == text {
+        .Some(day)
+    } else {
+        .None
+    }
+}
+
+/// Append a thought paragraph under `## Thoughts` before the `llmos-activity` start marker.
+pub fn body_with_thought(body: str, thought: str) -> str fails { VaultError } {
+    if thought.contains(MARKER_START) || thought.contains(MARKER_END) {
+        fail VaultError.MachineOwnedBlock {
+            message: "refusing to write llmos-activity marker syntax into ## Thoughts -- that block is machine-owned"
+        }
+    }
+    let marker = body.find(MARKER_START) catch {
+        NotFound => fail VaultError.MachineOwnedBlock {
+            message: "note has no llmos-activity markers -- refusing to append blind"
+        }
+    }
+    let before = slice_str(body, 0, marker)
+    let after = slice_str(body, marker, body.len())
+    let at = before.find(THOUGHTS_HEADING) catch {
+        NotFound => fail VaultError.Other {
+            message: "note has no '## Thoughts' heading"
+        }
+    }
+    let start = at + THOUGHTS_HEADING.len()
+    let rest = slice_str(before, start, before.len())
+    let (section, tail) = match (try rest.find("\n## ")) {
+        .Ok(next) => (slice_str(rest, 0, next), slice_str(rest, next, rest.len()))
+        .Err(NotFound) => (rest, "")
+    }
+    let sec_end = section.len()
+    while sec_end > 0 && section.byte(sec_end - 1) == '\n' {
+        sec_end -= 1
+    }
+    let head_part = slice_str(before, 0, start)
+    let trimmed_sec = slice_str(section, 0, sec_end)
+    let trimmed_thought = thought.trim()
+    "$head_part$trimmed_sec\n\n$trimmed_thought\n$tail$after"
+}
+
+// ============================================================================
+// Inline Code Spans (`cli/src/code-spans.ts`)
+// ============================================================================
+
+pub struct CodeSpan {
+    pub start: u64
+    pub end: u64
+    pub content: str
+}
+
+priv fn is_ascii_escapable(b: u8) -> bool {
+    (b >= 0x21 && b <= 0x2F) || (b >= 0x3A && b <= 0x40) || (b >= 0x5B && b <= 0x60) || (b >= 0x7B && b <= 0x7E)
+}
+
+priv fn backtick_run_end(text: str, from: u64) -> u64 {
+    let end = from
+    while end < text.len() && text.byte(end) == '`' {
+        end += 1
+    }
+    end
+}
+
+priv fn is_blank_line_at(text: str, at: u64) -> bool {
+    if at >= text.len() || text.byte(at) != '\n' {
+        return false
+    }
+    let i = at + 1
+    while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t') {
+        i += 1
+    }
+    i < text.len() && text.byte(i) == '\n'
+}
+
+priv fn code_span_close_end(text: str, from: u64, length: u64) -> Option<u64> {
+    let i = from
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '\n' {
+            if is_blank_line_at(text, i) {
+                return .None
+            }
+            i += 1
+        } else if b == '`' {
+            let end = backtick_run_end(text, i)
+            if end - i == length {
+                return .Some(end)
+            }
+            i = end
+        } else {
+            i += 1
+        }
+    }
+    .None
+}
+
+/// Inline code spans of `text`, left to right (CommonMark rules).
+pub fn code_spans(text: str) -> Vec<CodeSpan> {
+    let spans: Vec<CodeSpan> = []
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let b = text.byte(i)
+        if b == '\\' && i + 1 < n && is_ascii_escapable(text.byte(i + 1)) {
+            i += 2
+        } else if b == '`' {
+            let open = backtick_run_end(text, i)
+            let length = open - i
+            match code_span_close_end(text, open, length) {
+                .None => i = open
+                .Some(end) => {
+                    spans.push(CodeSpan {
+                        start: i
+                        end
+                        content: slice_str(text, open, end - length)
+                    })
+                    i = end
+                }
+            }
+        } else {
+            i += 1
+        }
+    }
+    spans
+}
+
+/// Replace every non-newline character in `s` with an ASCII space, preserving UTF-8 char/byte offsets?
+/// Note: replaces each byte/char != '\n' with ' ' (keeps line counts and byte offsets for ASCII).
+pub fn blank_preserving_newlines(s: str) -> str {
+    let b = std.text.Builder.new()
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let ch = s.byte(i)
+        if ch == '\n' {
+            b.push_byte('\n')
+            i += 1
+        } else if ch < 0x80 {
+            b.push_byte(' ')
+            i += 1
+        } else {
+            // Preserve exact UTF-8 byte length so byte offsets stay aligned!
+            let d = std.text.decode_char(s, i)
+            for _ in 0..d.len {
+                b.push_byte(' ')
+            }
+            i += d.len
+        }
+    }
+    b.finish()
+}
+
+/// `text` with every inline code span blanked to spaces, keeping line breaks and byte offsets.
+pub fn blank_code_spans(text: str) -> str {
+    let spans = code_spans(text)
+    if spans.is_empty() {
+        return text.clone()
+    }
+    let out = std.text.Builder.new()
+    let copied: u64 = 0
+    for span in spans {
+        out.push_str(slice_str(text, copied, span.start))
+        out.push_str(blank_preserving_newlines(slice_str(text, span.start, span.end)))
+        copied = span.end
+    }
+    out.push_str(slice_str(text, copied, text.len()))
+    out.finish()
+}

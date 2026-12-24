@@ -4,6 +4,7 @@ Workspace {
         "crates/llmos-frontmatter/oracle"
         "crates/llmos-shell/lib"
         "crates/llmos-shell/oracle"
+        "crates/llmos-vault/oracle"
         "crates/llmos-workflows/core"
         "crates/llmos-workflows/lib"
         "crates/llmos-workflows/oracle"

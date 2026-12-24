@@ -1,0 +1,342 @@
+namespace llmos_vault
+
+// ============================================================================
+// llmOS Schema Audit (`cli/src/schema.ts`)
+// ============================================================================
+
+priv const GIT_TIMEOUT_NS: u64 = 30_000_000_000
+
+@derive(Eq, Show)
+pub struct SchemaReport {
+    pub errors: Vec<str>
+    pub checked: u64
+}
+
+pub fn is_valid_status(s: str) -> bool {
+    match s {
+        "draft" | "backlog" | "todo" | "active" | "review" | "done" | "archived" => true
+        _ => false
+    }
+}
+
+priv fn is_iso_date_format(s: str) -> bool {
+    if s.len() != 10 || s.byte(4) != '-' || s.byte(7) != '-' {
+        return false
+    }
+    for i in 0u64..10 {
+        if i == 4 || i == 7 { continue }
+        let c = s.byte(i)
+        if c < '0' || c > '9' { return false }
+    }
+    true
+}
+
+/// Matches `/^"?\[\[[^\]]+\]\]"?$/`
+priv fn is_wikilink_str(s: str) -> bool {
+    let start: u64 = if s.starts_with("\"") { 1 } else { 0 }
+    let end: u64 = if s.ends_with("\"") && s.len() > start { s.len() - 1 } else { s.len() }
+    if end < start + 5 {
+        return false
+    }
+    if s.byte(start) != '[' || s.byte(start + 1) != '[' {
+        return false
+    }
+    if s.byte(end - 2) != ']' || s.byte(end - 1) != ']' {
+        return false
+    }
+    for i in (start + 2)..(end - 2) {
+        if s.byte(i) == ']' {
+            return false
+        }
+    }
+    true
+}
+
+/// Matches `/^"?\[\[([^\]/#|]+)\]\]"?$/` and returns the plain hub name.
+priv fn plain_wikilink_name(s: str) -> Option<str> {
+    let start: u64 = if s.starts_with("\"") { 1 } else { 0 }
+    let end: u64 = if s.ends_with("\"") && s.len() > start { s.len() - 1 } else { s.len() }
+    if end < start + 5 {
+        return .None
+    }
+    if s.byte(start) != '[' || s.byte(start + 1) != '[' || s.byte(end - 2) != ']' || s.byte(end - 1) != ']' {
+        return .None
+    }
+    let inner_start = start + 2
+    let inner_end = end - 2
+    for i in inner_start..inner_end {
+        let c = s.byte(i)
+        if c == ']' || c == '/' || c == '#' || c == '|' {
+            return .None
+        }
+    }
+    .Some(slice_str(s, inner_start, inner_end))
+}
+
+priv fn property_value_json_str(v: llmos_frontmatter.PropertyValue) -> str {
+    let w = std.json.Writer.new()
+    llmos_frontmatter.write_property_value_json(mut w, v)
+    w.finish()
+}
+
+priv fn is_empty_value(v: Option<view llmos_frontmatter.PropertyValue>) -> bool {
+    let .Some(val) = v else { return true }
+    match val {
+        .Str(s) => s.is_empty()
+        .List(items) => items.is_empty()
+        .Map(entries) => entries.is_empty()
+    }
+}
+
+/// Display alias for a project link: the landing page's H1, else the slug.
+pub fn project_alias(root: str, slug: str) -> str needs { std.sys.Fs } fails { VaultError } {
+    let rel = "projects/$slug/$slug.md"
+    let file = match (try resolve_in_vault(root, rel)) {
+        .Ok(f) => f
+        .Err(.WriteRefused { .. } | .NotFound { .. }) => return slug.clone()
+        .Err(e) => fail e
+    }
+    let text = match (try read_text_file(file)) {
+        .Ok(t) => t
+        .Err(.WriteRefused { .. } | .NotFound { .. }) => return slug.clone()
+        .Err(e) => fail e
+    }
+    for line in text.split("\n") {
+        if line.starts_with("# ") {
+            return slice_str(line, 2, line.len()).trim()
+        }
+    }
+    slug.clone()
+}
+
+/// Untracked `.md` files reported by git (`-z` + `-c core.quotePath=false`); empty if not a git repo.
+pub fn untracked_markdown(root: str) -> Set<str> needs { std.sys.Process } {
+    let out: Set<str> = Set.new()
+    let cmd = std.sys.Command {
+        program: "git"
+        args: ["-C", root.clone(), "-c", "core.quotePath=false", "ls-files", "--others", "--exclude-standard", "-z"]
+        cwd: ""
+        env: .None
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: GIT_TIMEOUT_NS
+    }
+    let res = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { .. } => return out
+        std.sys.Nonzero { .. } => return out
+    }
+    let bytes = res.stdout
+    let start: u64 = 0
+    for i in 0..bytes.len() {
+        if bytes.byte(i) == 0 {
+            if i > start {
+                let p = slice_str(bytes, start, i)
+                if p.ends_with(".md") {
+                    let _ = out.insert(move p)
+                }
+            }
+            start = i + 1
+        }
+    }
+    if start < bytes.len() {
+        let p = slice_str(bytes, start, bytes.len())
+        if p.ends_with(".md") {
+            let _ = out.insert(move p)
+        }
+    }
+    out
+}
+
+priv fn schema_skipped(parts: [str]) -> bool {
+    let joined = std.text.Builder.new()
+    for i in 0..parts.len() {
+        if i > 0 { joined.push_byte('/') }
+        joined.push_str(parts[i])
+    }
+    let p = joined.finish()
+    if p.starts_with("$TEMPLATES_DIR/") || is_memory_note(p) {
+        return true
+    }
+    for part in parts {
+        if part.starts_with(".") {
+            return true
+        }
+    }
+    false
+}
+
+/// Category hubs of a vault: names of `categories/<Name>.md` notes.
+pub fn category_hubs(model: VaultModel) -> Set<str> {
+    let hubs: Set<str> = Set.new()
+    for note in model.notes {
+        if note.path.starts_with("categories/") && note.path.ends_with(".md") {
+            let mid = slice_str(note.path, 11, note.path.len() - 3)
+            if !mid.is_empty() && !mid.contains("/") {
+                let _ = hubs.insert(move mid)
+            }
+        }
+    }
+    hubs
+}
+
+pub fn is_valid_category(value: llmos_frontmatter.PropertyValue, hubs: Set<str>) -> bool {
+    match value {
+        .Str(s) => {
+            match plain_wikilink_name(s) {
+                .Some(name) => hubs.contains(name)
+                .None => false
+            }
+        }
+        _ => false
+    }
+}
+
+priv fn note_schema_errors(
+    relative: str,
+    note: Note,
+    new_notes: Set<str>,
+    hubs: Set<str>,
+    mut errors: Vec<str>,
+) {
+    let parts = relative.split("/")
+    let props = note.properties
+    let is_daily = parts.len() > 0 && parts[0] == DAILY_DIR
+    if new_notes.contains(relative) || is_daily {
+        let created_ok = match props.get_view("created") {
+            .Some(.Str(s)) => is_iso_date_format(s)
+            _ => false
+        }
+        if !created_ok {
+            errors.push("$relative: created must be an ISO date")
+        }
+    }
+    if is_daily && props.contains("project") {
+        errors.push("$relative: daily reviews must not claim project ownership")
+    }
+    if props.get_view("status") is .Some(st) {
+        let ok = match st {
+            .Str(s) => is_valid_status(s)
+            _ => false
+        }
+        if !ok {
+            errors.push("$relative: invalid status ${property_value_json_str(st.to_owned())}")
+        }
+    }
+    let retired: Vec<str> = ["kind", "type", "related", "sources", "repositories"]
+    for f in retired {
+        if props.contains(f) {
+            errors.push("$relative: contains retired property $f")
+        }
+    }
+    for entry in props.entries {
+        if is_empty_value(.Some(entry.value)) {
+            errors.push("$relative: property ${entry.key} is empty")
+        } else if entry.value is .List(items) {
+            let has_empty = for it in items {
+                if it is .Str(s) && s.is_empty() { break true }
+            } else { false }
+            if has_empty {
+                errors.push("$relative: property ${entry.key} contains empty value")
+            }
+        }
+    }
+    let link_fields: Vec<str> = ["categories", "project", "topics"]
+    for field in link_fields {
+        let .Some(fv) = props.get_view(field) else { continue }
+        match fv {
+            .List(items) => {
+                for item in items {
+                    let is_wl = match item {
+                        .Str(s) => is_wikilink_str(s)
+                        _ => false
+                    }
+                    if !is_wl {
+                        errors.push("$relative: $field contains non-wikilink ${property_value_json_str(item)}")
+                    } else if field == "categories" && !is_valid_category(item, hubs) {
+                        errors.push("$relative: category ${property_value_json_str(item)} names no hub in categories/")
+                    }
+                }
+            }
+            _ => errors.push("$relative: $field must be a list")
+        }
+    }
+    let last_name = if parts.len() > 0 { parts[parts.len() - 1] } else { "" }
+    let is_project_entrypoint = parts.len() == 3 && parts[0] == "projects" && last_name == "${parts[1]}.md"
+    let is_project_owned = parts.len() >= 3 && parts[0] == "projects" && !is_project_entrypoint
+    if is_project_owned && is_empty_value(props.get_view("project")) {
+        errors.push("$relative: project-owned note lacks project link")
+    }
+}
+
+@derive(Copy)
+priv enum AuditEntry {
+    NoteEntry(u64)
+    BrokenEntry(u64)
+}
+
+priv fn audit_entry_path(model: VaultModel, entry: AuditEntry) -> str {
+    match entry {
+        .NoteEntry(i) => model.notes[i].path.clone()
+        .BrokenEntry(i) => model.broken_links[i].path.clone()
+    }
+}
+
+/// Check every note in `model` against the llmOS property contract (pure variant accepting `new_notes`).
+pub fn collect_errors_with_untracked(model: VaultModel, new_notes: Set<str>) -> SchemaReport {
+    let errors: Vec<str> = []
+    let checked: u64 = 0
+    let hubs = category_hubs(model)
+    let entries: Vec<AuditEntry> = Vec.with_capacity(model.notes.len() + model.broken_links.len())
+    for i in 0..model.notes.len() {
+        entries.push(.NoteEntry(i))
+    }
+    for i in 0..model.broken_links.len() {
+        entries.push(.BrokenEntry(i))
+    }
+    entries.sort_by { a, b =>
+        compare_paths(audit_entry_path(model, a), audit_entry_path(model, b))
+    }
+    for entry in entries {
+        match entry {
+            .BrokenEntry(bi) => {
+                let b = model.broken_links[bi]
+                let parts = b.path.split("/")
+                if schema_skipped(parts) { continue }
+                errors.push("${b.path}: broken symlink -> ${b.target}")
+            }
+            .NoteEntry(ni) => {
+                let note = model.notes[ni]
+                let parts = note.path.split("/")
+                if schema_skipped(parts) { continue }
+                if note.frontmatter_error is .Some(err) {
+                    errors.push("${note.path}: unsupported frontmatter: ${err.message()}")
+                    checked += 1
+                    continue
+                }
+                let is_skill = parts.len() > 0 && parts[parts.len() - 1] == "SKILL.md" && parts.contains("skills")
+                if is_skill {
+                    if !note.has_frontmatter || is_empty_value(note.properties.get_view("name")) || is_empty_value(note.properties.get_view("description")) {
+                        errors.push("${note.path}: invalid skill frontmatter")
+                    }
+                    continue
+                }
+                if !note.has_frontmatter {
+                    errors.push("${note.path}: missing frontmatter")
+                    checked += 1
+                    continue
+                }
+                checked += 1
+                note_schema_errors(note.path, note, new_notes, hubs, mut errors)
+            }
+        }
+    }
+    SchemaReport { errors, checked }
+}
+
+/// Check every note in `model` against the llmOS property contract (queries git for untracked notes).
+pub fn collect_errors(model: VaultModel) -> SchemaReport needs { std.sys.Process } {
+    let new_notes = untracked_markdown(model.root)
+    collect_errors_with_untracked(model, new_notes)
+}

@@ -1,0 +1,2469 @@
+namespace llmos_vault
+
+// ============================================================================
+// Compiled-Fact & Conflict Callout Linter (`cli/src/claims-lint.ts`)
+// Read-only verification of `[!fact]` and `[!conflict]` callouts against
+// captured sources (`raw/<slug>/source.md`) and SHA-256 manifest hashes.
+// Every text transformation runs in strict O(n) linear time.
+// ============================================================================
+
+@derive(std.Json, Eq, Show)
+pub struct ClaimFinding {
+    pub path: str
+    pub line: u64
+    pub claim: Option<str>
+    pub code: str
+    pub message: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FlaggedClaim {
+    pub path: str
+    pub line: u64
+    pub claim: Option<str>
+    pub reason: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ClaimWarning {
+    pub path: str
+    pub line: u64
+    pub message: str
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct ClaimsByStatus {
+    pub drafted: u64
+    pub checked: u64
+    pub verified: u64
+    pub superseded: u64
+    pub flagged: u64
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ClaimsReport {
+    pub notes: Vec<str>
+    pub facts: u64
+    pub conflicts: u64
+    pub by_status: ClaimsByStatus
+    pub fully_checked: u64
+    pub findings: Vec<ClaimFinding>
+    pub flagged: Vec<FlaggedClaim>
+    pub warnings: Vec<ClaimWarning>
+}
+
+// ============================================================================
+// Character & Unicode Helpers (NFKC subset + full \p{Nd} decimal digits)
+// ============================================================================
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_ascii_word(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b) || b == '_'
+}
+
+priv fn is_ascii_lower_alnum(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || is_ascii_digit(b)
+}
+
+priv fn lower_ascii_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn is_js_ws_cp(cp: u32) -> bool {
+    cp == 0x09 || cp == 0x0A || cp == 0x0B || cp == 0x0C || cp == 0x0D || cp == 0x20
+        || cp == 0xA0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A)
+        || cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F
+        || cp == 0x3000 || cp == 0xFEFF
+}
+
+priv fn is_unicode_letter(cp: u32) -> bool {
+    match std.text.Char.check(cp) {
+        .Some(c) => std.text.is_alphabetic(c)
+        .None => false
+    }
+}
+
+priv fn is_unicode_alnum(cp: u32) -> bool {
+    if cp >= '0' && cp <= '9' { return true }
+    match std.text.Char.check(cp) {
+        .Some(c) => std.text.is_alphanumeric(c)
+        .None => false
+    }
+}
+
+priv fn is_unicode_upper(cp: u32) -> bool {
+    match std.text.Char.check(cp) {
+        .Some(c) => std.text.is_alphabetic(c) && std.text.upper_char(c) == c && std.text.lower_char(c) != c
+        .None => false
+    }
+}
+
+/// Map any Unicode `\p{Nd}` decimal digit (non-ASCII) to its ASCII digit byte `'0'..'9'`.
+priv fn unicode_nd_to_ascii(cp: u32) -> Option<u8> {
+    if cp >= 0x0660 && cp <= 0x0669 { return .Some((cp - 0x0660 + 48).to_u8()) }
+    if cp >= 0x06F0 && cp <= 0x06F9 { return .Some((cp - 0x06F0 + 48).to_u8()) }
+    if cp >= 0x07C0 && cp <= 0x07C9 { return .Some((cp - 0x07C0 + 48).to_u8()) }
+    if cp >= 0x0966 && cp <= 0x096F { return .Some((cp - 0x0966 + 48).to_u8()) }
+    if cp >= 0x09E6 && cp <= 0x09EF { return .Some((cp - 0x09E6 + 48).to_u8()) }
+    if cp >= 0x0A66 && cp <= 0x0A6F { return .Some((cp - 0x0A66 + 48).to_u8()) }
+    if cp >= 0x0AE6 && cp <= 0x0AEF { return .Some((cp - 0x0AE6 + 48).to_u8()) }
+    if cp >= 0x0B66 && cp <= 0x0B6F { return .Some((cp - 0x0B66 + 48).to_u8()) }
+    if cp >= 0x0BE6 && cp <= 0x0BEF { return .Some((cp - 0x0BE6 + 48).to_u8()) }
+    if cp >= 0x0C66 && cp <= 0x0C6F { return .Some((cp - 0x0C66 + 48).to_u8()) }
+    if cp >= 0x0CE6 && cp <= 0x0CEF { return .Some((cp - 0x0CE6 + 48).to_u8()) }
+    if cp >= 0x0D66 && cp <= 0x0D6F { return .Some((cp - 0x0D66 + 48).to_u8()) }
+    if cp >= 0x0DE6 && cp <= 0x0DEF { return .Some((cp - 0x0DE6 + 48).to_u8()) }
+    if cp >= 0x0E50 && cp <= 0x0E59 { return .Some((cp - 0x0E50 + 48).to_u8()) }
+    if cp >= 0x0ED0 && cp <= 0x0ED9 { return .Some((cp - 0x0ED0 + 48).to_u8()) }
+    if cp >= 0x0F20 && cp <= 0x0F29 { return .Some((cp - 0x0F20 + 48).to_u8()) }
+    if cp >= 0x1040 && cp <= 0x1049 { return .Some((cp - 0x1040 + 48).to_u8()) }
+    if cp >= 0x1090 && cp <= 0x1099 { return .Some((cp - 0x1090 + 48).to_u8()) }
+    if cp >= 0x17E0 && cp <= 0x17E9 { return .Some((cp - 0x17E0 + 48).to_u8()) }
+    if cp >= 0x1810 && cp <= 0x1819 { return .Some((cp - 0x1810 + 48).to_u8()) }
+    if cp >= 0x1946 && cp <= 0x194F { return .Some((cp - 0x1946 + 48).to_u8()) }
+    if cp >= 0x19D0 && cp <= 0x19D9 { return .Some((cp - 0x19D0 + 48).to_u8()) }
+    if cp >= 0x1A80 && cp <= 0x1A89 { return .Some((cp - 0x1A80 + 48).to_u8()) }
+    if cp >= 0x1A90 && cp <= 0x1A99 { return .Some((cp - 0x1A90 + 48).to_u8()) }
+    if cp >= 0x1B50 && cp <= 0x1B59 { return .Some((cp - 0x1B50 + 48).to_u8()) }
+    if cp >= 0x1BB0 && cp <= 0x1BB9 { return .Some((cp - 0x1BB0 + 48).to_u8()) }
+    if cp >= 0x1C40 && cp <= 0x1C49 { return .Some((cp - 0x1C40 + 48).to_u8()) }
+    if cp >= 0x1C50 && cp <= 0x1C59 { return .Some((cp - 0x1C50 + 48).to_u8()) }
+    if cp >= 0xA620 && cp <= 0xA629 { return .Some((cp - 0xA620 + 48).to_u8()) }
+    if cp >= 0xA8D0 && cp <= 0xA8D9 { return .Some((cp - 0xA8D0 + 48).to_u8()) }
+    if cp >= 0xA900 && cp <= 0xA909 { return .Some((cp - 0xA900 + 48).to_u8()) }
+    if cp >= 0xA9D0 && cp <= 0xA9D9 { return .Some((cp - 0xA9D0 + 48).to_u8()) }
+    if cp >= 0xA9F0 && cp <= 0xA9F9 { return .Some((cp - 0xA9F0 + 48).to_u8()) }
+    if cp >= 0xAA50 && cp <= 0xAA59 { return .Some((cp - 0xAA50 + 48).to_u8()) }
+    if cp >= 0xABF0 && cp <= 0xABF9 { return .Some((cp - 0xABF0 + 48).to_u8()) }
+    if cp >= 0xFF10 && cp <= 0xFF19 { return .Some((cp - 0xFF10 + 48).to_u8()) }
+    if cp >= 0x104A0 && cp <= 0x104A9 { return .Some((cp - 0x104A0 + 48).to_u8()) }
+    if cp >= 0x11066 && cp <= 0x1106F { return .Some((cp - 0x11066 + 48).to_u8()) }
+    if cp >= 0x1D7CE && cp <= 0x1D7FF { return .Some(((cp - 0x1D7CE) % 10 + 48).to_u8()) }
+    .None
+}
+
+priv fn superscript_char(cp: u32) -> Option<u8> {
+    if cp == 0x207A { return .Some('+') }
+    if cp == 0x207B { return .Some('-') }
+    if cp == 0x2070 { return .Some('0') }
+    if cp == 0x00B9 { return .Some('1') }
+    if cp == 0x00B2 { return .Some('2') }
+    if cp == 0x00B3 { return .Some('3') }
+    if cp >= 0x2074 && cp <= 0x2079 { return .Some((cp - 0x2070 + 48).to_u8()) }
+    .None
+}
+
+/// Convert superscript runs (`10⁻⁴` -> `10^-4`) before NFKC.
+priv fn plain_superscripts(text: str) -> str {
+    let out = std.text.Builder.new()
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b < 0x80 {
+            out.push_byte(b)
+            i += 1
+        } else {
+            let d = std.text.decode_char(text, i)
+            if superscript_char(d.c) is .Some(first) {
+                out.push_byte('^')
+                out.push_byte(first)
+                i += d.len
+                while i < n {
+                    if text.byte(i) < 0x80 { break }
+                    let nd = std.text.decode_char(text, i)
+                    let .Some(mapped) = superscript_char(nd.c) else { break }
+                    out.push_byte(mapped)
+                    i += nd.len
+                }
+            } else {
+                let _ = out.push_scalar(d.c)
+                i += d.len
+            }
+        }
+    }
+    out.finish()
+}
+
+/// Push NFKC compatibility form of `cp` followed by non-ASCII digit normalization,
+/// invisible removal, curly quote straightening, and Unicode hyphen normalization.
+priv fn push_nfkc_clean(mut out: std.text.Builder, cp: u32) {
+    // Invisible characters removed after NFKC (none of these decompose under NFKC)
+    if cp == 0x00AD || (cp >= 0x200B && cp <= 0x200D) || cp == 0x2060 || cp == 0xFEFF {
+        return
+    }
+    // Curly single/double quotes and Unicode hyphens
+    if cp >= 0x2018 && cp <= 0x201B {
+        out.push_byte('\'')
+        return
+    }
+    if cp >= 0x201C && cp <= 0x201F {
+        out.push_byte('"')
+        return
+    }
+    if cp == 0x2010 || cp == 0x2011 {
+        out.push_byte('-')
+        return
+    }
+    // Compatibility spaces -> ASCII space
+    if cp == 0x00A0 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x202F || cp == 0x205F || cp == 0x3000 {
+        out.push_byte(' ')
+        return
+    }
+    // Fullwidth ASCII forms (U+FF01..U+FF5E)
+    if cp >= 0xFF01 && cp <= 0xFF5E {
+        out.push_byte((cp - 0xFF01 + 0x21).to_u8())
+        return
+    }
+    // Subscripts (NFKC maps ₀..₉ to 0..9, ₊₋₌₍₎ to +-=())
+    if cp >= 0x2080 && cp <= 0x2089 {
+        out.push_byte((cp - 0x2080 + 48).to_u8())
+        return
+    }
+    if cp == 0x208A { out.push_byte('+'); return }
+    if cp == 0x208B { out.push_byte('-'); return }
+    if cp == 0x208C { out.push_byte('='); return }
+    if cp == 0x208D { out.push_byte('('); return }
+    if cp == 0x208E { out.push_byte(')'); return }
+    // Common Latin ligatures & typographic compatibility forms
+    match cp {
+        0xFB00 => { out.push_str("ff"); return }
+        0xFB01 => { out.push_str("fi"); return }
+        0xFB02 => { out.push_str("fl"); return }
+        0xFB03 => { out.push_str("ffi"); return }
+        0xFB04 => { out.push_str("ffl"); return }
+        0xFB05 => { out.push_str("st"); return }
+        0xFB06 => { out.push_str("st"); return }
+        0x0132 => { out.push_str("IJ"); return }
+        0x0133 => { out.push_str("ij"); return }
+        0x00B5 => { let _ = out.push_scalar(0x03BC); return } // µ -> μ
+        0x00AA => { out.push_byte('a'); return }
+        0x00BA => { out.push_byte('o'); return }
+        0x00BC => { out.push_str("1⁄4"); return }
+        0x00BD => { out.push_str("1⁄2"); return }
+        0x00BE => { out.push_str("3⁄4"); return }
+        0x2024 => { out.push_byte('.'); return }
+        0x2025 => { out.push_str(".."); return }
+        0x2026 => { out.push_str("..."); return }
+        0x2122 => { out.push_str("TM"); return }
+        0x2126 => { let _ = out.push_scalar(0x03A9); return } // Ω -> Ω
+        0x212A => { out.push_byte('K'); return }
+        0x212B => { let _ = out.push_scalar(0x00C5); return } // Å -> Å
+        0x2103 => { out.push_str("°C"); return }
+        0x2109 => { out.push_str("°F"); return }
+        _ => ()
+    }
+    // Non-ASCII \p{Nd} digits
+    if unicode_nd_to_ascii(cp) is .Some(d) {
+        out.push_byte(d)
+        return
+    }
+    let _ = out.push_scalar(cp)
+}
+
+priv fn nfkc_and_char_clean(text: str) -> str {
+    let out = std.text.Builder.new()
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b < 0x80 {
+            out.push_byte(b)
+            i += 1
+        } else {
+            let d = std.text.decode_char(text, i)
+            push_nfkc_clean(mut out, d.c)
+            i += d.len
+        }
+    }
+    out.finish()
+}
+
+/// Match ASCII case-insensitive prefix at `pos`.
+priv fn matches_ascii_ci(s: str, pos: u64, lit_lower: str) -> bool {
+    let m = lit_lower.len()
+    if pos + m > s.len() {
+        return false
+    }
+    for k in 0..m {
+        if lower_ascii_byte(s.byte(pos + k)) != lit_lower.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn matches_ascii_exact(s: str, pos: u64, lit: str) -> bool {
+    let m = lit.len()
+    if pos + m > s.len() {
+        return false
+    }
+    for k in 0..m {
+        if s.byte(pos + k) != lit.byte(k) {
+            return false
+        }
+    }
+    true
+}
+
+/// Match `+/-`, LaTeX symbol commands (`\pm`, `\times`, `\leq`, `\le`, `\geq`, `\ge`, `\approx`),
+/// and `^{±digits}` in one linear pass.
+priv fn clean_latex_and_pm(text: str) -> str {
+    let out = std.text.Builder.new()
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == '+' && i + 2 < n && text.byte(i + 1) == '/' && text.byte(i + 2) == '-' {
+            out.push_str("±")
+            i += 3
+            continue
+        }
+        if b == '\\' && i + 2 < n {
+            let sym: Option<(str, u64)> = if matches_ascii_exact(text, i + 1, "approx") {
+                .Some((" ≈ ", 7))
+            } else if matches_ascii_exact(text, i + 1, "times") {
+                .Some((" × ", 6))
+            } else if matches_ascii_exact(text, i + 1, "leq") {
+                .Some((" ≤ ", 4))
+            } else if matches_ascii_exact(text, i + 1, "geq") {
+                .Some((" ≥ ", 4))
+            } else if matches_ascii_exact(text, i + 1, "le") {
+                .Some((" ≤ ", 3))
+            } else if matches_ascii_exact(text, i + 1, "ge") {
+                .Some((" ≥ ", 3))
+            } else if matches_ascii_exact(text, i + 1, "pm") {
+                .Some((" ± ", 3))
+            } else {
+                .None
+            }
+            if sym is .Some((rep, step)) {
+                let after_ok = i + step >= n || !is_ascii_alpha(text.byte(i + step))
+                if after_ok {
+                    out.push_str(rep)
+                    i += step
+                    continue
+                }
+            }
+        }
+        if b == '^' && i + 3 < n && text.byte(i + 1) == '{' {
+            let j = i + 2
+            if j < n && (text.byte(j) == '+' || text.byte(j) == '-') {
+                j += 1
+            }
+            let dstart = j
+            while j < n && is_ascii_digit(text.byte(j)) {
+                j += 1
+            }
+            if j > dstart && j < n && text.byte(j) == '}' {
+                out.push_byte('^')
+                out.push_str(slice_str(text, i + 2, j))
+                i = j + 1
+                continue
+            }
+        }
+        i = push_char_at(mut out, text, i)
+    }
+    out.finish()
+}
+
+/// Replace Markdown links `[label](url)` with `label` in strict O(n) time.
+priv fn strip_md_links(text: str) -> str {
+    let out = std.text.Builder.new()
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if text.byte(i) == '[' {
+            let j = i + 1
+            while j < n && text.byte(j) != '[' && text.byte(j) != ']' {
+                j += 1
+            }
+            if j + 1 < n && text.byte(j) == ']' && text.byte(j + 1) == '(' {
+                let k = j + 2
+                while k < n && text.byte(k) != '(' && text.byte(k) != ')' {
+                    k += 1
+                }
+                if k < n && text.byte(k) == ')' {
+                    out.push_str(slice_str(text, i + 1, j))
+                    i = k + 1
+                    continue
+                }
+            }
+        }
+        i = push_char_at(mut out, text, i)
+    }
+    out.finish()
+}
+
+/// Remove footnote references `[^...]` in strict O(n) time.
+priv fn strip_footnote_refs(text: str) -> str {
+    let out = std.text.Builder.new()
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if text.byte(i) == '[' && i + 2 < n && text.byte(i + 1) == '^' {
+            let j = i + 2
+            while j < n && text.byte(j) != '[' && text.byte(j) != ']' {
+                j += 1
+            }
+            if j > i + 2 && j < n && text.byte(j) == ']' {
+                i = j + 1
+                continue
+            }
+        }
+        i = push_char_at(mut out, text, i)
+    }
+    out.finish()
+}
+
+/// Remove `<annotation ...>...</annotation>` (case-insensitive) in strict O(n) time.
+priv fn strip_annotations(text: str) -> str {
+    let out = std.text.Builder.new()
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if text.byte(i) == '<' && matches_ascii_ci(text, i + 1, "annotation") {
+            let after_name = i + 11
+            if after_name < n && !is_ascii_word(text.byte(after_name)) {
+                let j = after_name
+                while j < n && text.byte(j) != '<' && text.byte(j) != '>' {
+                    j += 1
+                }
+                if j < n && text.byte(j) == '>' {
+                    let k = j + 1
+                    while k < n && text.byte(k) != '<' {
+                        k += 1
+                    }
+                    if matches_ascii_ci(text, k, "</annotation>") {
+                        i = k + 13
+                        continue
+                    }
+                }
+            }
+        }
+        i = push_char_at(mut out, text, i)
+    }
+    out.finish()
+}
+
+/// Transform `<sup>...</sup>` tags (`10<sup>4</sup>` -> `10^4`, footnote/marker sup dropped).
+/// Strict O(n) time.
+priv fn transform_superscript_tags(text: str) -> str {
+    let out = std.text.Builder.new()
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if text.byte(i) == '<' && matches_ascii_ci(text, i, "<sup>") {
+            let inner_start = i + 5
+            let j = inner_start
+            let has_link = false
+            let ok = false
+            while j < n {
+                while j < n && text.byte(j) != '<' {
+                    j += 1
+                }
+                if j >= n {
+                    break
+                }
+                if matches_ascii_ci(text, j, "</sup>") {
+                    ok = true
+                    break
+                }
+                // Check `<a\b[^<>]*>[^<]*</a>`
+                if matches_ascii_ci(text, j, "<a") && j + 2 < n && !is_ascii_word(text.byte(j + 2)) {
+                    let k = j + 2
+                    while k < n && text.byte(k) != '<' && text.byte(k) != '>' {
+                        k += 1
+                    }
+                    if k < n && text.byte(k) == '>' {
+                        let m = k + 1
+                        while m < n && text.byte(m) != '<' {
+                            m += 1
+                        }
+                        if matches_ascii_ci(text, m, "</a>") {
+                            has_link = true
+                            j = m + 4
+                            continue
+                        }
+                    }
+                }
+                break
+            }
+            if ok {
+                let keep_power = !has_link && i > 0 && (is_ascii_digit(text.byte(i - 1)) || text.byte(i - 1) == ')')
+                if keep_power {
+                    out.push_byte('^')
+                    out.push_str(slice_str(text, inner_start, j))
+                }
+                i = j + 6
+                continue
+            }
+        }
+        i = push_char_at(mut out, text, i)
+    }
+    out.finish()
+}
+
+priv fn is_inline_tag_name(name: str) -> bool {
+    name == "a" || name == "b" || name == "i" || name == "u" || name == "s"
+        || name == "em" || name == "strong" || name == "span" || name == "code"
+        || name == "small" || name == "mark"
+}
+
+priv fn is_block_tag_name(name: str) -> bool {
+    name == "br" || name == "p" || name == "li" || name == "ul" || name == "ol"
+        || name == "div" || name == "table" || name == "thead" || name == "tbody"
+        || name == "tfoot" || name == "tr" || name == "td" || name == "th"
+        || name == "img" || name == "figure" || name == "figcaption"
+        || name == "h1" || name == "h2" || name == "h3" || name == "h4" || name == "h5" || name == "h6"
+        || name == "sup" || name == "sub" || name == "math" || name == "semantics"
+        || name == "mrow" || name == "mi" || name == "mo" || name == "mn"
+        || name == "mfrac" || name == "msup" || name == "msub" || name == "msqrt"
+        || name == "mtext" || name == "mstyle" || name == "mspace"
+}
+
+/// Remove inline HTML tags (`INLINE_TAG`), convert `<sub>...</sub>` -> `_...`,
+/// and replace block/table/MathML HTML tags (`BLOCK_TAG`) with `" "`.
+priv fn clean_html_tags(text: str) -> str {
+    // Pass 1: inline tags
+    let s1 = std.text.Builder.new()
+    let n1 = text.len()
+    let i: u64 = 0
+    while i < n1 {
+        if text.byte(i) == '<' {
+            let p = i + 1
+            if p < n1 && text.byte(p) == '/' { p += 1 }
+            let name_start = p
+            while p < n1 && is_ascii_word(text.byte(p)) { p += 1 }
+            if p > name_start && p < n1 {
+                let name = to_lower_ascii(slice_str(text, name_start, p))
+                if is_inline_tag_name(name) {
+                    let j = p
+                    while j < n1 && text.byte(j) != '<' && text.byte(j) != '>' { j += 1 }
+                    if j < n1 && text.byte(j) == '>' {
+                        i = j + 1
+                        continue
+                    }
+                }
+            }
+        }
+        i = push_char_at(mut s1, text, i)
+    }
+    let after_inline = s1.finish()
+
+    // Pass 2: `<sub>([^<>]*)</sub>` -> `_$1`
+    let s2 = std.text.Builder.new()
+    let n2 = after_inline.len()
+    let i2: u64 = 0
+    while i2 < n2 {
+        if after_inline.byte(i2) == '<' && matches_ascii_ci(after_inline, i2, "<sub>") {
+            let j = i2 + 5
+            while j < n2 && after_inline.byte(j) != '<' && after_inline.byte(j) != '>' {
+                j += 1
+            }
+            if matches_ascii_ci(after_inline, j, "</sub>") {
+                s2.push_byte('_')
+                s2.push_str(slice_str(after_inline, i2 + 5, j))
+                i2 = j + 6
+                continue
+            }
+        }
+        i2 = push_char_at(mut s2, after_inline, i2)
+    }
+    let after_sub = s2.finish()
+
+    // Pass 3: block tags -> `" "`
+    let s3 = std.text.Builder.new()
+    let n3 = after_sub.len()
+    let i3: u64 = 0
+    while i3 < n3 {
+        if after_sub.byte(i3) == '<' {
+            let p = i3 + 1
+            if p < n3 && after_sub.byte(p) == '/' { p += 1 }
+            let name_start = p
+            while p < n3 && is_ascii_word(after_sub.byte(p)) { p += 1 }
+            if p > name_start && p < n3 {
+                let name = to_lower_ascii(slice_str(after_sub, name_start, p))
+                if is_block_tag_name(name) {
+                    let j = p
+                    while j < n3 && after_sub.byte(j) != '<' && after_sub.byte(j) != '>' { j += 1 }
+                    if j < n3 && after_sub.byte(j) == '>' {
+                        s3.push_byte(' ')
+                        i3 = j + 1
+                        continue
+                    }
+                }
+            }
+        }
+        i3 = push_char_at(mut s3, after_sub, i3)
+    }
+    s3.finish()
+}
+
+priv fn is_escapable_punct(b: u8) -> bool {
+    b == '\\' || b == '`' || b == '*' || b == '_' || b == '{' || b == '}'
+        || b == '[' || b == ']' || b == '(' || b == ')' || b == '#' || b == '+'
+        || b == '-' || b == '.' || b == '!' || b == '|' || b == '$' || b == '%'
+        || b == '<' || b == '>' || b == '~' || b == '&' || b == '"' || b == '\''
+}
+
+priv fn unescape_backslash(text: str) -> str {
+    let out = std.text.Builder.new()
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if text.byte(i) == '\\' && i + 1 < n && is_escapable_punct(text.byte(i + 1)) {
+            out.push_byte(text.byte(i + 1))
+            i += 2
+        } else {
+            i = push_char_at(mut out, text, i)
+        }
+    }
+    out.finish()
+}
+
+priv fn prev_char_cp(s: str, pos: u64) -> Option<u32> {
+    if pos == 0 { return .None }
+    let prev = std.text.char_start_before(s, pos)
+    .Some(std.text.decode_char(s, prev).c)
+}
+
+priv fn next_char_cp(s: str, pos: u64) -> Option<u32> {
+    if pos >= s.len() { return .None }
+    .Some(std.text.decode_char(s, pos).c)
+}
+
+/// Exact match for:
+/// `.replace(/(?<=\d)[*`$]+(?=[\p{L}\d])|(?<=\p{L})[*`]+(?=\d)/gu, " ")`
+/// followed by `.replace(/(?<!\p{L})\$|\$(?!\d)|[*`]/gu, "")`.
+priv fn clean_stars_ticks_dollars(text: str) -> str {
+    // Pass 1: replace separator runs between digit/[letter|digit] or letter/digit with " "
+    let s1 = std.text.Builder.new()
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == '*' || b == '`' || b == '$' {
+            let prev = prev_char_cp(text, i)
+            let prev_is_digit = prev is .Some(pc) && pc >= '0' && pc <= '9'
+            let prev_is_letter = prev is .Some(pc) && is_unicode_letter(pc)
+            if prev_is_digit {
+                let j = i
+                while j < n && (text.byte(j) == '*' || text.byte(j) == '`' || text.byte(j) == '$') {
+                    j += 1
+                }
+                let next_ok = match next_char_cp(text, j) {
+                    .Some(nc) => is_unicode_letter(nc) || (nc >= '0' && nc <= '9')
+                    .None => false
+                }
+                if next_ok {
+                    s1.push_byte(' ')
+                    i = j
+                    continue
+                }
+            } else if prev_is_letter && (b == '*' || b == '`') {
+                let j = i
+                while j < n && (text.byte(j) == '*' || text.byte(j) == '`') {
+                    j += 1
+                }
+                let next_ok = match next_char_cp(text, j) {
+                    .Some(nc) => nc >= '0' && nc <= '9'
+                    .None => false
+                }
+                if next_ok {
+                    s1.push_byte(' ')
+                    i = j
+                    continue
+                }
+            }
+        }
+        i = push_char_at(mut s1, text, i)
+    }
+    let after_sep = s1.finish()
+
+    // Pass 2: remove `*`, `` ` ``, and `$` unless surrounded by `\p{L}` and `\d`
+    let s2 = std.text.Builder.new()
+    let n2 = after_sep.len()
+    let i2: u64 = 0
+    while i2 < n2 {
+        let b = after_sep.byte(i2)
+        if b == '*' || b == '`' {
+            i2 += 1
+            continue
+        }
+        if b == '$' {
+            let prev_letter = match prev_char_cp(after_sep, i2) {
+                .Some(pc) => is_unicode_letter(pc)
+                .None => false
+            }
+            let next_digit = i2 + 1 < n2 && is_ascii_digit(after_sep.byte(i2 + 1))
+            if prev_letter && next_digit {
+                s2.push_byte('$')
+            }
+            i2 += 1
+            continue
+        }
+        i2 = push_char_at(mut s2, after_sep, i2)
+    }
+    s2.finish()
+}
+
+/// Space around `±×≤≥≈`, collapse whitespace runs to single ASCII space, trim, and `(\d) %` -> `$1%`.
+priv fn finalize_spacing(text: str) -> str {
+    let spaced = std.text.Builder.new()
+    let n = text.len()
+    let i: u64 = 0
+    let in_ws = true
+    while i < n {
+        let d = std.text.decode_char(text, i)
+        i += d.len
+        if d.c == 0x00B1 || d.c == 0x00D7 || d.c == 0x2264 || d.c == 0x2265 || d.c == 0x2248 {
+            if !in_ws {
+                spaced.push_byte(' ')
+            }
+            let _ = spaced.push_scalar(d.c)
+            spaced.push_byte(' ')
+            in_ws = true
+        } else if is_js_ws_cp(d.c) {
+            if !in_ws {
+                spaced.push_byte(' ')
+                in_ws = true
+            }
+        } else {
+            let _ = spaced.push_scalar(d.c)
+            in_ws = false
+        }
+    }
+    let collapsed = spaced.finish().trim()
+    // `(\d) %` -> `$1%`
+    let out = std.text.Builder.new()
+    let cn = collapsed.len()
+    let k: u64 = 0
+    while k < cn {
+        if is_ascii_digit(collapsed.byte(k)) && k + 2 < cn && collapsed.byte(k + 1) == ' ' && collapsed.byte(k + 2) == '%' {
+            out.push_byte(collapsed.byte(k))
+            out.push_byte('%')
+            k += 3
+        } else {
+            k = push_char_at(mut out, collapsed, k)
+        }
+    }
+    out.finish()
+}
+
+/// Reduce text to the canonical comparison form of `claims-lint.ts`.
+pub fn normalize_claim_text(text: str) -> str {
+    let s = plain_superscripts(text)
+    let s = nfkc_and_char_clean(s)
+    let s = clean_latex_and_pm(s)
+    let s = strip_md_links(s)
+    let s = strip_footnote_refs(s)
+    let s = strip_annotations(s)
+    let s = transform_superscript_tags(s)
+    let s = clean_html_tags(s)
+    let s = unescape_backslash(s)
+    let s = clean_stars_ticks_dollars(s)
+    finalize_spacing(s)
+}
+
+// ============================================================================
+// Quote Boundary & Segment Containment
+// ============================================================================
+
+priv fn glued(text: str, pos: u64) -> bool {
+    if pos == 0 || pos >= text.len() {
+        return false
+    }
+    let left_start = std.text.char_start_before(text, pos)
+    let left = std.text.decode_char(text, left_start).c
+    let right = std.text.decode_char(text, pos).c
+    if is_unicode_alnum(left) && is_unicode_alnum(right) {
+        return true
+    }
+    if left >= '0' && left <= '9' && (right == '.' || right == ',') {
+        if pos + 1 < text.len() && is_ascii_digit(text.byte(pos + 1)) {
+            return true
+        }
+    }
+    if (left == '.' || left == ',') && right >= '0' && right <= '9' {
+        if left_start > 0 && is_ascii_digit(text.byte(left_start - 1)) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn contains_in_order(text: str, segments: [str]) -> bool {
+    let cursor: u64 = 0
+    for seg in segments {
+        let matched = false
+        loop {
+            let at = match (try text.find_from(seg, cursor)) {
+                .Ok(p) => p
+                .Err(NotFound) => return false
+            }
+            if !glued(text, at) && !glued(text, at + seg.len()) {
+                cursor = at + seg.len()
+                matched = true
+                break
+            }
+            cursor = at + 1
+            if cursor > text.len() {
+                return false
+            }
+        }
+        if !matched {
+            return false
+        }
+    }
+    true
+}
+
+// ============================================================================
+// Headings & Code Fences
+// ============================================================================
+
+priv struct Heading {
+    level: u64
+    key: str
+    line: u64
+}
+
+priv fn heading_key(text: str) -> str {
+    let norm = normalize_claim_text(text)
+    let out = std.text.Builder.new()
+    let n = norm.len()
+    let in_ws = true
+    let i: u64 = 0
+    while i < n {
+        let b = norm.byte(i)
+        let is_sep = b == '#' || b == '|' || b == '^' || b == ':' || b == '[' || b == ']' || b == ' '
+        if is_sep {
+            if !in_ws {
+                out.push_byte(' ')
+                in_ws = true
+            }
+            i += 1
+        } else {
+            i = push_char_at(mut out, norm, i)
+            in_ws = false
+        }
+    }
+    to_lower_unicode(out.finish().trim())
+}
+
+priv struct FencedResult {
+    inside: Vec<bool>
+    open_at: Option<u64>
+}
+
+priv fn parse_claim_fence(line: str) -> Option<(u8, u64, str)> {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && i < 3 && line.byte(i) == ' ' {
+        i += 1
+    }
+    if i >= n { return .None }
+    let ch = line.byte(i)
+    if ch != '`' && ch != '~' { return .None }
+    let start = i
+    while i < n && line.byte(i) == ch { i += 1 }
+    let len = i - start
+    if len < 3 { return .None }
+    .Some((ch, len, slice_str(line, i, n)))
+}
+
+priv fn fenced_lines(lines: [str]) -> FencedResult {
+    let inside: Vec<bool> = Vec.with_capacity(lines.len())
+    let open: Option<(u8, u64)> = .None
+    let open_at: Option<u64> = .None
+    for i in 0..lines.len() {
+        let fm = parse_claim_fence(lines[i])
+        match open {
+            .Some((om, olen)) => {
+                inside.push(true)
+                if fm is .Some((cm, clen, info)) && cm == om && clen >= olen && info.trim().is_empty() {
+                    open = .None
+                    open_at = .None
+                }
+            }
+            .None => {
+                if fm is .Some((cm, clen, info)) && !(cm == '`' && info.contains("`")) {
+                    open = .Some((cm, clen))
+                    open_at = .Some(i)
+                    inside.push(true)
+                } else {
+                    inside.push(false)
+                }
+            }
+        }
+    }
+    FencedResult { inside, open_at }
+}
+
+priv fn heading_text(line: str) -> Option<(u64, str)> {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && i < 3 && line.byte(i) == ' ' { i += 1 }
+    let hstart = i
+    while i < n && line.byte(i) == '#' { i += 1 }
+    let level = i - hstart
+    if level < 1 || level > 6 { return .None }
+    let ws = i
+    while i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
+    if i == ws { return .None }
+    let text = slice_str(line, i, n).trim()
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '#' {
+        end -= 1
+    }
+    let closed = end < text.len() && (end == 0 || is_js_ws_cp(std.text.decode_char(text, std.text.char_start_before(text, end)).c))
+    let final_text = if closed {
+        let t = slice_str(text, 0, end)
+        let te = t.len()
+        while te > 0 {
+            let ps = std.text.char_start_before(t, te)
+            if is_js_ws_cp(std.text.decode_char(t, ps).c) {
+                te = ps
+            } else {
+                break
+            }
+        }
+        slice_str(t, 0, te)
+    } else {
+        text
+    }
+    .Some((level, final_text))
+}
+
+priv fn headings_of(lines: [str]) -> Vec<Heading> {
+    let fenced = fenced_lines(lines).inside
+    let found: Vec<Heading> = []
+    for i in 0..lines.len() {
+        if !fenced[i] {
+            if heading_text(lines[i]) is .Some((level, text)) {
+                found.push(Heading { level, key: heading_key(text), line: i })
+            }
+        }
+    }
+    found
+}
+
+/// Raw text of a note body under `heading` (matching `bodySection` in `cli/src/claims-lint.ts`).
+pub fn body_section(body: str, heading: str) -> str fails { VaultError } {
+    let lines = body.split("\n")
+    let headings = headings_of(lines)
+    let key = heading_key(heading)
+    let matches: Vec<Heading> = []
+    for h in headings {
+        if h.key == key {
+            matches.push(Heading { level: h.level, key: h.key.clone(), line: h.line })
+        }
+    }
+    if matches.len() != 1 {
+        let listed = std.text.Builder.new()
+        for i in 0..headings.len() {
+            if i > 0 { listed.push_str(" | ") }
+            listed.push_str(lines[headings[i].line].trim())
+        }
+        let problem = if matches.is_empty() { "no heading" } else { "${matches.len()} headings" }
+        fail VaultError.Other {
+            message: "the note has $problem named \"$heading\"; its headings: ${listed.finish()}"
+        }
+    }
+    let at_line = matches[0].line
+    let at_level = matches[0].level
+    let end_line = lines.len()
+    for h in headings {
+        if h.line > at_line && h.level <= at_level {
+            end_line = h.line
+            break
+        }
+    }
+    let out = std.text.Builder.new()
+    let first = true
+    for i in (at_line + 1)..end_line {
+        if !first { out.push_byte('\n') }
+        first = false
+        out.push_str(lines[i])
+    }
+    out.finish()
+}
+
+// ============================================================================
+// Numbers, Citations, Number Words, Identifiers
+// ============================================================================
+
+priv struct NumberToken {
+    value: str
+    percent: bool
+    plus_minus: bool
+    negative: bool
+    index: u64
+}
+
+priv fn is_minus_cp(cp: u32) -> bool {
+    cp == '-' || cp == 0x2212 || cp == 0x2013
+}
+
+priv fn is_negative_at(text: str, start: u64) -> bool {
+    if start == 0 { return false }
+    let p1 = std.text.char_start_before(text, start)
+    let c1 = std.text.decode_char(text, p1).c
+    if !is_minus_cp(c1) { return false }
+    if p1 == 0 { return true }
+    let p2 = std.text.char_start_before(text, p1)
+    let c2 = std.text.decode_char(text, p2).c
+    !is_unicode_alnum(c2)
+}
+
+priv fn after_plus_minus(text: str, at: u64) -> bool {
+    let i = at
+    while i > 0 {
+        let p = std.text.char_start_before(text, i)
+        let c = std.text.decode_char(text, p).c
+        if is_js_ws_cp(c) {
+            i = p
+        } else {
+            return c == 0x00B1
+        }
+    }
+    false
+}
+
+priv fn has_percent_word_at(text: str, pos: u64) -> bool {
+    let n = text.len()
+    let p = pos
+    if p < n && text.byte(p) == ' ' {
+        p += 1
+    } else if p < n && is_js_ws_cp(std.text.decode_char(text, p).c) {
+        p += std.text.decode_char(text, p).len
+    }
+    if matches_ascii_ci(text, p, "percent") {
+        let after = p + 7
+        return after >= n || !is_ascii_word(text.byte(after))
+    }
+    false
+}
+
+priv fn numbers_in(text: str) -> Vec<NumberToken> {
+    let tokens: Vec<NumberToken> = []
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if !is_ascii_digit(text.byte(i)) {
+            i += 1
+            continue
+        }
+        let start = i
+        let d_end = i
+        while d_end < n && is_ascii_digit(text.byte(d_end)) {
+            d_end += 1
+        }
+        let d_len = d_end - start
+        let val = std.text.Builder.new()
+        let end = d_end
+        if d_len >= 1 && d_len <= 3 && d_end + 3 < n && text.byte(d_end) == ','
+            && is_ascii_digit(text.byte(d_end + 1)) && is_ascii_digit(text.byte(d_end + 2))
+            && is_ascii_digit(text.byte(d_end + 3))
+        {
+            val.push_str(slice_str(text, start, d_end))
+            let j = d_end
+            while j + 3 < n && text.byte(j) == ','
+                && is_ascii_digit(text.byte(j + 1)) && is_ascii_digit(text.byte(j + 2))
+                && is_ascii_digit(text.byte(j + 3))
+            {
+                val.push_str(slice_str(text, j + 1, j + 4))
+                j += 4
+            }
+            end = j
+        } else {
+            val.push_str(slice_str(text, start, d_end))
+        }
+        // Optional decimal `.\d+`
+        if end + 1 < n && text.byte(end) == '.' && is_ascii_digit(text.byte(end + 1)) {
+            let dec_end = end + 1
+            while dec_end < n && is_ascii_digit(text.byte(dec_end)) { dec_end += 1 }
+            val.push_str(slice_str(text, end, dec_end))
+            end = dec_end
+        }
+        // Optional exponent `[eE][+-]?\d+` or `\^[+-]?\d+`
+        if end < n && (text.byte(end) == 'e' || text.byte(end) == 'E' || text.byte(end) == '^') {
+            let epos = end + 1
+            if epos < n && (text.byte(epos) == '+' || text.byte(epos) == '-') {
+                epos += 1
+            }
+            let ed_start = epos
+            while epos < n && is_ascii_digit(text.byte(epos)) { epos += 1 }
+            if epos > ed_start {
+                val.push_str(slice_str(text, end, epos))
+                end = epos
+            }
+        }
+        let pct = (end < n && text.byte(end) == '%') || has_percent_word_at(text, end)
+        tokens.push(NumberToken {
+            value: val.finish()
+            percent: pct
+            plus_minus: after_plus_minus(text, start)
+            negative: is_negative_at(text, start)
+            index: start
+        })
+        i = end
+    }
+    tokens
+}
+
+priv fn is_currency_code(s: str) -> bool {
+    s == "usd" || s == "eur" || s == "gbp" || s == "jpy" || s == "cny"
+}
+
+priv fn letters_before(text: str, end: u64) -> str {
+    let from = end
+    while from > 0 {
+        let p = std.text.char_start_before(text, from)
+        let c = std.text.decode_char(text, p).c
+        if is_unicode_letter(c) {
+            from = p
+        } else {
+            break
+        }
+    }
+    to_lower_unicode(slice_str(text, from, end))
+}
+
+priv struct IdentifierMatch {
+    prefix: Option<str>
+}
+
+priv fn identifier_at(text: str, start: u64) -> Option<IdentifierMatch> {
+    if start == 0 { return .None }
+    let p1 = std.text.char_start_before(text, start)
+    let before = std.text.decode_char(text, p1).c
+    let earlier: Option<u32> = if p1 > 0 {
+        .Some(std.text.decode_char(text, std.text.char_start_before(text, p1)).c)
+    } else {
+        .None
+    }
+    if is_unicode_letter(before) {
+        if (before == 'x' || before == 'X') && (earlier is .Some(ec) && ec >= '0' && ec <= '9') {
+            return .None
+        }
+        let letters = letters_before(text, start)
+        if is_currency_code(letters) {
+            return .None
+        }
+        return .Some(IdentifierMatch { prefix: .Some(letters) })
+    }
+    if before == '_' {
+        return .Some(IdentifierMatch { prefix: .None })
+    }
+    if before == '-' && (earlier is .Some(ec) && is_unicode_letter(ec)) {
+        return .Some(IdentifierMatch { prefix: .Some(letters_before(text, p1)) })
+    }
+    if before == '.' && (earlier is .Some(ec) && ec >= '0' && ec <= '9') {
+        return .Some(IdentifierMatch { prefix: .None })
+    }
+    .None
+}
+
+/// Parse `\p{Lu}[\p{L}'’-]*` starting at `pos`. Returns end byte offset or `.None`.
+priv fn parse_citation_name(text: str, pos: u64) -> Option<u64> {
+    if pos >= text.len() { return .None }
+    let d = std.text.decode_char(text, pos)
+    if !is_unicode_upper(d.c) { return .None }
+    let p = pos + d.len
+    while p < text.len() {
+        let nd = std.text.decode_char(text, p)
+        if is_unicode_letter(nd.c) || nd.c == '\'' || nd.c == 0x2019 || nd.c == '-' {
+            p += nd.len
+        } else {
+            break
+        }
+    }
+    .Some(p)
+}
+
+/// Parse `(?:19|20)\d{2}[a-z]?` at `pos`. Returns `(year_start, end_after_opt_letter)` or `.None`.
+priv fn parse_citation_year(text: str, pos: u64) -> Option<(u64, u64)> {
+    let n = text.len()
+    if pos + 4 > n { return .None }
+    let b0 = text.byte(pos)
+    let b1 = text.byte(pos + 1)
+    let ok_prefix = (b0 == '1' && b1 == '9') || (b0 == '2' && b1 == '0')
+    if !ok_prefix || !is_ascii_digit(text.byte(pos + 2)) || !is_ascii_digit(text.byte(pos + 3)) {
+        return .None
+    }
+    let end = pos + 4
+    if end < n && text.byte(end) >= 'a' && text.byte(end) <= 'z' {
+        end += 1
+    }
+    .Some((pos, end))
+}
+
+/// Parse `${NAME}(?: et al\.| (?:and|&) ${NAME})?,\s*${YEAR}` starting at `pos`.
+priv fn parse_one_citation(text: str, pos: u64) -> Option<(u64, u64)> {
+    let .Some(p) = parse_citation_name(text, pos) else { return .None }
+    if matches_ascii_exact(text, p, " et al.") {
+        p += 7
+    } else if matches_ascii_exact(text, p, " and ") {
+        let .Some(np) = parse_citation_name(text, p + 5) else { return .None }
+        p = np
+    } else if matches_ascii_exact(text, p, " & ") {
+        let .Some(np) = parse_citation_name(text, p + 3) else { return .None }
+        p = np
+    }
+    if p >= text.len() || text.byte(p) != ',' { return .None }
+    p += 1
+    while p < text.len() && text.byte(p) == ' ' { p += 1 }
+    let .Some((ystart, yend)) = parse_citation_year(text, p) else { return .None }
+    .Some((ystart, yend))
+}
+
+priv fn citation_years(text: str) -> Set<u64> {
+    let exempt: Set<u64> = Set.new()
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        // Shape 1: `(Citation; Citation...)`
+        if text.byte(i) == '(' {
+            let years: Vec<u64> = []
+            let cur = i + 1
+            let ok = false
+            loop {
+                let .Some((ys, ye)) = parse_one_citation(text, cur) else { break }
+                years.push(ys)
+                cur = ye
+                if cur < n && text.byte(cur) == ';' {
+                    cur += 1
+                    while cur < n && text.byte(cur) == ' ' { cur += 1 }
+                    continue
+                }
+                if cur < n && text.byte(cur) == ')' {
+                    ok = true
+                    cur += 1
+                }
+                break
+            }
+            if ok {
+                for y in years {
+                    let _ = exempt.insert(y)
+                }
+                i = cur
+                continue
+            }
+        }
+        // Shape 2: `(?<!\p{L})Name et al. (Year)`
+        let prev_is_letter = match prev_char_cp(text, i) {
+            .Some(pc) => is_unicode_letter(pc)
+            .None => false
+        }
+        if !prev_is_letter {
+            if parse_citation_name(text, i) is .Some(p) && matches_ascii_exact(text, p, " et al. (") {
+                if parse_citation_year(text, p + 9) is .Some((ys, ye)) && ye < n && text.byte(ye) == ')' {
+                    let _ = exempt.insert(ys)
+                    i = ye + 1
+                    continue
+                }
+            }
+        }
+        let d = std.text.decode_char(text, i)
+        i += d.len
+    }
+    exempt
+}
+
+priv fn is_number_word(w: str) -> bool {
+    w == "zero" || w == "one" || w == "two" || w == "three" || w == "four"
+        || w == "five" || w == "six" || w == "seven" || w == "eight" || w == "nine"
+        || w == "ten" || w == "eleven" || w == "twelve" || w == "thirteen" || w == "fourteen"
+        || w == "fifteen" || w == "sixteen" || w == "seventeen" || w == "eighteen" || w == "nineteen"
+        || w == "twenty" || w == "thirty" || w == "forty" || w == "fifty"
+        || w == "sixty" || w == "seventy" || w == "eighty" || w == "ninety"
+        || w == "hundred" || w == "thousand" || w == "million" || w == "billion"
+        || w == "dozen" || w == "half" || w == "twice" || w == "double" || w == "triple"
+        || w == "percent" || w == "thousands" || w == "hundreds" || w == "dozens"
+        || w == "doubled" || w == "tripled" || w == "halved" || w == "quadrupled" || w == "couple"
+}
+
+priv fn contains_word_ci(haystack: str, word_lower: str) -> bool {
+    let n = haystack.len()
+    let m = word_lower.len()
+    if m == 0 || m > n { return false }
+    let i: u64 = 0
+    while i + m <= n {
+        let before_ok = i == 0 || !is_ascii_word(haystack.byte(i - 1))
+        if before_ok && matches_ascii_ci(haystack, i, word_lower) {
+            let after_ok = i + m >= n || !is_ascii_word(haystack.byte(i + m))
+            if after_ok { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn number_words(text: str, quote_text: str) -> Vec<str> {
+    let found: Vec<str> = []
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if !is_ascii_word(text.byte(i)) {
+            i += 1
+            continue
+        }
+        let start = i
+        while i < n && is_ascii_word(text.byte(i)) { i += 1 }
+        let word = to_lower_ascii(slice_str(text, start, i))
+        if !is_number_word(word) { continue }
+        if word == "percent" {
+            let after_digit = (start >= 1 && is_ascii_digit(text.byte(start - 1)))
+                || (start >= 2 && text.byte(start - 1) == ' ' && is_ascii_digit(text.byte(start - 2)))
+            if after_digit { continue }
+        }
+        if contains_word_ci(quote_text, word) { continue }
+        if !found.contains(word) {
+            found.push(word)
+        }
+    }
+    found
+}
+
+/// Digits following each `letters-?` prefix in text, by lower-case prefix.
+priv fn quote_identifiers(text: str) -> Map<str, Set<str>> {
+    let found: Map<str, Set<str>> = Map.new()
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let d = std.text.decode_char(text, i)
+        if !is_unicode_letter(d.c) {
+            i += d.len
+            continue
+        }
+        let lstart = i
+        while i < n {
+            let nd = std.text.decode_char(text, i)
+            if is_unicode_letter(nd.c) {
+                i += nd.len
+            } else {
+                break
+            }
+        }
+        let lend = i
+        let cur = lend
+        if cur < n && text.byte(cur) == '-' {
+            cur += 1
+        }
+        if cur < n && is_ascii_digit(text.byte(cur)) {
+            let dstart = cur
+            while cur < n && is_ascii_digit(text.byte(cur)) { cur += 1 }
+            if cur + 1 < n && text.byte(cur) == '.' && is_ascii_digit(text.byte(cur + 1)) {
+                cur += 1
+                while cur < n && is_ascii_digit(text.byte(cur)) { cur += 1 }
+            }
+            let prefix = to_lower_unicode(slice_str(text, lstart, lend))
+            let num = slice_str(text, dstart, cur)
+            if found.get_view(prefix) is .Some(_) {
+                let s = found.remove(prefix) ?? Set.new()
+                let _ = s.insert(num)
+                found.insert(move prefix, move s)
+            } else {
+                let s: Set<str> = Set.new()
+                let _ = s.insert(num)
+                found.insert(move prefix, move s)
+            }
+            i = cur
+        }
+    }
+    found
+}
+
+priv struct NumberCheck {
+    missing: Vec<str>
+    mismatched: Vec<str>
+}
+
+priv fn check_numbers(fact_text: str, quote_text: str) -> NumberCheck {
+    let exempt = citation_years(fact_text)
+    let quote_names = quote_identifiers(quote_text)
+    let available = numbers_in(quote_text)
+    let missing: Vec<str> = []
+    let mismatched: Vec<str> = []
+    for token in numbers_in(fact_text) {
+        if exempt.contains(token.index) { continue }
+        if identifier_at(fact_text, token.index) is .Some(ident) {
+            if ident.prefix is .Some(pref) {
+                if quote_names.get_view(pref) is .Some(seen) && !seen.contains(token.value) {
+                    let shown = "$pref-${token.value}"
+                    if !mismatched.contains(shown) {
+                        mismatched.push(shown)
+                    }
+                }
+            }
+            continue
+        }
+        let matched = for have in available {
+            if have.value == token.value
+                && have.negative == token.negative
+                && (!token.percent || have.percent)
+                && (!token.plus_minus || have.plus_minus)
+            {
+                break true
+            }
+        } else {
+            false
+        }
+        if !matched {
+            let pm = if token.plus_minus { "±" } else { "" }
+            let neg = if token.negative { "-" } else { "" }
+            let pct = if token.percent { "%" } else { "" }
+            let shown = "$pm$neg${token.value}$pct"
+            if !missing.contains(shown) {
+                missing.push(shown)
+            }
+        }
+    }
+    NumberCheck { missing, mismatched }
+}
+
+// ============================================================================
+// Callout Parsing & Quote Validation
+// ============================================================================
+
+priv struct Callout {
+    is_fact: bool
+    title: str
+    at: u64
+    inner: Vec<str>
+    id: Option<str>
+    joined: bool
+}
+
+priv fn parse_callout_start(line: str) -> Option<(bool, str)> {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && i < 3 && line.byte(i) == ' ' { i += 1 }
+    if i >= n || line.byte(i) != '>' { return .None }
+    i += 1
+    if i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
+    if matches_ascii_ci(line, i, "[!fact]") {
+        return .Some((true, slice_str(line, i + 7, n).trim()))
+    }
+    if matches_ascii_ci(line, i, "[!conflict]") {
+        return .Some((false, slice_str(line, i + 11, n).trim()))
+    }
+    .None
+}
+
+priv fn is_missed_callout_start(line: str) -> bool {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let d = std.text.decode_char(line, i)
+        let ok_lead = is_js_ws_cp(d.c) || d.c == '>' || d.c == '*' || d.c == '+'
+            || d.c == '-' || (d.c >= '0' && d.c <= '9') || d.c == '.' || d.c == ')'
+        if ok_lead {
+            i += d.len
+        } else {
+            break
+        }
+    }
+    if !(matches_ascii_ci(line, i, "[!fact") || matches_ascii_ci(line, i, "[!conflict")) {
+        return false
+    }
+    let j = i + 2
+    while j < n && line.byte(j) != ']' { j += 1 }
+    j < n && line.byte(j) == ']'
+}
+
+priv fn is_quote_line(line: str) -> bool {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && i < 3 && line.byte(i) == ' ' { i += 1 }
+    i < n && line.byte(i) == '>'
+}
+
+priv fn strip_quote_marker(line: str) -> str {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n && i < 3 && line.byte(i) == ' ' { i += 1 }
+    if i < n && line.byte(i) == '>' { i += 1 }
+    if i < n && (line.byte(i) == ' ' || line.byte(i) == '\t') { i += 1 }
+    slice_str(line, i, n)
+}
+
+priv fn is_block_id_line(line: str) -> bool {
+    let t = line.trim()
+    if t.len() < 2 || line.byte(0) != '^' {
+        return false
+    }
+    let i: u64 = 1
+    while i < line.len() {
+        let d = std.text.decode_char(line, i)
+        if is_js_ws_cp(d.c) { break }
+        i += d.len
+    }
+    if i <= 1 { return false }
+    while i < line.len() {
+        let d = std.text.decode_char(line, i)
+        if !is_js_ws_cp(d.c) { return false }
+        i += d.len
+    }
+    true
+}
+
+priv fn is_valid_claim_id(id: str, is_fact: bool) -> bool {
+    let prefix = if is_fact { "^fact-" } else { "^conflict-" }
+    if !id.starts_with(prefix) { return false }
+    let rest = slice_str(id, prefix.len(), id.len())
+    if rest.is_empty() { return false }
+    let parts = rest.split("-")
+    for part in parts {
+        if part.is_empty() { return false }
+        for k in 0..part.len() {
+            if !is_ascii_lower_alnum(part.byte(k)) { return false }
+        }
+    }
+    true
+}
+
+priv fn callouts_of(lines: [str], fenced: [bool]) -> Vec<Callout> {
+    let found: Vec<Callout> = []
+    let n = lines.len()
+    let i: u64 = 0
+    while i < n {
+        if fenced[i] {
+            i += 1
+            continue
+        }
+        let .Some((is_fact, title)) = parse_callout_start(lines[i]) else {
+            i += 1
+            continue
+        }
+        let inner: Vec<str> = []
+        let end = i + 1
+        while end < n && is_quote_line(lines[end]) {
+            inner.push(strip_quote_marker(lines[end]))
+            end += 1
+        }
+        let joined = end < n && is_block_id_line(lines[end])
+        let id: Option<str> = if joined {
+            .Some(lines[end].trim())
+        } else if end + 1 < n && lines[end].trim().is_empty() && is_block_id_line(lines[end + 1]) {
+            .Some(lines[end + 1].trim())
+        } else {
+            .None
+        }
+        found.push(Callout { is_fact, title, at: i, inner, id, joined })
+        i = end
+    }
+    found
+}
+
+@derive(Copy, Eq)
+priv enum TokenType {
+    T
+    Q
+    S
+}
+
+priv struct CalloutToken {
+    kind: TokenType
+    text: str
+}
+
+priv fn tokens_of(inner: [str]) -> Vec<CalloutToken> {
+    let tokens: Vec<CalloutToken> = []
+    let open = false
+    for line in inner {
+        if line.trim().is_empty() {
+            open = false
+            continue
+        }
+        let (kind, text): (TokenType, str) = if line.starts_with(">") {
+            let p: u64 = 1
+            if p < line.len() && (line.byte(p) == ' ' || line.byte(p) == '\t') { p += 1 }
+            (.Q, slice_str(line, p, line.len()).trim())
+        } else if line.starts_with("— ") {
+            // U+2014 (3 bytes) + ASCII space (1 byte) = 4 bytes
+            (.S, slice_str(line, 4, line.len()).trim())
+        } else {
+            (.T, line.trim())
+        }
+        let merged = if open && !tokens.is_empty() && !(kind is .S) {
+            let last_idx = tokens.len() - 1
+            if tokens[last_idx].kind == kind {
+                tokens[last_idx].text.push(" ")
+                tokens[last_idx].text.push(text)
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if !merged {
+            tokens.push(CalloutToken { kind, text })
+        }
+        open = true
+    }
+    tokens
+}
+
+priv fn is_quote_mark(cp: u32) -> bool {
+    cp == '"' || cp == 0x201C || cp == 0x201D
+}
+
+/// Split `inner` on elisions `\[\s*(?:\.{3}|…)\s*\]|…|\.{3}`.
+priv fn split_elisions(s: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let n = s.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let sep_len: u64 = if s.byte(i) == '[' {
+            let j = i + 1
+            while j < n && is_js_ws_cp(std.text.decode_char(s, j).c) {
+                j += std.text.decode_char(s, j).len
+            }
+            let ell_end: Option<u64> = if matches_ascii_exact(s, j, "...") {
+                .Some(j + 3)
+            } else if j < n && std.text.decode_char(s, j).c == 0x2026 {
+                .Some(j + std.text.decode_char(s, j).len)
+            } else {
+                .None
+            }
+            if ell_end is .Some(e) {
+                let k = e
+                while k < n && is_js_ws_cp(std.text.decode_char(s, k).c) {
+                    k += std.text.decode_char(s, k).len
+                }
+                if k < n && s.byte(k) == ']' {
+                    k + 1 - i
+                } else {
+                    0
+                }
+            } else {
+                0
+            }
+        } else if matches_ascii_exact(s, i, "...") {
+            3
+        } else if s.byte(i) >= 0x80 && std.text.decode_char(s, i).c == 0x2026 {
+            std.text.decode_char(s, i).len
+        } else {
+            0
+        }
+        if sep_len > 0 {
+            parts.push(slice_str(s, start, i))
+            i += sep_len
+            start = i
+        } else if s.byte(i) < 0x80 {
+            i += 1
+        } else {
+            i += std.text.decode_char(s, i).len
+        }
+    }
+    parts.push(slice_str(s, start, n))
+    parts
+}
+
+priv fn quote_parts(raw: str) -> Option<Vec<str>> {
+    if raw.len() < 2 { return .None }
+    let first = std.text.decode_char(raw, 0)
+    if !is_quote_mark(first.c) { return .None }
+    let last_start = std.text.char_start_before(raw, raw.len())
+    if last_start < first.len { return .None }
+    let last = std.text.decode_char(raw, last_start)
+    if !is_quote_mark(last.c) { return .None }
+    let inner = slice_str(raw, first.len, last_start)
+    let out: Vec<str> = []
+    for raw_part in split_elisions(inner) {
+        let norm = normalize_claim_text(raw_part)
+        if !norm.is_empty() {
+            out.push(norm)
+        }
+    }
+    .Some(out)
+}
+
+priv fn is_stop_word(w: str) -> bool {
+    w == "a" || w == "an" || w == "the" || w == "of" || w == "in" || w == "on" || w == "at"
+        || w == "to" || w == "and" || w == "or" || w == "is" || w == "are" || w == "was"
+        || w == "were" || w == "be" || w == "been" || w == "by" || w == "for" || w == "with"
+        || w == "as" || w == "that" || w == "this" || w == "these" || w == "those" || w == "it"
+        || w == "its" || w == "from" || w == "we" || w == "our" || w == "has" || w == "have"
+        || w == "had" || w == "not" || w == "no" || w == "but" || w == "if" || w == "than"
+        || w == "then" || w == "so" || w == "which" || w == "who" || w == "whom" || w == "whose"
+        || w == "can" || w == "may" || w == "will"
+}
+
+priv fn has_alnum(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if is_unicode_alnum(d.c) { return true }
+        i += d.len
+    }
+    false
+}
+
+priv fn words_in_part(part: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for tok in part.split(" ") {
+        if has_alnum(tok) {
+            out.push(tok.clone())
+        }
+    }
+    out
+}
+
+priv fn letters_only_lower(word: str) -> str {
+    let b = std.text.Builder.new()
+    let i: u64 = 0
+    while i < word.len() {
+        let d = std.text.decode_char(word, i)
+        if is_unicode_letter(d.c) {
+            let _ = b.push_scalar(std.text.lower_char(d.c))
+        }
+        i += d.len
+    }
+    b.finish()
+}
+
+priv fn quote_too_short(parts: [str]) -> Option<str> {
+    let total: u64 = 0
+    for part in parts {
+        total += words_in_part(part).len()
+    }
+    if total < 6 {
+        return .Some("the quote has $total word(s); a quote needs at least 6")
+    }
+    for part in parts {
+        let words = words_in_part(part)
+        if words.len() < 3 {
+            return .Some("the quote part \"$part\" has fewer than 3 words")
+        }
+        let has_own = for w in words {
+            let letters = letters_only_lower(w)
+            if !letters.is_empty() && !is_stop_word(letters) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_own {
+            return .Some("the quote part \"$part\" holds only stop words, numbers, or punctuation")
+        }
+    }
+    .None
+}
+
+priv fn statement_text(text: str) -> str {
+    let out = std.text.Builder.new()
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        if i + 1 < n && text.byte(i) == '[' && text.byte(i + 1) == '[' {
+            let j = i + 2
+            while j < n && text.byte(j) != ']' && text.byte(j) != '|' { j += 1 }
+            let target = slice_str(text, i + 2, j)
+            let k = j
+            let label: Option<str> = .None
+            if k < n && text.byte(k) == '|' {
+                let lstart = k + 1
+                k += 1
+                while k < n && text.byte(k) != ']' { k += 1 }
+                label = .Some(slice_str(text, lstart, k))
+            }
+            if k + 1 < n && text.byte(k) == ']' && text.byte(k + 1) == ']' {
+                out.push_byte(' ')
+                match label {
+                    .Some(lbl) => out.push_str(lbl)
+                    .None => out.push_str(target.replace("#", " "))
+                }
+                out.push_byte(' ')
+                i = k + 2
+                continue
+            }
+        }
+        i = push_char_at(mut out, text, i)
+    }
+    normalize_claim_text(out.finish())
+}
+
+// ============================================================================
+// Source Integrity & Section Lookup
+// ============================================================================
+
+priv struct SourceText {
+    lines: Vec<str>
+    headings: Vec<Heading>
+    all: str
+    integrity: Option<str>
+}
+
+priv fn manifest_problem(note: Note) -> Option<str> {
+    let id_ok = match note.properties.get_view("source_id") {
+        .Some(.Str(s)) => !s.trim().is_empty()
+        _ => false
+    }
+    if !id_ok {
+        return .Some("its manifest has no source_id")
+    }
+    let hash: str = match note.properties.get_view("sha256_text") {
+        .Some(.Str(s)) if !s.is_empty() => s.clone()
+        _ => return .Some("its manifest has no sha256_text")
+    }
+    let actual = sha256_hex_str(note.body)
+    if actual == hash {
+        .None
+    } else {
+        let h12 = if hash.len() > 12 { slice_str(hash, 0, 12) } else { hash }
+        let a12 = slice_str(actual, 0, 12)
+        .Some("its sha256_text ($h12...) does not match the text ($a12...)")
+    }
+}
+
+priv enum SectionLookup {
+    Found { text: str }
+    Missing { code: str, message: str }
+}
+
+priv fn section_text(source: SourceText, heading: str) -> SectionLookup {
+    let key = heading_key(heading)
+    let matches: Vec<Heading> = []
+    for h in source.headings {
+        if h.key == key {
+            matches.push(Heading { level: h.level, key: h.key.clone(), line: h.line })
+        }
+    }
+    if matches.is_empty() {
+        return .Missing {
+            code: "heading-not-found"
+            message: "the source has no heading \"$heading\""
+        }
+    }
+    if matches.len() > 1 {
+        return .Missing {
+            code: "ambiguous-heading"
+            message: "the source has ${matches.len()} headings named \"$heading\"; a link reaches only the first"
+        }
+    }
+    let at_line = matches[0].line
+    let at_level = matches[0].level
+    let end_line = source.lines.len()
+    for h in source.headings {
+        if h.line > at_line && h.level <= at_level {
+            end_line = h.line
+            break
+        }
+    }
+    let b = std.text.Builder.new()
+    let first = true
+    for i in (at_line + 1)..end_line {
+        if !first { b.push_byte('\n') }
+        first = false
+        b.push_str(source.lines[i])
+    }
+    .Found { text: normalize_claim_text(b.finish()) }
+}
+
+/// Parse `^\[\[([^\]|#]*)(?:#([^\]|]*))?(?:\|[^\]]*)?\]\]$`.
+priv fn parse_source_line(raw: str) -> Option<(str, Option<str>)> {
+    let s = raw.trim()
+    if !s.starts_with("[[") || !s.ends_with("]]") || s.len() < 4 {
+        return .None
+    }
+    let inner = slice_str(s, 2, s.len() - 2)
+    let n = inner.len()
+    let i: u64 = 0
+    while i < n && inner.byte(i) != ']' && inner.byte(i) != '|' && inner.byte(i) != '#' {
+        i += 1
+    }
+    let target = slice_str(inner, 0, i)
+    let heading: Option<str> = .None
+    if i < n && inner.byte(i) == '#' {
+        let hstart = i + 1
+        i += 1
+        while i < n && inner.byte(i) != ']' && inner.byte(i) != '|' {
+            i += 1
+        }
+        heading = .Some(slice_str(inner, hstart, i))
+    }
+    if i < n && inner.byte(i) == '|' {
+        i += 1
+        while i < n && inner.byte(i) != ']' {
+            i += 1
+        }
+    }
+    if i != n {
+        return .None
+    }
+    .Some((target, heading))
+}
+
+priv fn parse_flagged_reason(title: str) -> Option<str> {
+    if !title.starts_with("flagged:") { return .None }
+    let rest = slice_str(title, 8, title.len()).trim()
+    if rest.is_empty() { .None } else { .Some(rest) }
+}
+
+priv fn is_valid_fact_status(status: str) -> bool {
+    status == "drafted" || status == "checked" || status == "verified" || status == "superseded"
+}
+
+priv fn is_valid_conflict_status(status: str) -> bool {
+    if status == "open" { return true }
+    if status.starts_with("resolved:") {
+        let rest = slice_str(status, 9, status.len()).trim()
+        return !rest.is_empty()
+    }
+    false
+}
+
+priv fn check_shape(tokens: [CalloutToken], is_fact: bool, is_flagged: bool) -> bool {
+    let n = tokens.len()
+    if n == 0 { return false }
+    let i: u64 = 0
+    while i < n && (tokens[i].kind is .T) { i += 1 }
+    if i == 0 { return false }
+    if is_fact {
+        if is_flagged {
+            // T+Q?S
+            if i < n && (tokens[i].kind is .Q) { i += 1 }
+            return i + 1 == n && (tokens[i].kind is .S)
+        } else {
+            // T+QS
+            return i + 2 == n && (tokens[i].kind is .Q) && (tokens[i + 1].kind is .S)
+        }
+    } else {
+        // T+QSQS
+        return i + 4 == n
+            && (tokens[i].kind is .Q) && (tokens[i + 1].kind is .S)
+            && (tokens[i + 2].kind is .Q) && (tokens[i + 3].kind is .S)
+    }
+}
+
+priv fn line_offset_of(note: Note) -> u64 {
+    let prefix_len = if note.text.len() >= note.body.len() { note.text.len() - note.body.len() } else { 0 }
+    let count: u64 = 0
+    for i in 0..prefix_len {
+        if note.text.byte(i) == '\n' {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn get_or_build_source(
+    model: VaultModel,
+    src_idx: u64,
+    mut cache: Map<str, SourceText>,
+) -> SourceText {
+    let src = model.notes[src_idx]
+    if cache.get_view(src.path) is .Some(st) {
+        return st.to_owned()
+    }
+    let lines = src.body.split("\n")
+    let headings = headings_of(lines)
+    let st = SourceText {
+        lines
+        headings
+        all: normalize_claim_text(src.body)
+        integrity: manifest_problem(src)
+    }
+    let copy = SourceText {
+        lines: st.lines.clone()
+        headings: st.headings.clone()
+        all: st.all.clone()
+        integrity: st.integrity.clone()
+    }
+    cache.insert(src.path.clone(), move st)
+    copy
+}
+
+priv fn check_one_quote(
+    model: VaultModel,
+    note_idx: u64,
+    line: u64,
+    claim: Option<str>,
+    source_line: str,
+    parts: [str],
+    mut cache: Map<str, SourceText>,
+    mut findings: Vec<ClaimFinding>,
+) -> Option<str> {
+    let note_path = model.notes[note_idx].path
+    let .Some((raw_target, heading_opt)) = parse_source_line(source_line) else {
+        findings.push(ClaimFinding {
+            path: note_path.clone()
+            line
+            claim: claim.clone()
+            code: "bad-source-link"
+            message: "the source line must be exactly '— [[path#heading]]' or '— [[path#heading|label]]', with nothing after the link"
+        })
+        return .None
+    }
+    let target = raw_target.trim()
+    let src_idx_opt = model.resolve_link_idx(target, .Some(note_idx))
+    let src_idx = match src_idx_opt {
+        .Some(idx) if is_capture_note(model.notes[idx].path) => idx
+        _ => {
+            findings.push(ClaimFinding {
+                path: note_path.clone()
+                line
+                claim: claim.clone()
+                code: "bad-source-link"
+                message: "\"$target\" is not a captured source (raw/<slug>/source)"
+            })
+            return .None
+        }
+    }
+    let src_path = model.notes[src_idx].path
+    let st = get_or_build_source(model, src_idx, mut cache)
+    if st.integrity is .Some(prob) {
+        findings.push(ClaimFinding {
+            path: note_path.clone()
+            line
+            claim: claim.clone()
+            code: "source-integrity"
+            message: "$src_path: $prob; the source cannot vouch for a quote"
+        })
+    }
+    let heading = match heading_opt {
+        .Some(h) if !h.trim().is_empty() => h
+        _ => {
+            findings.push(ClaimFinding {
+                path: note_path.clone()
+                line
+                claim: claim.clone()
+                code: "missing-heading"
+                message: "the link to $src_path names no heading"
+            })
+            return .Some(src_path.clone())
+        }
+    }
+    match section_text(st, heading) {
+        .Missing { code, message } => {
+            findings.push(ClaimFinding {
+                path: note_path.clone()
+                line
+                claim: claim.clone()
+                code
+                message
+            })
+        }
+        .Found { text: sec_text } => {
+            if !contains_in_order(sec_text, parts) {
+                let elsewhere = contains_in_order(st.all, parts)
+                let htrim = heading.trim()
+                findings.push(ClaimFinding {
+                    path: note_path.clone()
+                    line
+                    claim: claim.clone()
+                    code: if elsewhere { "quote-not-in-section" } else { "quote-not-in-source" }
+                    message: if elsewhere {
+                        "the quote is not under \"$htrim\"; it occurs elsewhere in $src_path"
+                    } else {
+                        "the quote does not occur in $src_path"
+                    }
+                })
+            }
+        }
+    }
+    .Some(src_path.clone())
+}
+
+/// Lint the fact and conflict callouts of `note_indices` (indices into `model.notes`), each note once.
+pub fn lint_claims_indices(model: VaultModel, note_indices: [u64]) -> ClaimsReport {
+    let unique_indices: Vec<u64> = []
+    let seen_paths: Set<str> = Set.new()
+    for idx in note_indices {
+        let p = model.notes[idx].path
+        if !seen_paths.contains(p) {
+            let _ = seen_paths.insert(p.clone())
+            unique_indices.push(idx)
+        }
+    }
+    let report_notes: Vec<str> = Vec.with_capacity(unique_indices.len())
+    for idx in unique_indices {
+        report_notes.push(model.notes[idx].path.clone())
+    }
+    let report = ClaimsReport {
+        notes: move report_notes
+        facts: 0
+        conflicts: 0
+        by_status: ClaimsByStatus { drafted: 0, checked: 0, verified: 0, superseded: 0, flagged: 0 }
+        fully_checked: 0
+        findings: []
+        flagged: []
+        warnings: []
+    }
+    let source_cache: Map<str, SourceText> = Map.new()
+
+    for note_idx in unique_indices {
+        let note = model.notes[note_idx]
+        let line_offset = line_offset_of(note)
+        let lines = note.body.split("\n")
+        let fenced_res = fenced_lines(lines)
+        if fenced_res.open_at is .Some(oa) {
+            let open_line = line_offset + oa + 1
+            let skipped = lines.len() - oa
+            report.warnings.push(ClaimWarning {
+                path: note.path.clone()
+                line: open_line
+                message: "fence opened at line $open_line is never closed; $skipped lines not linted"
+            })
+        }
+        let seen_ids: Map<str, u64> = Map.new()
+        let callouts = callouts_of(lines, fenced_res.inside)
+        let starts: Set<u64> = Set.new()
+        for c in callouts {
+            let _ = starts.insert(c.at)
+        }
+        for i in 0..lines.len() {
+            if fenced_res.inside[i] || starts.contains(i) { continue }
+            if is_missed_callout_start(lines[i]) {
+                report.findings.push(ClaimFinding {
+                    path: note.path.clone()
+                    line: line_offset + i + 1
+                    claim: .None
+                    code: "malformed"
+                    message: "this line looks like a [!fact] or [!conflict] callout but does not start one; write `> [!fact] <status>` at the start of a line, not indented, in a list, nested, or with another type name"
+                })
+            }
+        }
+
+        for callout in callouts {
+            let line = line_offset + callout.at + 1
+            let claim: Option<str> = match callout.id {
+                .Some(id) => .Some(slice_str(id, 1, id.len()))
+                .None => .None
+            }
+            let findings_before = report.findings.len()
+            let is_fact = callout.is_fact
+            let flagged_reason: Option<str> = if is_fact {
+                parse_flagged_reason(callout.title)
+            } else {
+                .None
+            }
+            let status = if flagged_reason.is_some() { "flagged" } else { callout.title.clone() }
+            if is_fact {
+                report.facts += 1
+            } else {
+                report.conflicts += 1
+            }
+
+            let known = if is_fact {
+                is_valid_fact_status(status) || flagged_reason.is_some()
+            } else {
+                is_valid_conflict_status(status)
+            }
+            if !known {
+                let allowed = if is_fact {
+                    "drafted, checked, verified, superseded, or 'flagged: <reason>'"
+                } else {
+                    "open or 'resolved: <reason>'"
+                }
+                report.findings.push(ClaimFinding {
+                    path: note.path.clone()
+                    line
+                    claim: claim.clone()
+                    code: "unknown-status"
+                    message: "the title \"${callout.title}\" is not a status; use $allowed"
+                })
+                continue
+            }
+            if is_fact {
+                if status == "drafted" { report.by_status.drafted += 1 }
+                else if status == "checked" { report.by_status.checked += 1 }
+                else if status == "verified" { report.by_status.verified += 1 }
+                else if status == "superseded" { report.by_status.superseded += 1 }
+                else if status == "flagged" { report.by_status.flagged += 1 }
+            }
+
+            let kind_name = if is_fact { "fact" } else { "conflict" }
+            let id_ok = match callout.id {
+                .Some(id) => is_valid_claim_id(id, is_fact)
+                .None => false
+            }
+            if callout.id is .Some(id) && id_ok {
+                if seen_ids.get_view(id) is .Some(first_line) {
+                    report.findings.push(ClaimFinding {
+                        path: note.path.clone()
+                        line
+                        claim: claim.clone()
+                        code: "duplicate-block-id"
+                        message: "$id is already used at line $first_line"
+                    })
+                } else {
+                    seen_ids.insert(id.clone(), line)
+                }
+            }
+            if status == "superseded" {
+                continue
+            }
+            if callout.joined {
+                let id_str = callout.id ?? ""
+                report.findings.push(ClaimFinding {
+                    path: note.path.clone()
+                    line
+                    claim: claim.clone()
+                    code: "malformed"
+                    message: "the block ID $id_str must follow a blank line; directly under the callout it belongs to the callout's last line"
+                })
+            } else if callout.id is .Some(id_str) && !id_ok {
+                report.findings.push(ClaimFinding {
+                    path: note.path.clone()
+                    line
+                    claim: claim.clone()
+                    code: "malformed"
+                    message: "the block ID $id_str must read ^$kind_name-<slug> (lowercase letters, digits, hyphens)"
+                })
+            } else if callout.id.is_none() && flagged_reason.is_none() {
+                report.findings.push(ClaimFinding {
+                    path: note.path.clone()
+                    line
+                    claim: claim.clone()
+                    code: "missing-block-id"
+                    message: "no ^$kind_name-<slug> block ID on its own line after a blank line below the callout"
+                })
+            }
+
+            let tokens = tokens_of(callout.inner)
+            if !check_shape(tokens, is_fact, flagged_reason.is_some()) {
+                let found_b = std.text.Builder.new()
+                for ti in 0..tokens.len() {
+                    if ti > 0 { found_b.push_str(", ") }
+                    match tokens[ti].kind {
+                        .T => found_b.push_str("text")
+                        .Q => found_b.push_str("quote")
+                        .S => found_b.push_str("source line")
+                    }
+                }
+                let found_str = found_b.finish()
+                let shown = if found_str.is_empty() { "nothing" } else { found_str }
+                let expected = if is_fact {
+                    "the fact text, one quote, then a final '— ' source line"
+                } else {
+                    "the statement, then two pairs of a quote and a '— ' source line"
+                }
+                report.findings.push(ClaimFinding {
+                    path: note.path.clone()
+                    line
+                    claim: claim.clone()
+                    code: "malformed"
+                    message: "a [!$kind_name] callout holds $expected; found: $shown"
+                })
+                continue
+            }
+            if flagged_reason is .Some(reason) {
+                report.flagged.push(FlaggedClaim {
+                    path: note.path.clone()
+                    line
+                    claim: claim.clone()
+                    reason
+                })
+                continue
+            }
+
+            let raw_b = std.text.Builder.new()
+            let first_t = true
+            let pairs: Vec<CalloutToken> = []
+            for tok in tokens {
+                if tok.kind is .T {
+                    if !first_t { raw_b.push_byte(' ') }
+                    first_t = false
+                    raw_b.push_str(tok.text)
+                } else {
+                    pairs.push(CalloutToken { kind: tok.kind, text: tok.text.clone() })
+                }
+            }
+            let raw_text = raw_b.finish()
+            if raw_text.contains("![[") {
+                report.findings.push(ClaimFinding {
+                    path: note.path.clone()
+                    line
+                    claim: claim.clone()
+                    code: "malformed"
+                    message: "an embed (![[...]]) in the fact text is not allowed; use a link"
+                })
+            }
+            let text = statement_text(raw_text)
+
+            let all_parts: Vec<Vec<str>> = []
+            let sources_cited: Vec<Option<str>> = []
+            let p: u64 = 0
+            while p + 1 < pairs.len() {
+                let parts_opt = quote_parts(pairs[p].text)
+                let is_empty = match parts_opt {
+                    .Some(ps) => ps.is_empty()
+                    .None => true
+                }
+                if is_empty {
+                    report.findings.push(ClaimFinding {
+                        path: note.path.clone()
+                        line
+                        claim: claim.clone()
+                        code: "malformed"
+                        message: "the quote must be text in double quotation marks"
+                    })
+                    p += 2
+                    continue
+                }
+                let .Some(parts) = parts_opt else { p += 2; continue }
+                if quote_too_short(parts) is .Some(msg) {
+                    report.findings.push(ClaimFinding {
+                        path: note.path.clone()
+                        line
+                        claim: claim.clone()
+                        code: "quote-too-short"
+                        message: msg
+                    })
+                }
+                let cited = check_one_quote(
+                    model,
+                    note_idx,
+                    line,
+                    claim,
+                    pairs[p + 1].text,
+                    parts,
+                    mut source_cache,
+                    mut report.findings,
+                )
+                all_parts.push(move parts)
+                sources_cited.push(move cited)
+                p += 2
+            }
+
+            if !is_fact && all_parts.len() == 2 {
+                let q0 = std.text.join(all_parts[0], " … ")
+                let q1 = std.text.join(all_parts[1], " … ")
+                if q0 == q1 {
+                    report.findings.push(ClaimFinding {
+                        path: note.path.clone()
+                        line
+                        claim: claim.clone()
+                        code: "malformed"
+                        message: "the two quotes of a conflict must differ"
+                    })
+                }
+                if sources_cited[0] is .Some(s0) && sources_cited[1] is .Some(s1) && s0 == s1 {
+                    report.findings.push(ClaimFinding {
+                        path: note.path.clone()
+                        line
+                        claim: claim.clone()
+                        code: "malformed"
+                        message: "the two quotes of a conflict must come from two different sources, not one source twice"
+                    })
+                }
+            }
+
+            let joined_quotes: Vec<str> = Vec.with_capacity(all_parts.len())
+            for ps in all_parts {
+                joined_quotes.push(std.text.join(ps, " … "))
+            }
+            let quote_text = std.text.join(joined_quotes, " … ")
+            let words = number_words(text, quote_text)
+            if !words.is_empty() {
+                let wlist = std.text.join(words, ", ")
+                report.findings.push(ClaimFinding {
+                    path: note.path.clone()
+                    line
+                    claim: claim.clone()
+                    code: "number-word"
+                    message: "write numbers as digits, not words ($wlist); a number word cannot be checked unless the quote uses the same word"
+                })
+            }
+            if !all_parts.is_empty() {
+                let num_res = check_numbers(text, quote_text)
+                let subject = if is_fact { "fact" } else { "statement" }
+                let qword = if is_fact { "quote" } else { "quotes" }
+                if !num_res.missing.is_empty() {
+                    let mb = std.text.Builder.new()
+                    for mi in 0..num_res.missing.len() {
+                        if mi > 0 { mb.push_str(", ") }
+                        mb.push_byte('"')
+                        mb.push_str(num_res.missing[mi])
+                        mb.push_byte('"')
+                    }
+                    let verb = if num_res.missing.len() == 1 { "does" } else { "do" }
+                    report.findings.push(ClaimFinding {
+                        path: note.path.clone()
+                        line
+                        claim: claim.clone()
+                        code: "number-not-in-quote"
+                        message: "${mb.finish()} in the $subject $verb not occur in the $qword"
+                    })
+                }
+                if !num_res.mismatched.is_empty() {
+                    let mb = std.text.Builder.new()
+                    for mi in 0..num_res.mismatched.len() {
+                        if mi > 0 { mb.push_str(", ") }
+                        mb.push_byte('"')
+                        mb.push_str(num_res.mismatched[mi])
+                        mb.push_byte('"')
+                    }
+                    let ns = if is_fact { "s" } else { "" }
+                    report.findings.push(ClaimFinding {
+                        path: note.path.clone()
+                        line
+                        claim: claim.clone()
+                        code: "identifier-mismatch"
+                        message: "${mb.finish()} in the $subject: the $qword name$ns the same prefix with other digits"
+                    })
+                }
+            }
+            if is_fact && report.findings.len() == findings_before {
+                report.fully_checked += 1
+            }
+        }
+    }
+    report
+}
+
+/// Lint the fact and conflict callouts of the given vault note targets.
+pub fn lint_claims(model: VaultModel, targets: [str]) -> ClaimsReport fails { VaultError } {
+    let indices: Vec<u64> = Vec.with_capacity(targets.len())
+    for t in targets {
+        indices.push(model.resolve_note_idx(t)?)
+    }
+    lint_claims_indices(model, indices)
+}
+
+/// Human-readable summary of a `ClaimsReport` (matching `summary` in `cli/src/claims-lint.ts`).
+pub fn claims_summary(report: ClaimsReport) -> str {
+    let lines: Vec<str> = []
+    for f in report.findings {
+        let cl = match f.claim {
+            .Some(c) => " ($c)"
+            .None => ""
+        }
+        lines.push("${f.path}:${f.line} ${f.code}$cl: ${f.message}")
+    }
+    for f in report.flagged {
+        let cl = match f.claim {
+            .Some(c) => " ($c)"
+            .None => ""
+        }
+        lines.push("${f.path}:${f.line} flagged$cl: ${f.reason}")
+    }
+    for w in report.warnings {
+        lines.push("${w.path}:${w.line} warning: ${w.message}")
+    }
+    let st_parts: Vec<str> = []
+    if report.by_status.drafted > 0 { st_parts.push("${report.by_status.drafted} drafted") }
+    if report.by_status.checked > 0 { st_parts.push("${report.by_status.checked} checked") }
+    if report.by_status.verified > 0 { st_parts.push("${report.by_status.verified} verified") }
+    if report.by_status.superseded > 0 { st_parts.push("${report.by_status.superseded} superseded") }
+    if report.by_status.flagged > 0 { st_parts.push("${report.by_status.flagged} flagged") }
+    let st_str = if st_parts.is_empty() { "" } else { " (${std.text.join(st_parts, ", ")})" }
+    lines.push(
+        "${report.notes.len()} note(s): ${report.facts} fact(s)$st_str, ${report.fully_checked} fully checked, ${report.conflicts} conflict(s); ${report.findings.len()} finding(s), ${report.flagged.len()} flagged"
+    )
+    std.text.join(lines, "\n")
+}
