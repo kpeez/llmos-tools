@@ -428,6 +428,59 @@ test "RealFrontmatterStamper reports authoring findings for unlinked references 
     }
 }
 
+test "encode_search_hits, encode_reindex_result, and encode_service_status match TS contract" {
+    let hits: Vec<llmos_qmd.SearchHit> = [
+        llmos_qmd.SearchHit {
+            path: "notes/alpha.md"
+            title: "Alpha"
+            score: 0.91
+            raw_score: 0.91234
+            line: 4
+            chunk_pos: 120
+            snippet: "gardening tips"
+        }
+    ]
+    let hits_json = encode_search_hits(hits.view_of())
+    assert hits_json.contains("\"path\":\"notes/alpha.md\"")
+    assert !hits_json.contains("raw_score")
+    assert !hits_json.contains("chunk_pos")
+
+    let reindex_json = encode_reindex_result(llmos_qmd.ReindexResult {
+        update: llmos_qmd.ScanCounts { indexed: 1, updated: 2, unchanged: 3, removed: 0, skipped: 0 }
+        embed: .Some(llmos_qmd.EmbedSummary { docs_processed: 2, chunks_embedded: 5, errors: 0, duration_ms: 42 })
+        cleanup: .Some(llmos_qmd.CleanupSummary { cache_count: 1, orphaned_vectors: 2, inactive_docs: 3, orphaned_content: 4 })
+    })
+    assert reindex_json.contains("\"docsProcessed\":2")
+    assert reindex_json.contains("\"chunksEmbedded\":5")
+    assert reindex_json.contains("\"durationMs\":42")
+    assert reindex_json.contains("\"cacheCount\":1")
+    assert reindex_json.contains("\"orphanedVectors\":2")
+    assert reindex_json.contains("\"inactiveDocs\":3")
+    assert reindex_json.contains("\"orphanedContent\":4")
+
+    let off_json = encode_service_status(.None, "/tmp/service.sock")
+    assert off_json == "{\"running\":false,\"socket\":\"/tmp/service.sock\"}"
+}
+
+test "is_handshake_only_frame decodes JSON escapes and inspects batch arrays" {
+    let init_frame: [u8] = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}"
+    let list_frame: [u8] = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{}}"
+    let escaped_list: [u8] = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools\\u002flist\",\"params\":{}}"
+    let plain_call: [u8] = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"read\"}}"
+    let escaped_call: [u8] = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools\\u002fcall\",\"params\":{\"name\":\"read\"}}"
+    let slash_call: [u8] = "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools\\/call\",\"params\":{\"name\":\"read\"}}"
+    let mixed_batch: [u8] = "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools\\u002fcall\",\"params\":{\"name\":\"read\"}}]"
+    let handshake_batch: [u8] = "[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}]"
+    assert is_handshake_only_frame(init_frame)
+    assert is_handshake_only_frame(list_frame)
+    assert is_handshake_only_frame(escaped_list)
+    assert is_handshake_only_frame(handshake_batch)
+    assert !is_handshake_only_frame(plain_call)
+    assert !is_handshake_only_frame(escaped_call)
+    assert !is_handshake_only_frame(slash_call)
+    assert !is_handshake_only_frame(mixed_batch)
+}
+
 priv layer TestEnv(vars: Vec<(str, str)>): std.sys.Env {
     fn var(name: str) -> Option<str> {
         for pair in vars {
@@ -461,6 +514,38 @@ priv layer TestEnv(vars: Vec<(str, str)>): std.sys.Env {
     fn arg(_i: u64) -> Option<str> { .None }
     fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
     fn hostname() -> str fails { std.sys.IoError } { "test-host" }
+}
+
+test "LiveServiceEmbed.reindex_no_embed never creates a missing index.sqlite" {
+    provide { std.sys.Host } {
+        provide { llmos_qmd.SqliteRaw, llmos_qmd.LlamaRaw, std.os.Libc, llmos_service.SvcSys } {
+            let dir = std.r#test.TempDir.with_prefix("llmos-stop-noindex-") catch {
+                std.sys.IoError { .. } => {
+                    assert false
+                    return
+                }
+            }
+            defer {
+                let _ = dir.close() catch { std.sys.IoError { .. } => { assert false } }
+            }
+            let missing_idx = std.path.join(dir.path(), "absent.sqlite")
+            let env_map: Map<str, str> = Map.new()
+            env_map.insert("INDEX_PATH", missing_idx.clone())
+            let loc = llmos_qmd.qmd_location(env_map)
+            assert loc.db_path == missing_idx
+            let ex_before = std.sys.Fs.exists(missing_idx) catch { std.sys.IoError { .. } => true }
+            assert !ex_before
+            let test_vars: Vec<(str, str)> = [("INDEX_PATH", missing_idx.clone())]
+            let res = provide { TestEnv(test_vars) } {
+                provide { LiveServiceEmbed } {
+                    llmos_hooks.ServiceEmbed.reindex_no_embed()
+                }
+            }
+            assert res.is_none()
+            let ex_after = std.sys.Fs.exists(missing_idx) catch { std.sys.IoError { .. } => true }
+            assert !ex_after
+        }
+    }
 }
 
 test "RealVaultLock shares canonical note lock with CoreNoteLock" {
@@ -518,72 +603,74 @@ test "RealVaultLock shares canonical note lock with CoreNoteLock" {
 
 test "LiveDoctorHost detects all 5 agent installs and unknown heartbeat time" {
     provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("llmos-doc-agents-") catch {
-            std.sys.IoError { .. } => { assert false; return }
-        }
-        defer {
-            let _ = dir.close() catch { std.sys.IoError { .. } => { assert false } }
-        }
-        let home = dir.path()
-        let state = std.path.join(home, "state")
-        let installs = std.path.join(home, ".local/share/llmos/current")
-        let hermes_src = std.path.join(installs, "hermes")
-        let claude_path = std.path.join(home, "claude-plugin")
+        provide { llmos_qmd.SqliteRaw, llmos_service.SvcSys, std.os.Libc } {
+            let dir = std.r#test.TempDir.with_prefix("llmos-doc-agents-") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
+            defer {
+                let _ = dir.close() catch { std.sys.IoError { .. } => { assert false } }
+            }
+            let home = dir.path()
+            let state = std.path.join(home, "state")
+            let installs = std.path.join(home, ".local/share/llmos/current")
+            let hermes_src = std.path.join(installs, "hermes")
+            let claude_path = std.path.join(home, "claude-plugin")
 
-        let prep = try {
-            std.sys.Fs.make_dir_all(std.path.join(home, ".claude/plugins"))?
-            std.sys.write_text(
-                std.path.join(home, ".claude/plugins/installed_plugins.json"),
-                "{\"plugins\":{\"llmos@llmos-tools\":[{\"installPath\":\"$claude_path\"}]}}\n",
-            )?
-            std.sys.Fs.make_dir_all(std.path.join(home, ".codex/plugins/cache/llmos-tools/llmos/1.9.0"))?
-            std.sys.Fs.make_dir_all(std.path.join(home, ".codex/plugins/cache/llmos-tools/llmos/1.10.0"))?
-            std.sys.write_text(
-                std.path.join(home, ".codex/config.toml"),
-                "[plugins.\"llmos@llmos-tools\"]\nenabled = true\n",
-            )?
-            std.sys.Fs.make_dir_all(std.path.join(home, ".gemini/config/plugins/llmos"))?
-            std.sys.write_text(
-                std.path.join(home, ".gemini/config/config.json"),
-                "{\"plugins\":{\"llmos\":{\"enabled\":true}}}\n",
-            )?
-            std.sys.Fs.make_dir_all(hermes_src)?
-            std.sys.Fs.make_dir_all(std.path.join(home, ".hermes/plugins"))?
-            std.sys.Fs.symlink(hermes_src, std.path.join(home, ".hermes/plugins/llmos"))?
-            std.sys.Fs.make_dir_all(std.path.join(home, ".config/opencode/plugins"))?
-            std.sys.write_text(std.path.join(home, ".config/opencode/plugins/llmos.ts"), "// stub\n")?
-            std.sys.Fs.make_dir_all(std.path.join(state, "llmos"))?
-            std.sys.write_text(
-                std.path.join(state, "llmos/hooks.json"),
-                "{\"claude\":{\"time\":\"2020-01-01T00:00:00Z\",\"bundleSha256\":\"deadbeef\",\"bun\":\"1.4.5\",\"pluginRoot\":\"\"},\"codex\":{\"time\":\"2026-12-23T00:00:00Z\",\"bundleSha256\":\"incomplete\"},\"unknown\":{\"time\":\"2026-12-23T01:02:03Z\",\"bundleSha256\":\"abc\",\"bun\":\"1.4.5\",\"pluginRoot\":\"\"}}\n",
-            )?
-        }
-        assert prep.is_ok()
+            let prep = try {
+                std.sys.Fs.make_dir_all(std.path.join(home, ".claude/plugins"))?
+                std.sys.write_text(
+                    std.path.join(home, ".claude/plugins/installed_plugins.json"),
+                    "{\"plugins\":{\"llmos@llmos-tools\":[{\"installPath\":\"$claude_path\"}]}}\n",
+                )?
+                std.sys.Fs.make_dir_all(std.path.join(home, ".codex/plugins/cache/llmos-tools/llmos/1.9.0"))?
+                std.sys.Fs.make_dir_all(std.path.join(home, ".codex/plugins/cache/llmos-tools/llmos/1.10.0"))?
+                std.sys.write_text(
+                    std.path.join(home, ".codex/config.toml"),
+                    "[plugins.\"llmos@llmos-tools\"]\nenabled = true\n",
+                )?
+                std.sys.Fs.make_dir_all(std.path.join(home, ".gemini/config/plugins/llmos"))?
+                std.sys.write_text(
+                    std.path.join(home, ".gemini/config/config.json"),
+                    "{\"plugins\":{\"llmos\":{\"enabled\":true}}}\n",
+                )?
+                std.sys.Fs.make_dir_all(hermes_src)?
+                std.sys.Fs.make_dir_all(std.path.join(home, ".hermes/plugins"))?
+                std.sys.Fs.symlink(hermes_src, std.path.join(home, ".hermes/plugins/llmos"))?
+                std.sys.Fs.make_dir_all(std.path.join(home, ".config/opencode/plugins"))?
+                std.sys.write_text(std.path.join(home, ".config/opencode/plugins/llmos.ts"), "// stub\n")?
+                std.sys.Fs.make_dir_all(std.path.join(state, "llmos"))?
+                std.sys.write_text(
+                    std.path.join(state, "llmos/hooks.json"),
+                    "{\"claude\":{\"time\":\"2020-01-01T00:00:00Z\",\"bundleSha256\":\"deadbeef\",\"bun\":\"1.4.5\",\"pluginRoot\":\"\"},\"codex\":{\"time\":\"2026-12-23T00:00:00Z\",\"bundleSha256\":\"incomplete\"},\"unknown\":{\"time\":\"2026-12-23T01:02:03Z\",\"bundleSha256\":\"abc\",\"bun\":\"1.4.5\",\"pluginRoot\":\"\"}}\n",
+                )?
+            }
+            assert prep.is_ok()
 
-        let vars: Vec<(str, str)> = [
-            ("HOME", home.clone())
-            ("XDG_STATE_HOME", state.clone())
-            ("XDG_CONFIG_HOME", std.path.join(home, ".config"))
-        ]
-        provide { TestEnv(vars) } {
-            provide { LiveDoctorHost } {
-                assert DoctorHost.agent_install("claude") == .Installed { path: claude_path }
-                assert DoctorHost.agent_install("codex") == .Installed {
-                    path: std.path.join(home, ".codex/plugins/cache/llmos-tools/llmos/1.10.0")
-                }
-                assert DoctorHost.agent_install("agy") == .Installed {
-                    path: std.path.join(home, ".gemini/config/plugins/llmos")
-                }
-                let real_installs = host_real_or_self(installs)
-                assert DoctorHost.agent_install("hermes") == .Installed { path: real_installs.clone() }
-                assert DoctorHost.agent_install("opencode") == .Installed { path: real_installs }
-                assert DoctorHost.unknown_heartbeat_time() == .Some("2026-12-23T01:02:03Z")
-                assert DoctorHost.heartbeat("codex").is_none()
-                let beat_opt = DoctorHost.heartbeat("claude")
-                assert beat_opt.is_some()
-                if beat_opt is .Some(b) {
-                    assert b.runtime == "bun 1.4.5"
-                    assert b.age_days is .Some(d) && d >= 7
+            let vars: Vec<(str, str)> = [
+                ("HOME", home.clone())
+                ("XDG_STATE_HOME", state.clone())
+                ("XDG_CONFIG_HOME", std.path.join(home, ".config"))
+            ]
+            provide { TestEnv(vars) } {
+                provide { LiveDoctorHost } {
+                    assert DoctorHost.agent_install("claude") == .Installed { path: claude_path }
+                    assert DoctorHost.agent_install("codex") == .Installed {
+                        path: std.path.join(home, ".codex/plugins/cache/llmos-tools/llmos/1.10.0")
+                    }
+                    assert DoctorHost.agent_install("agy") == .Installed {
+                        path: std.path.join(home, ".gemini/config/plugins/llmos")
+                    }
+                    let real_installs = host_real_or_self(installs)
+                    assert DoctorHost.agent_install("hermes") == .Installed { path: real_installs.clone() }
+                    assert DoctorHost.agent_install("opencode") == .Installed { path: real_installs }
+                    assert DoctorHost.unknown_heartbeat_time() == .Some("2026-12-23T01:02:03Z")
+                    assert DoctorHost.heartbeat("codex").is_none()
+                    let beat_opt = DoctorHost.heartbeat("claude")
+                    assert beat_opt.is_some()
+                    if beat_opt is .Some(b) {
+                        assert b.runtime == "bun 1.4.5"
+                        assert b.age_days is .Some(d) && d >= 7
+                    }
                 }
             }
         }
@@ -592,54 +679,56 @@ test "LiveDoctorHost detects all 5 agent installs and unknown heartbeat time" {
 
 test "LiveDoctorHost inspects Hermes profiles for wiring and gaps" {
     provide { std.sys.Host } {
-        let dir = std.r#test.TempDir.with_prefix("llmos-doc-hermes-") catch {
-            std.sys.IoError { .. } => { assert false; return }
-        }
-        defer {
-            let _ = dir.close() catch { std.sys.IoError { .. } => { assert false } }
-        }
-        let home = dir.path()
-        let installs = std.path.join(home, ".local/share/llmos/current")
-        let skills_dir = std.path.join(installs, "skills")
-        let hermes_src = std.path.join(installs, "hermes")
-        let default_prof = std.path.join(home, ".hermes")
-        let work_prof = std.path.join(home, ".hermes/profiles/work")
+        provide { llmos_qmd.SqliteRaw, llmos_service.SvcSys, std.os.Libc } {
+            let dir = std.r#test.TempDir.with_prefix("llmos-doc-hermes-") catch {
+                std.sys.IoError { .. } => { assert false; return }
+            }
+            defer {
+                let _ = dir.close() catch { std.sys.IoError { .. } => { assert false } }
+            }
+            let home = dir.path()
+            let installs = std.path.join(home, ".local/share/llmos/current")
+            let skills_dir = std.path.join(installs, "skills")
+            let hermes_src = std.path.join(installs, "hermes")
+            let default_prof = std.path.join(home, ".hermes")
+            let work_prof = std.path.join(home, ".hermes/profiles/work")
 
-        let prep = try {
-            std.sys.Fs.make_dir_all(std.path.join(skills_dir, "maintain-llmos"))?
-            std.sys.write_text(std.path.join(skills_dir, "maintain-llmos/SKILL.md"), "# Skill\n")?
-            std.sys.Fs.make_dir_all(hermes_src)?
-            std.sys.write_text(std.path.join(hermes_src, "__init__.py"), "# plugin\n")?
+            let prep = try {
+                std.sys.Fs.make_dir_all(std.path.join(skills_dir, "maintain-llmos"))?
+                std.sys.write_text(std.path.join(skills_dir, "maintain-llmos/SKILL.md"), "# Skill\n")?
+                std.sys.Fs.make_dir_all(hermes_src)?
+                std.sys.write_text(std.path.join(hermes_src, "__init__.py"), "# plugin\n")?
 
-            // Fully wired default profile
-            std.sys.Fs.make_dir_all(std.path.join(default_prof, "plugins"))?
-            std.sys.Fs.symlink(hermes_src, std.path.join(default_prof, "plugins/llmos"))?
-            std.sys.write_text(
-                std.path.join(default_prof, "config.yaml"),
-                "mcp_servers:\n  llmos:\n    command: llmos\nmemory:\n  provider: llmos\nskills:\n  external_dirs:\n    - ~/.local/share/llmos/current/skills\nplugins:\n  enabled:\n    - llmos\n",
-            )?
-            std.sys.write_text(std.path.join(default_prof, "SOUL.md"), "Follow the llmOS vault rules.\n")?
+                // Fully wired default profile
+                std.sys.Fs.make_dir_all(std.path.join(default_prof, "plugins"))?
+                std.sys.Fs.symlink(hermes_src, std.path.join(default_prof, "plugins/llmos"))?
+                std.sys.write_text(
+                    std.path.join(default_prof, "config.yaml"),
+                    "mcp_servers:\n  llmos:\n    command: llmos\nmemory:\n  provider: llmos\nskills:\n  external_dirs:\n    - ~/.local/share/llmos/current/skills\nplugins:\n  enabled:\n    - llmos\n",
+                )?
+                std.sys.write_text(std.path.join(default_prof, "SOUL.md"), "Follow the llmOS vault rules.\n")?
 
-            // Second profile with missing wiring
-            std.sys.Fs.make_dir_all(work_prof)?
-            std.sys.write_text(std.path.join(work_prof, "config.yaml"), "memory:\n  provider: other\n")?
-        }
-        assert prep.is_ok()
+                // Second profile with missing wiring
+                std.sys.Fs.make_dir_all(work_prof)?
+                std.sys.write_text(std.path.join(work_prof, "config.yaml"), "memory:\n  provider: other\n")?
+            }
+            assert prep.is_ok()
 
-        let vars: Vec<(str, str)> = [("HOME", home.clone())]
-        provide { TestEnv(vars) } {
-            provide { LiveDoctorHost } {
-                let profiles = DoctorHost.hermes_profiles()
-                assert profiles.len() == 2
-                assert profiles[0].name == "default"
-                assert profiles[0].gaps.len() == 0
-                assert profiles[1].name == "work"
-                assert profiles[1].gaps.contains("the llmos MCP server (mcp_servers.llmos)")
-                assert profiles[1].gaps.contains("the llmos memory provider (memory.provider: llmos)")
-                assert profiles[1].gaps.contains("the llmOS skills (skills.external_dirs)")
-                assert profiles[1].gaps.contains("the enabled llmos plugin (plugins.enabled)")
-                assert profiles[1].gaps.contains("the plugin link (plugins/llmos)")
-                assert profiles[1].gaps.contains("the vault rules in SOUL.md")
+            let vars: Vec<(str, str)> = [("HOME", home.clone())]
+            provide { TestEnv(vars) } {
+                provide { LiveDoctorHost } {
+                    let profiles = DoctorHost.hermes_profiles()
+                    assert profiles.len() == 2
+                    assert profiles[0].name == "default"
+                    assert profiles[0].gaps.len() == 0
+                    assert profiles[1].name == "work"
+                    assert profiles[1].gaps.contains("the llmos MCP server (mcp_servers.llmos)")
+                    assert profiles[1].gaps.contains("the llmos memory provider (memory.provider: llmos)")
+                    assert profiles[1].gaps.contains("the llmOS skills (skills.external_dirs)")
+                    assert profiles[1].gaps.contains("the enabled llmos plugin (plugins.enabled)")
+                    assert profiles[1].gaps.contains("the plugin link (plugins/llmos)")
+                    assert profiles[1].gaps.contains("the vault rules in SOUL.md")
+                }
             }
         }
     }

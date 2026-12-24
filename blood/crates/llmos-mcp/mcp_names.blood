@@ -1,0 +1,126 @@
+namespace llmos_mcp
+
+/// Canonical MCP server name shared with hooks and plugin configs.
+pub const SERVER_NAME: str = "llmos"
+
+/// Canonical MCP server version string reported in `initialize`.
+pub const SERVER_VERSION: str = "1"
+
+/// The only vault served by `llmos mcp`.
+pub const VAULT_NAME: str = "llmos"
+
+/// The only qmd collection served by `llmos mcp`.
+pub const COLLECTION_NAME: str = "llmos"
+
+/// Default MCP protocol version advertised when the client does not send a supported one.
+pub const DEFAULT_PROTOCOL_VERSION: str = "2025-06-18"
+
+/// Exact ordered list of read-only MCP tool names (`cli/src/mcp-names.ts`).
+pub const READ_TOOL_COUNT: u64 = 7
+pub const WRITE_TOOL_COUNT: u64 = 3
+pub const TOTAL_TOOL_COUNT: u64 = 10
+
+/// Returns the ordered list of read-only tool names.
+pub fn read_tools() -> Vec<str> {
+    [
+        "read",
+        "list",
+        "neighbors",
+        "subgraph",
+        "check",
+        "health",
+        "search",
+    ]
+}
+
+/// Returns the ordered list of write tool names.
+pub fn write_tools() -> Vec<str> {
+    [
+        "daily_append_thought",
+        "file_inbox",
+        "set_property",
+    ]
+}
+
+/// Returns all 10 tool names in canonical `tools/list` order (`READ_TOOLS ++ WRITE_TOOLS`).
+pub fn all_tools() -> Vec<str> {
+    [
+        "read",
+        "list",
+        "neighbors",
+        "subgraph",
+        "check",
+        "health",
+        "search",
+        "daily_append_thought",
+        "file_inbox",
+        "set_property",
+    ]
+}
+
+/// Whether `name` is one of the server's read-only tool names.
+pub fn is_read_tool_name(name: str) -> bool {
+    match name {
+        "read" => true,
+        "list" => true,
+        "neighbors" => true,
+        "subgraph" => true,
+        "check" => true,
+        "health" => true,
+        "search" => true,
+        _ => false,
+    }
+}
+
+/// Whether `name` is one of the server's write tool names.
+pub fn is_write_tool_name(name: str) -> bool {
+    match name {
+        "daily_append_thought" => true,
+        "file_inbox" => true,
+        "set_property" => true,
+        _ => false,
+    }
+}
+
+/// Whether a harness tool name matches Claude Code (`mcp__[plugin_llmos_]llmos__<write>`)
+/// or Antigravity (`mcp_llmos_[llmos_]<write>`) MCP write tool naming.
+pub fn matches_mcp_write_tool_name(tool_name: str) -> bool {
+    if tool_name.starts_with("mcp__plugin_llmos_llmos__") {
+        let rest: view str = tool_name[25u64..]
+        return is_write_tool_name(rest)
+    }
+    if tool_name.starts_with("mcp__llmos__") {
+        let rest: view str = tool_name[12u64..]
+        return is_write_tool_name(rest)
+    }
+    if tool_name.starts_with("mcp_llmos_llmos_") {
+        let rest: view str = tool_name[16u64..]
+        return is_write_tool_name(rest)
+    }
+    if tool_name.starts_with("mcp_llmos_") {
+        let rest: view str = tool_name[10u64..]
+        return is_write_tool_name(rest)
+    }
+    false
+}
+
+/// Whether a tool call invokes one of the llmOS MCP write tools in any harness,
+/// including `call_mcp_tool` with `ServerName` and `ToolName` fields.
+pub fn is_mcp_write_tool(
+    tool_name: str,
+    server_name: Option<str>,
+    arg_tool_name: Option<str>,
+) -> bool {
+    if matches_mcp_write_tool_name(tool_name) {
+        return true
+    }
+    if tool_name != "call_mcp_tool" {
+        return false
+    }
+    let .Some(srv) = server_name else { return false }
+    if srv != SERVER_NAME && srv != "llmos_llmos" {
+        return false
+    }
+    let .Some(tn) = arg_tool_name else { return false }
+    is_write_tool_name(tn)
+}

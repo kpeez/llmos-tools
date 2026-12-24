@@ -1,0 +1,179 @@
+namespace llmos_service
+
+/// Low-level POSIX C bindings in `csrc/llmos_svc_sys.c` (chmod, umask, multi-fd poll,
+/// signal shutdown flag, executable path, and detached daemon spawning).
+pub extern service SvcSys {
+    fn install_signals() = "llmos_svc_install_signals"
+    fn stop_requested() -> i32 = "llmos_svc_stop_requested"
+    fn request_stop() = "llmos_svc_request_stop"
+    fn clear_stop() = "llmos_svc_clear_stop"
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 = "llmos_svc_chmod"
+    fn umask(mask: u32) -> u32 = "llmos_svc_umask"
+    fn exe_path(mut out: [u8]) -> i32 = "llmos_svc_exe_path"
+    fn poll_multi(fds: [i32], events: [i16], mut revents: [i16], timeout_ms: i32) -> i32 = "llmos_svc_poll_multi"
+    fn spawn_detached(exe: std.ffi.CStr, args: [u8], env: [u8]) -> i32 = "llmos_svc_spawn_detached"
+    fn spawn_child(exe: std.ffi.CStr, args: [u8], env: [u8]) -> i32 = "llmos_svc_spawn_child"
+    fn kill(pid: i32, sig: i32) -> i32 = "llmos_svc_kill"
+    fn poll_child(pid: i32, mut out_code: i32) -> i32 = "llmos_svc_poll_child"
+    fn wait_child(pid: i32, mut out_code: i32) -> i32 = "llmos_svc_wait_child"
+}
+
+/// POSIX signal numbers used for service lifecycle management.
+pub const SIGTERM: i32 = 15
+pub const SIGKILL: i32 = 9
+
+/// Installs SIGTERM/SIGINT graceful-shutdown handlers and ignores SIGPIPE.
+pub fn install_signals() needs { SvcSys } {
+    SvcSys.install_signals()
+}
+
+/// Returns true if SIGTERM or SIGINT has requested shutdown.
+pub fn stop_requested() -> bool needs { SvcSys } {
+    SvcSys.stop_requested() != 0
+}
+
+/// Requests shutdown programmatically (used by tests and in-process stop hooks).
+pub fn request_stop() needs { SvcSys } {
+    SvcSys.request_stop()
+}
+
+/// Clears any pending stop flag before entering a new serve loop.
+pub fn clear_stop() needs { SvcSys } {
+    SvcSys.clear_stop()
+}
+
+/// Sets exact POSIX file mode bits on `path` (e.g. `0o700` = 448, `0o600` = 384).
+pub fn chmod_path(path: str, mode: u32) -> i32 needs { SvcSys } {
+    provide { std.mem.Arena } {
+        let cpath_opt: Option<std.ffi.CStr> = try {
+            .Some(std.ffi.CStr.from_str(path)?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        match cpath_opt {
+            .Some(cpath) => SvcSys.chmod(cpath, mode),
+            .None => -1,
+        }
+    }
+}
+
+/// Sets process umask and returns the previous mask.
+pub fn set_umask(mask: u32) -> u32 needs { SvcSys } {
+    SvcSys.umask(mask)
+}
+
+/// Returns the resolved filesystem path of the current executable, or `""` on failure.
+pub fn current_exe_path() -> str needs { SvcSys } {
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let got = SvcSys.exe_path(mut buf.slice_mut(0, 4096))
+    if got <= 0 {
+        return ""
+    }
+    buf.truncate(got.to_u64())
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+/// Polls multiple file descriptors with `timeout_ms`.
+pub fn poll_fds(fds: [i32], events: [i16], mut revents: [i16], timeout_ms: i32) -> i32 needs { SvcSys } {
+    SvcSys.poll_multi(fds, events, mut revents, timeout_ms)
+}
+
+priv fn pack_nul_list(items: [str]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for item in items {
+        out.push_str(item)
+        out.push_byte(0u8)
+    }
+    out
+}
+
+priv fn pack_env_map(env: Map<str, str>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let keys = env.keys_view()
+    for k in keys {
+        if env.get_view(k) is .Some(v) {
+            out.push_str(k)
+            out.push_byte('=')
+            out.push_str(v.to_owned())
+            out.push_byte(0u8)
+        }
+    }
+    out
+}
+
+/// Launches `exe` detached (double-fork + `setsid()` + `/dev/null` stdio + `GGML_METAL_NO_RESIDENCY=1`).
+pub fn spawn_detached(exe: str, args: [str], env: Map<str, str>) -> bool needs { SvcSys } {
+    let packed_args = pack_nul_list(args)
+    let packed_env = pack_env_map(env)
+    let rc: i32 = provide { std.mem.Arena } {
+        let cexe_opt: Option<std.ffi.CStr> = try {
+            .Some(std.ffi.CStr.from_str(exe)?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        match cexe_opt {
+            .Some(cexe) => SvcSys.spawn_detached(cexe, packed_args.view_of(), packed_env.view_of()),
+            .None => -1,
+        }
+    }
+    rc == 0
+}
+
+/// Spawns a tracked child process with `/dev/null` stdio and returns its PID (`> 0`), or `-1` on error.
+priv fn spawn_child(exe: str, args: [str], env: Map<str, str>) -> i32 needs { SvcSys } {
+    let packed_args = pack_nul_list(args)
+    let packed_env = pack_env_map(env)
+    provide { std.mem.Arena } {
+        let cexe_opt: Option<std.ffi.CStr> = try {
+            .Some(std.ffi.CStr.from_str(exe)?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        match cexe_opt {
+            .Some(cexe) => SvcSys.spawn_child(cexe, packed_args.view_of(), packed_env.view_of()),
+            .None => -1,
+        }
+    }
+}
+
+/// Sends signal `sig` to `pid`. Returns `0` on success.
+priv fn kill_pid(pid: i32, sig: i32) -> i32 needs { SvcSys } {
+    SvcSys.kill(pid, sig)
+}
+
+/// Result of polling/waiting for a tracked child process.
+@derive(Copy, Eq)
+pub enum ChildWait {
+    Running,
+    Exited { code: i32 },
+    Signaled { sig: i32 },
+    Error,
+}
+
+/// Non-blocking `waitpid(WNOHANG)` check for a tracked child.
+priv fn poll_child(pid: i32) -> ChildWait needs { SvcSys } {
+    let code: i32 = 0
+    let r = SvcSys.poll_child(pid, mut code)
+    if r == 0 {
+        ChildWait.Running
+    } else if r == 1 {
+        ChildWait.Exited { code }
+    } else if r == 2 {
+        ChildWait.Signaled { sig: code }
+    } else {
+        ChildWait.Error
+    }
+}
+
+/// Blocking `waitpid` for a tracked child.
+priv fn wait_child(pid: i32) -> ChildWait needs { SvcSys } {
+    let code: i32 = 0
+    let r = SvcSys.wait_child(pid, mut code)
+    if r == 1 {
+        ChildWait.Exited { code }
+    } else if r == 2 {
+        ChildWait.Signaled { sig: code }
+    } else {
+        ChildWait.Error
+    }
+}

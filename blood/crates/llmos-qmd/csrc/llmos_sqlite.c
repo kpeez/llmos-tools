@@ -61,6 +61,7 @@ typedef int (*fn_bind_int64)(sqlite3_stmt *, int, int64_t);
 typedef int (*fn_bind_double)(sqlite3_stmt *, int, double);
 typedef int (*fn_bind_text)(sqlite3_stmt *, int, const char *, int, sqlite3_destructor_type);
 typedef int (*fn_bind_blob)(sqlite3_stmt *, int, const void *, int, sqlite3_destructor_type);
+typedef int (*fn_bind_null)(sqlite3_stmt *, int);
 typedef int (*fn_step)(sqlite3_stmt *);
 typedef int (*fn_column_type)(sqlite3_stmt *, int);
 typedef int64_t (*fn_column_int64)(sqlite3_stmt *, int);
@@ -90,6 +91,7 @@ typedef struct {
     fn_bind_double bind_double;
     fn_bind_text bind_text;
     fn_bind_blob bind_blob;
+    fn_bind_null bind_null;
     fn_step step;
     fn_column_type column_type;
     fn_column_int64 column_int64;
@@ -171,6 +173,7 @@ static int try_open_sqlite_lib(const char *path) {
     LOAD_SYM(bind_double, "sqlite3_bind_double");
     LOAD_SYM(bind_text, "sqlite3_bind_text");
     LOAD_SYM(bind_blob, "sqlite3_bind_blob");
+    LOAD_SYM(bind_null, "sqlite3_bind_null");
     LOAD_SYM(step, "sqlite3_step");
     LOAD_SYM(column_type, "sqlite3_column_type");
     LOAD_SYM(column_int64, "sqlite3_column_int64");
@@ -426,7 +429,7 @@ int32_t llmos_sqlite_open(const char *path, int32_t open_mode, uint64_t *out_db)
         }
         memcpy(uri_buf + pos, sfx, sfx_len + 1);
         open_target = uri_buf;
-    } else if (open_mode == 2) {
+    } else if (open_mode == 2 || open_mode == 3) {
         flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE;
     }
 
@@ -451,21 +454,21 @@ int32_t llmos_sqlite_open(const char *path, int32_t open_mode, uint64_t *out_db)
         return rc != SQLITE_OK ? rc : -1;
     }
 
-    // Match qmd's busy_timeout (120_000 ms) and WAL/FK pragmas for read-write opens.
-    // Cold WAL journal migration does not invoke SQLite's busy handler, so retry
-    // SQLITE_BUSY/SQLITE_LOCKED up to the 120_000 ms budget with 5..25 ms backoff.
+    // Match qmd's busy_timeout (120_000 ms for index opens; 250 ms fail-fast for lock sidecars).
+    const char *busy_sql = (open_mode == 3) ? "PRAGMA busy_timeout = 250;" : "PRAGMA busy_timeout = 120000;";
+    long wal_budget_ms = (open_mode == 3) ? 250L : 120000L;
     char *errmsg = NULL;
     int prag_rc = SQLITE_OK;
 #ifdef LLMOS_QMD_STATIC_LINK
-    prag_rc = sqlite3_exec(db, "PRAGMA busy_timeout = 120000;", NULL, NULL, &errmsg);
+    prag_rc = sqlite3_exec(db, busy_sql, NULL, NULL, &errmsg);
     if (errmsg) { sqlite3_free(errmsg); errmsg = NULL; }
 #else
-    prag_rc = g_sql.exec(db, "PRAGMA busy_timeout = 120000;", NULL, NULL, &errmsg);
+    prag_rc = g_sql.exec(db, busy_sql, NULL, NULL, &errmsg);
     if (errmsg) { g_sql.free_mem(errmsg); errmsg = NULL; }
 #endif
     (void)prag_rc;
 
-    if (open_mode == 2) {
+    if (open_mode == 2 || open_mode == 3) {
         struct timespec ts_start, ts_now;
         clock_gettime(CLOCK_MONOTONIC, &ts_start);
         int wal_rc = SQLITE_OK;
@@ -490,7 +493,7 @@ int32_t llmos_sqlite_open(const char *path, int32_t open_mode, uint64_t *out_db)
             clock_gettime(CLOCK_MONOTONIC, &ts_now);
             long elapsed_ms = (ts_now.tv_sec - ts_start.tv_sec) * 1000L +
                               (ts_now.tv_nsec - ts_start.tv_nsec) / 1000000L;
-            if ((base_rc != SQLITE_BUSY && base_rc != SQLITE_LOCKED) || elapsed_ms >= 120000L) {
+            if ((base_rc != SQLITE_BUSY && base_rc != SQLITE_LOCKED) || elapsed_ms >= wal_budget_ms) {
                 set_err(errmsg ? errmsg : "PRAGMA journal_mode = WAL failed");
                 if (errmsg) {
 #ifdef LLMOS_QMD_STATIC_LINK
@@ -743,6 +746,15 @@ int32_t llmos_sqlite_bind_f32_blob(uint64_t stmt_handle, int32_t idx, const floa
     return sqlite3_bind_blob(stmt, idx, ptr, (int)(count * sizeof(float)), SQLITE_TRANSIENT);
 #else
     return g_sql.bind_blob(stmt, idx, ptr, (int)(count * sizeof(float)), SQLITE_TRANSIENT);
+#endif
+}
+
+int32_t llmos_sqlite_bind_null(uint64_t stmt_handle, int32_t idx) {
+    sqlite3_stmt *stmt = (sqlite3_stmt *)(uintptr_t)stmt_handle;
+#ifdef LLMOS_QMD_STATIC_LINK
+    return sqlite3_bind_null(stmt, idx);
+#else
+    return g_sql.bind_null(stmt, idx);
 #endif
 }
 

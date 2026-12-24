@@ -1,0 +1,440 @@
+namespace llmos_service
+
+priv fn fail_check(msg: str) fails { ServiceError } {
+    fail ServiceError.Internal { message: msg.clone() }
+}
+
+priv fn make_selftest_env(base_dir: str) -> Map<str, str> needs { std.sys.Fs, std.sys.Env } fails { ServiceError } {
+    let state = std.path.join(base_dir, "st")
+    let cache = std.path.join(base_dir, "ca")
+    let cfg = std.path.join(base_dir, "cf")
+    let idx = std.path.join(base_dir, "index.sqlite")
+    let mk = try {
+        std.sys.Fs.make_dir_all(state)?
+        std.sys.Fs.make_dir_all(cache)?
+        std.sys.Fs.make_dir_all(cfg)?
+    }
+    if mk.is_err() {
+        fail_check("failed creating selftest dirs")?
+    }
+    let env: Map<str, str> = Map.new()
+    env.insert("HOME", std.sys.Env.var("HOME") ?? "/")
+    env.insert("XDG_STATE_HOME", move state)
+    env.insert("XDG_CACHE_HOME", move cache)
+    env.insert("QMD_CONFIG_DIR", move cfg)
+    env.insert("INDEX_PATH", move idx)
+    env.insert("LLMOS_SERVICE", "on")
+    env.insert("LLMOS_SERVICE_IDLE_MS", "60000")
+    env
+}
+
+priv fn seed_selftest_vault(base_dir: str, env: Map<str, str>) needs { llmos_qmd.SqliteRaw, llmos_qmd.LlamaRaw, std.sys.Fs, std.sys.Clock } fails { ServiceError } {
+    let vault = std.path.join(base_dir, "vault")
+    let notes = std.path.join(vault, "notes")
+    let proj_mem = std.path.join(vault, "projects/demo/memory")
+    let prep = try {
+        std.sys.Fs.make_dir_all(notes)?
+        std.sys.Fs.make_dir_all(proj_mem)?
+        std.sys.write_text(
+            std.path.join(notes, "alpha.md"),
+            "# Alpha\n\nThe zebrafish tank needs a heater.\n",
+        )?
+        std.sys.write_text(
+            std.path.join(proj_mem, "tank.md"),
+            "---\nname: tank\ndescription: tank\n---\n\nThe zebrafish tank needs a heater.\n",
+        )?
+        let cfg_dir = env.get_cloned("QMD_CONFIG_DIR") ?? ""
+        let yml = """
+collections:
+  llmos:
+    path: $vault
+    pattern: "**/*.md"
+"""
+        std.sys.write_text(std.path.join(cfg_dir, "index.yml"), yml)?
+    }
+    if prep.is_err() {
+        fail_check("failed writing fixture vault files")?
+    }
+
+    let loc = llmos_qmd.qmd_location(env)
+    let cache_dir = llmos_qmd.model_cache_dir(env)
+    let open_r = try llmos_qmd.QmdStore.open(loc, cache_dir, env, true)
+    let store = match move open_r {
+        .Ok(s) => move s,
+        .Err(_) => fail ServiceError.Internal { message: "failed opening scratch QmdStore" },
+    }
+    let upd_r = try llmos_qmd.update_collection(store.db, "llmos")
+    store.close()
+    match upd_r {
+        .Ok(c) => {
+            if c.indexed != 2 {
+                fail_check("expected 2 indexed notes in scratch vault")?
+            }
+        }
+        .Err(_) => fail_check("update_collection failed in selftest")?,
+    }
+}
+
+priv fn wait_up(env: Map<str, str>, max_tries: u64) -> Option<ServiceStatus> needs { std.os.Libc, std.sys.Clock } {
+    for _ in 0u64..max_tries {
+        if service_status(env) is .Some(st) {
+            return .Some(st)
+        }
+        std.time.sleep(std.time.millis(50))
+    }
+    .None
+}
+
+priv fn wait_path_exists(path: str, max_tries: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0u64..max_tries {
+        let ex = try { std.sys.Fs.exists(path)? } catch {
+            std.sys.IoError { .. } => false
+        }
+        if ex {
+            return true
+        }
+        std.time.sleep(std.time.millis(25))
+    }
+    false
+}
+
+priv fn kill_all_children(pids: Vec<i32>) needs { SvcSys } {
+    for p in pids {
+        let _k = kill_pid(p, SIGTERM)
+        let _w = wait_child(p)
+    }
+}
+
+priv fn make_sub_dir(root: str, name: str) -> str needs { std.sys.Fs } fails { ServiceError } {
+    let sub = std.path.join(root, name)
+    let r = try std.sys.Fs.make_dir_all(sub)
+    if r.is_err() {
+        fail_check("failed creating subdir $sub")?
+    }
+    sub
+}
+
+/// Runs the real multi-process Unix-socket daemon test suite (protocol matrix, 0700/0600 perms,
+/// structured lex:, 5-way concurrent startup race, lock wait + SIGKILL crash recovery, stale socket,
+/// 400ms idle stop, detached auto-start, and background embed with update: true) using `exe_path`.
+priv fn run_multiprocess_selftest(exe_path: str, scratch_root: str) needs { llmos_qmd.SqliteRaw, llmos_qmd.LlamaRaw, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.os.Libc, SvcSys } fails { ServiceError } {
+    // 1. Protocol matrix + structured lex: + index_mismatch + LLMOS_SERVICE=off
+    {
+        let d = make_sub_dir(scratch_root, "p1")?
+        let env = make_selftest_env(d)?
+        seed_selftest_vault(d, env)?
+        let paths = service_paths(env)
+        let idx = env.get_cloned("INDEX_PATH") ?? ""
+
+        let serve_args: [str; 3] = ["serve", "--idle-ms", "60000"]
+        let pid = spawn_child(exe_path, serve_args, env)
+        if pid <= 0 {
+            fail_check("failed spawning serve child")?
+        }
+        defer {
+            let _k = kill_pid(pid, SIGTERM)
+            let _w = wait_child(pid)
+        }
+        let .Some(st) = wait_up(env, 120) else {
+            fail_check("service did not come up in case 1")?
+            return
+        }
+        if st.pid != pid.to_u32() || st.index != idx {
+            fail_check("unexpected status pid/index")?
+        }
+
+        // Verify 0700 dir and 0600 socket perms.
+        let perm_ok = try {
+            let ds = std.sys.Fs.stat(paths.dir)?
+            let ss = std.sys.Fs.stat(paths.socket)?
+            (ds.mode & 511u16) == 448u16 && (ss.mode & 511u16) == 384u16
+        }
+        match perm_ok {
+            .Ok(true) => (),
+            .Ok(false) => fail_check("socket/dir permissions are not 0700/0600")?,
+            .Err(_) => fail_check("stat failed on socket/dir")?,
+        }
+
+        let batch: [str; 11] = [
+            "{\"id\":7,\"method\":\"search\",\"params\":{\"query\":\"zebrafish\",\"collection\":\"llmos\",\"limit\":5,\"mode\":\"keyword\"}}\n",
+            "not json\n",
+            "{\"params\":{}}\n",
+            "{\"id\":1,\"method\":\"read\",\"params\":{\"note\":\"x\"}}\n",
+            "{\"id\":7,\"method\":\"search\",\"params\":{\"query\":\"zebrafish\",\"collection\":\"xbrain\",\"limit\":5,\"mode\":\"keyword\"}}\n",
+            "{\"id\":7,\"method\":\"search\",\"params\":{\"query\":\"zebrafish\",\"collection\":\"llmos\",\"limit\":5,\"mode\":\"keyword\",\"path\":\"/etc/passwd\"}}\n",
+            "{\"id\":7,\"method\":\"search\",\"params\":{\"query\":\"zebrafish\",\"collection\":\"llmos\",\"limit\":0,\"mode\":\"keyword\"}}\n",
+            "{\"id\":7,\"method\":\"search\",\"params\":{\"query\":\"zebrafish\",\"collection\":\"llmos\",\"limit\":5,\"mode\":\"deep\"}}\n",
+            "{\"id\":7,\"method\":\"search\",\"params\":{\"query\":\"zebrafish\",\"collection\":\"llmos\",\"limit\":5,\"mode\":\"keyword\",\"index\":\"$idx.other\"}}\n",
+            "{\"id\":9,\"method\":\"search\",\"params\":{\"query\":\"lex: zebrafish\",\"collection\":\"llmos\",\"limit\":5,\"mode\":\"keyword\",\"rerank\":false}}\n",
+            "{\"id\":10,\"method\":\"search\",\"params\":{\"query\":\"plain\\nmultiline\",\"collection\":\"llmos\",\"limit\":5,\"mode\":\"keyword\"}}\n",
+        ]
+        let replies = exchange_raw_batch(paths.socket, batch, 11, 5000)?
+        if replies.len() != 11 {
+            fail_check("expected 11 replies in protocol batch")?
+        }
+        match parse_reply_line(replies[0]) {
+            .Ok { result_json } => {
+                let dec = try std.json.decode<Vec<llmos_qmd.SearchHit>>(result_json)
+                match move dec {
+                    .Ok(hits) => if hits.len() != 2 || hits[0].path != "notes/alpha.md" {
+                        fail_check("unexpected keyword search hits")?
+                    },
+                    .Err(_) => fail_check("invalid search JSON result")?,
+                }
+            }
+            .Error { .. } => fail_check("keyword search failed")?,
+            .Down => fail_check("keyword search saw Down")?,
+            .Failed { .. } => fail_check("keyword search reply malformed")?,
+        }
+        let expected: [str; 8] = [
+            "bad_request",
+            "bad_request",
+            "unknown_method",
+            "bad_request",
+            "bad_request",
+            "bad_request",
+            "bad_request",
+            "index_mismatch",
+        ]
+        for j in 0u64..8 {
+            match parse_reply_line(replies[j + 1]) {
+                .Error { code, .. } => if code != expected[j] {
+                    fail_check("expected error code ${expected[j]}, got $code")?
+                },
+                .Ok { .. } => fail_check("expected error at index $j")?,
+                .Down => fail_check("unexpected Down")?,
+                .Failed { .. } => fail_check("unexpected Failed")?,
+            }
+        }
+        match parse_reply_line(replies[9]) {
+            .Ok { result_json } => {
+                let dec = try std.json.decode<Vec<llmos_qmd.SearchHit>>(result_json)
+                match move dec {
+                    .Ok(hits) => if hits.len() != 2 {
+                        fail_check("structured lex: returned wrong count")?
+                    },
+                    .Err(_) => fail_check("structured lex: invalid JSON")?,
+                }
+            }
+            .Error { .. } => fail_check("structured lex: returned error")?,
+            .Down => fail_check("structured lex: Down")?,
+            .Failed { .. } => fail_check("structured lex: Failed")?,
+        }
+        match parse_reply_line(replies[10]) {
+            .Error { code, .. } => if code != "bad_request" {
+                fail_check("multiline should be bad_request")?
+            },
+            .Ok { .. } => fail_check("multiline should fail")?,
+            .Down => fail_check("multiline Down")?,
+            .Failed { .. } => fail_check("multiline Failed")?,
+        }
+        let _w1 = try std.sys.Stdio.write_out("pass: protocol-matrix-and-perms\n")
+    }
+
+    // 2. 5-way concurrent startup race -> exactly 1 winner, 4 losers exit 0.
+    {
+        let d = make_sub_dir(scratch_root, "p2")?
+        let env = make_selftest_env(d)?
+        seed_selftest_vault(d, env)?
+
+        let pids: Vec<i32> = []
+        let serve_args: [str; 3] = ["serve", "--idle-ms", "60000"]
+        for _ in 0u64..5 {
+            let p = spawn_child(exe_path, serve_args, env)
+            if p <= 0 {
+                for spawned in pids {
+                    let _k = kill_pid(spawned, SIGTERM)
+                    let _w = wait_child(spawned)
+                }
+                fail_check("spawn failed in 5-way race")?
+            }
+            pids.push(p)
+        }
+        let pids_cleanup = pids.clone()
+        defer kill_all_children(pids_cleanup)
+        let .Some(winner) = wait_up(env, 120) else {
+            fail_check("5-way race produced no winner")?
+            return
+        }
+        std.time.sleep(std.time.millis(600))
+        let alive: u64 = 0
+        for p in pids {
+            match poll_child(p) {
+                .Running => {
+                    alive += 1
+                    if p.to_u32() != winner.pid {
+                        fail_check("wrong pid stayed alive in 5-way race")?
+                    }
+                }
+                .Exited { code } => if code != 0 {
+                    fail_check("race loser exited nonzero ($code)")?
+                },
+                .Signaled { .. } => fail_check("race loser died by signal")?,
+                .Error => fail_check("poll_child error in 5-way race")?,
+            }
+        }
+        if alive != 1 {
+            fail_check("expected exactly 1 alive service, found $alive")?
+        }
+        let _w2 = try std.sys.Stdio.write_out("pass: 5-way-concurrent-startup-race\n")
+    }
+
+    // 3. Start lock wait + holder SIGKILL crash recovery.
+    {
+        let d = make_sub_dir(scratch_root, "p3")?
+        let env = make_selftest_env(d)?
+        seed_selftest_vault(d, env)?
+        let paths = service_paths(env)
+        let _mk = try std.sys.Fs.make_dir_all(paths.dir)
+        let ready = std.path.join(d, "lock.ready")
+
+        let hold_args: [str; 3] = ["hold-lock", paths.lock.clone(), ready.clone()]
+        let holder = spawn_child(exe_path, hold_args, env)
+        if holder <= 0 || !wait_path_exists(ready, 80) {
+            let _kh = kill_pid(holder, SIGKILL)
+            let _wh = wait_child(holder)
+            fail_check("lock holder did not acquire lock")?
+        }
+        let serve_args: [str; 3] = ["serve", "--idle-ms", "60000"]
+        let starter = spawn_child(exe_path, serve_args, env)
+        defer {
+            let _kh = kill_pid(holder, SIGKILL)
+            let _ks = kill_pid(starter, SIGTERM)
+            let _wh = wait_child(holder)
+            let _ws = wait_child(starter)
+        }
+        std.time.sleep(std.time.millis(300))
+        if service_status(env).is_some() {
+            fail_check("starter bypassed held lock")?
+        }
+        let _kk = kill_pid(holder, SIGKILL)
+        let _w0 = wait_child(holder)
+        let .Some(st) = wait_up(env, 100) else {
+            fail_check("starter did not recover after holder SIGKILL")?
+            return
+        }
+        if st.pid != starter.to_u32() {
+            fail_check("wrong pid after crash recovery")?
+        }
+        let _w3 = try std.sys.Stdio.write_out("pass: start-lock-wait-and-sigkill-recovery\n")
+    }
+
+    // 4. Stale socket recovery after listener SIGKILL crash.
+    {
+        let d = make_sub_dir(scratch_root, "p4")?
+        let env = make_selftest_env(d)?
+        seed_selftest_vault(d, env)?
+        let paths = service_paths(env)
+        let _mk = try std.sys.Fs.make_dir_all(paths.dir)
+        let ready = std.path.join(d, "sock.ready")
+
+        let stale_args: [str; 3] = ["stale-sock", paths.socket.clone(), ready.clone()]
+        let crashed = spawn_child(exe_path, stale_args, env)
+        if crashed <= 0 || !wait_path_exists(ready, 80) {
+            let _k = kill_pid(crashed, SIGKILL)
+            let _w = wait_child(crashed)
+            fail_check("stale-sock child failed to bind")?
+        }
+        let _k1 = kill_pid(crashed, SIGKILL)
+        let _w1 = wait_child(crashed)
+
+        let serve_args: [str; 3] = ["serve", "--idle-ms", "60000"]
+        let srv = spawn_child(exe_path, serve_args, env)
+        defer {
+            let _k = kill_pid(srv, SIGTERM)
+            let _w = wait_child(srv)
+        }
+        if wait_up(env, 100).is_none() {
+            fail_check("service failed to replace dead socket file")?
+        }
+        let _w4 = try std.sys.Stdio.write_out("pass: stale-socket-sigkill-recovery\n")
+    }
+
+    // 5. Idle shutdown resets on requests and unlinks socket cleanly on exit.
+    {
+        let d = make_sub_dir(scratch_root, "p5")?
+        let env = make_selftest_env(d)?
+        seed_selftest_vault(d, env)?
+        let paths = service_paths(env)
+
+        let serve_args: [str; 3] = ["serve", "--idle-ms", "400"]
+        let child = spawn_child(exe_path, serve_args, env)
+        defer {
+            let _k = kill_pid(child, SIGTERM)
+            let _w = wait_child(child)
+        }
+        if wait_up(env, 100).is_none() {
+            fail_check("idle test service did not start")?
+        }
+        for _ in 0u64..4 {
+            std.time.sleep(std.time.millis(150))
+            if service_status(env).is_none() {
+                fail_check("idle test service exited too early while receiving requests")?
+            }
+        }
+        let stopped = for _ in 0u64..40 {
+            if poll_child(child) != ChildWait.Running {
+                break true
+            }
+            std.time.sleep(std.time.millis(50))
+        } else {
+            false
+        }
+        if !stopped {
+            fail_check("service did not stop after idle timeout")?
+        }
+        let still_exists = try { std.sys.Fs.exists(paths.socket)? } catch {
+            std.sys.IoError { .. } => true
+        }
+        if still_exists {
+            fail_check("socket file was not unlinked on idle stop")?
+        }
+        let _w5 = try std.sys.Stdio.write_out("pass: idle-stop-and-clock-reset\n")
+    }
+
+    // 6. Detached auto-start on first search + background embed with update: true.
+    {
+        let d = make_sub_dir(scratch_root, "p6")?
+        let env = make_selftest_env(d)?
+        seed_selftest_vault(d, env)?
+
+        let opts = llmos_qmd.SearchOptions {
+            collection: "llmos",
+            limit: 5,
+            mode: llmos_qmd.SearchMode.Keyword,
+            rerank: false,
+        }
+        let first = try try_via_service_search(env, "zebrafish", opts, true, .Some(exe_path.clone()))
+        match move first {
+            .Ok(ViaServiceOutcome.Fallback) => (),
+            .Ok(ViaServiceOutcome.Answered { .. }) => fail_check("expected Fallback on cold start")?,
+            .Err(_) => fail_check("unexpected error on cold start")?,
+        }
+        let .Some(st) = wait_up(env, 120) else {
+            fail_check("detached auto-started service did not come up")?
+            return
+        }
+        defer {
+            let _k = kill_pid(st.pid.to_i32(), SIGTERM)
+        }
+        let second = try try_via_service_search(env, "zebrafish", opts, true, .Some(exe_path.clone()))
+        match move second {
+            .Ok(ViaServiceOutcome.Answered { hits }) => {
+                if hits.len() != 2 || hits[0].path != "notes/alpha.md" {
+                    fail_check("auto-started service returned wrong hits")?
+                }
+            }
+            .Ok(ViaServiceOutcome.Fallback) => fail_check("second call should have hit running service")?,
+            .Err(_) => fail_check("second call failed")?,
+        }
+        let emb_out = request_vault_embed(env, "llmos", VaultEmbedOptions {
+            start: false,
+            update: true,
+            cli_path: .None,
+        })
+        if emb_out != EmbedTriggerOutcome.Queued {
+            fail_check("expected Queued from request_vault_embed")?
+        }
+        let _w6 = try std.sys.Stdio.write_out("pass: detached-autostart-and-background-embed\n")
+    }
+}

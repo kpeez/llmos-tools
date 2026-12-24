@@ -1,0 +1,534 @@
+namespace llmos_mcp
+
+/// Maximum accepted size for a single newline-delimited JSON-RPC frame (16 MiB).
+pub const MAX_FRAME_BYTES: u64 = 16_777_216
+
+/// Maximum accepted JSON-RPC batch size.
+pub const MAX_BATCH_LEN: u64 = 1024
+
+/// Background embed options passed to `request_vault_embed` after MCP write tools.
+@derive(Copy, std.Eq, std.Show)
+pub struct EmbedOptions {
+    pub start: bool,
+    pub update: bool,
+}
+
+/// Options passed to `McpBackend.search`.
+@derive(std.Eq, std.Show)
+pub struct SearchOptions {
+    pub collection: str,
+    pub limit: u64,
+    pub mode: SearchMode,
+    pub rerank: Option<bool>,
+}
+
+/// Error returned by `McpBackend` or `McpWriter` operations.
+@derive(std.Eq, std.Show)
+pub struct McpError {
+    pub message: str,
+}
+
+/// One note entry returned by `McpBackend.list`, carrying its vault-relative path for symlink filtering.
+@derive(std.Eq, std.Show)
+pub struct ListEntry {
+    pub path: str,
+    pub json: str,
+}
+
+/// Result of a write operation (`daily_append_thought`, `file_inbox`, `set_property`).
+@derive(std.Eq, std.Show)
+pub struct WriteOutcome {
+    pub text: str,
+    pub stamped_path: str,
+}
+
+/// Sole output channel for JSON-RPC protocol frames.
+/// Handlers and server loops never write directly to stdout.
+pub service McpWriter {
+    fn write_line(line: str) fails { McpError };
+}
+
+/// Backend seam implemented by `llmos-vault` + `llmos-service`/`llmos-qmd` in PR-6,
+/// and by `FixtureBackend` in tests, fuzzing, and `mcp-smoke`.
+pub service McpBackend {
+    fn is_inside_vault(path: str) -> bool;
+    fn read_note(note: str, section: Option<str>, properties_only: bool) -> str fails { McpError };
+    fn list_notes(folder: str, properties_only: bool) -> Vec<ListEntry> fails { McpError };
+    fn neighbors(note: str) -> str fails { McpError };
+    fn subgraph(note: str, depth: u64) -> str fails { McpError };
+    fn check(note: Option<str>) -> str fails { McpError };
+    fn health(collection: str, stale_after_days: u64) -> str fails { McpError };
+    fn search(query: str, options: SearchOptions) -> str fails { McpError };
+    fn daily_append_thought(text: str) -> WriteOutcome fails { McpError };
+    fn file_inbox(note: str, destination: str) -> WriteOutcome fails { McpError };
+    fn set_property(note: str, key: str, value: str) -> WriteOutcome fails { McpError };
+    fn stamp_note(path: str) fails { McpError };
+    fn request_vault_embed(collection: str, options: EmbedOptions);
+}
+
+/// Standard stdio `McpWriter` layer writing newline-delimited frames via `std.sys.Stdio`.
+pub layer StdioWriter: McpWriter needs { std.sys.Stdio } {
+    fn write_line(line: str) fails { McpError } {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(line.len() + 1)
+        out.push_str(line)
+        out.push_byte('\n')
+        try {
+            let _ = std.sys.Stdio.write_out_or_broken_pipe(out.view_of())?
+        } catch {
+            std.sys.IoError { path, .. } => fail McpError { message: "stdio write failed: ${path}" },
+        }
+    }
+}
+
+/// Selects a supported MCP protocol version, echoing the client's version when recognized.
+pub fn negotiate_protocol_version(client_version: Option<str>) -> str {
+    match client_version {
+        .Some("2024-11-05") => "2024-11-05",
+        .Some("2025-03-26") => "2025-03-26",
+        .Some("2025-06-18") => "2025-06-18",
+        .Some("2025-11-25") => "2025-11-25",
+        _ => DEFAULT_PROTOCOL_VERSION,
+    }
+}
+
+/// Extracts `protocolVersion` from `initialize` params if present as a string.
+priv fn read_init_protocol_version(params: Option<str>) -> Option<str> {
+    let .Some(raw) = params else { return .None }
+    try {
+        let cur: std.json.Cursor = std.json.Cursor.new(raw)
+        cur.opt_str("protocolVersion")?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// Parsed `tools/call` envelope with owned `arguments` JSON text.
+priv struct CallEnvelope {
+    name: str,
+    args_json: str,
+}
+
+/// Parses `{ name, arguments? }` from a `tools/call` request's optional params JSON.
+priv fn parse_call_envelope(params: Option<str>) -> CallEnvelope fails { jsonrpc.RpcError } {
+    let .Some(params_str) = params else {
+        fail jsonrpc.RpcError.invalid_params("missing params")
+    }
+    let p: std.json.Pull = std.json.Pull.with_surrogates(params_str, .Reject)
+    let kind: std.json.Kind = try {
+        p.peek_kind()?
+    } catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("params must be an object"),
+    }
+    if !(kind is .Object) {
+        fail jsonrpc.RpcError.invalid_params("params must be an object")
+    }
+    try {
+        p.enter_object()?
+    } catch {
+        std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("params must be an object"),
+    }
+    let name: Option<str> = .None
+    let args_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let has_args: bool = false
+    loop {
+        let key_opt: Option<[u8]> = try {
+            p.next_field_key()?
+        } catch {
+            std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("malformed params key"),
+        }
+        let .Some(key_raw) = key_opt else { break }
+        if std.json.key_eq(key_raw, "name") {
+            let n: str = try {
+                p.read_str()?
+            } catch {
+                std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("tool name must be a string"),
+            }
+            name = .Some(n)
+        } else if std.json.key_eq(key_raw, "arguments") {
+            let a: [u8] = try {
+                p.read_raw()?
+            } catch {
+                std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid arguments payload"),
+            }
+            args_buf.clear()
+            args_buf.push_bytes(a)
+            has_args = true
+        } else {
+            try {
+                p.skip_value()?
+            } catch {
+                std.json.Bad { .. } => fail jsonrpc.RpcError.invalid_params("invalid param value"),
+            }
+        }
+    }
+    let .Some(tool_name) = name else {
+        fail jsonrpc.RpcError.invalid_params("missing tool name")
+    }
+    let args_json: str = if has_args {
+        try {
+            args_buf.into_str()?
+        } catch {
+            std.Malformed { .. } => fail jsonrpc.RpcError.invalid_params("arguments must be valid UTF-8"),
+        }
+    } else {
+        "{}"
+    }
+    CallEnvelope { name: tool_name, args_json }
+}
+
+/// Formats an MCP tool result `{ "content": [{ "type": "text", "text": text }], "isError"?: true }`.
+priv fn encode_tool_result(text: str, is_error: bool) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_array("content") { mut w =>
+            w.object() { mut w =>
+                w.field_str("type", "text")
+                w.field_str("text", text)
+            }
+        }
+        if is_error {
+            w.field_bool("isError", true)
+        }
+    }
+    w.finish()
+}
+
+/// Validates and dispatches one MCP tool call. Every validation or backend error
+/// becomes `(text, true)` (`isError: true`), never a JSON-RPC protocol crash.
+pub fn dispatch_tool(name: str, args_raw: [u8]) -> (str, bool) needs { McpBackend } {
+    try {
+        match name {
+            "read" => {
+                let args: ReadArgs = parse_read_args(args_raw)?
+                let text: str = McpBackend.read_note(args.note, args.section, args.properties_only)?
+                (text, false)
+            },
+            "list" => {
+                let args: ListArgs = parse_list_args(args_raw)?
+                let _ = validate_folder_prefix(args.folder)?
+                let entries: Vec<ListEntry> = McpBackend.list_notes(args.folder, args.properties_only)?
+                let w: std.json.Writer = std.json.Writer.new()
+                w.array() { mut w =>
+                    for i in 0u64..entries.len() {
+                        let entry: ListEntry = entries[i]
+                        if McpBackend.is_inside_vault(entry.path) {
+                            let res: Result<(), std.json.Bad> = try {
+                                w.raw(entry.json)?
+                                .Ok(())
+                            } catch {
+                                std.json.Bad { at, field, expected, found } => .Err(std.json.Bad { at, field, expected, found }),
+                            }
+                            if res is .Err(_) {
+                                fail McpError { message: "backend returned invalid JSON for list entry" }
+                            }
+                        }
+                    }
+                }
+                (w.finish(), false)
+            },
+            "neighbors" => {
+                let args: NoteArgs = parse_note_args(args_raw)?
+                let text: str = McpBackend.neighbors(args.note)?
+                (text, false)
+            },
+            "subgraph" => {
+                let args: SubgraphArgs = parse_subgraph_args(args_raw)?
+                let text: str = McpBackend.subgraph(args.note, args.depth)?
+                (text, false)
+            },
+            "check" => {
+                let args: CheckArgs = parse_check_args(args_raw)?
+                let text: str = McpBackend.check(args.note)?
+                (text, false)
+            },
+            "health" => {
+                parse_health_args(args_raw)?
+                let text: str = McpBackend.health(COLLECTION_NAME, 14)?
+                (text, false)
+            },
+            "search" => {
+                let args: SearchArgs = parse_search_args(args_raw)?
+                let opts: SearchOptions = SearchOptions {
+                    collection: COLLECTION_NAME,
+                    limit: args.limit,
+                    mode: args.mode,
+                    rerank: args.rerank,
+                }
+                let text: str = McpBackend.search(args.query, opts)?
+                (text, false)
+            },
+            "daily_append_thought" => {
+                let args: ThoughtArgs = parse_thought_args(args_raw)?
+                let outcome: WriteOutcome = McpBackend.daily_append_thought(args.text)?
+                McpBackend.stamp_note(outcome.stamped_path)?
+                McpBackend.request_vault_embed(COLLECTION_NAME, EmbedOptions { start: false, update: true })
+                (outcome.text, false)
+            },
+            "file_inbox" => {
+                let args: FileInboxArgs = parse_file_inbox_args(args_raw)?
+                let outcome: WriteOutcome = McpBackend.file_inbox(args.note, args.destination)?
+                McpBackend.stamp_note(outcome.stamped_path)?
+                McpBackend.request_vault_embed(COLLECTION_NAME, EmbedOptions { start: false, update: true })
+                (outcome.text, false)
+            },
+            "set_property" => {
+                let args: SetPropertyArgs = parse_set_property_args(args_raw)?
+                let outcome: WriteOutcome = McpBackend.set_property(args.note, args.key, args.value)?
+                McpBackend.stamp_note(outcome.stamped_path)?
+                McpBackend.request_vault_embed(COLLECTION_NAME, EmbedOptions { start: false, update: true })
+                (outcome.text, false)
+            },
+            _ => ("unknown tool: ${name}", true),
+        }
+    } catch {
+        ValidationError { message } => (message, true),
+        McpError { message } => (message, true),
+    }
+}
+
+/// Dispatches one parsed JSON-RPC request and returns its encoded JSON result string,
+/// or fails with `jsonrpc.RpcError`.
+priv fn dispatch_request(req: jsonrpc.Request) -> str needs { McpBackend } fails { jsonrpc.RpcError } {
+    match req.method {
+        "initialize" => {
+            let chosen: str = negotiate_protocol_version(read_init_protocol_version(req.params))
+            let w: std.json.Writer = std.json.Writer.new()
+            w.object() { mut w =>
+                w.field_str("protocolVersion", chosen)
+                w.field_object("capabilities") { mut w =>
+                    w.field_object("tools") { mut _w => () }
+                }
+                w.field_object("serverInfo") { mut w =>
+                    w.field_str("name", SERVER_NAME)
+                    w.field_str("version", SERVER_VERSION)
+                }
+                w.field_str("instructions", INSTRUCTIONS)
+            }
+            w.finish()
+        },
+        "ping" => "{}",
+        "tools/list" => {
+            let w: std.json.Writer = std.json.Writer.new()
+            write_tools_list_result(mut w)
+            w.finish()
+        },
+        "tools/call" => {
+            let env: CallEnvelope = parse_call_envelope(req.params)?
+            let pair: (str, bool) = dispatch_tool(env.name, env.args_json)
+            encode_tool_result(pair.0, pair.1)
+        },
+        other => fail jsonrpc.RpcError.method_not_found_name(other),
+    }
+}
+
+/// Appends the encoded JSON-RPC response for one `IncomingItem` into `out`.
+/// Returns `false` for notifications (no response emitted).
+priv fn encode_incoming_item(
+    item: jsonrpc.IncomingItem,
+    mut out: std.bytes.Bytes,
+) -> bool needs { McpBackend } {
+    match item {
+        jsonrpc.IncomingItem.Notification { .. } => false,
+        jsonrpc.IncomingItem.Invalid { id, error } => {
+            jsonrpc.encode_error_into(id, error, mut out)
+            true
+        },
+        jsonrpc.IncomingItem.Request { request } => {
+            let id_copy: jsonrpc.Id = request.id.clone()
+            let res: Result<str, jsonrpc.RpcError> = try {
+                .Ok(dispatch_request(request)?)
+            } catch {
+                jsonrpc.RpcError { code, message, data } => .Err(jsonrpc.RpcError { code, message, data }),
+            }
+            match res {
+                .Ok(result_json) => {
+                    let enc: Result<(), jsonrpc.Error> = try {
+                        jsonrpc.encode_result_raw_into(id_copy, result_json, mut out)?
+                        .Ok(())
+                    } catch {
+                        jsonrpc.Error { kind, code, message, data, at } => .Err(jsonrpc.Error { kind, code, message, data, at }),
+                    }
+                    if enc is .Err(_) {
+                        jsonrpc.encode_error_into(id_copy, jsonrpc.RpcError.internal_error("invalid response JSON"), mut out)
+                    }
+                },
+                .Err(err) => {
+                    jsonrpc.encode_error_into(id_copy, err, mut out)
+                },
+            }
+            true
+        },
+    }
+}
+
+/// Default `pkg/jsonrpc` decode limits for the MCP stdio server.
+priv fn mcp_jsonrpc_options() -> jsonrpc.Options {
+    jsonrpc.Options.default()
+        .with_max_payload_bytes(MAX_FRAME_BYTES)
+        .with_max_batch_len(MAX_BATCH_LEN)
+}
+
+/// Processes one raw JSON-RPC 2.0 frame and returns `.Some(response_json)` or `.None`
+/// (for blank lines, single notifications, or notification-only batches).
+pub fn handle_frame_bytes(line: [u8]) -> Option<str> needs { McpBackend } fails { McpError } {
+    if is_blank_ascii(line) {
+        return .None
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let parsed: Result<jsonrpc.Incoming, jsonrpc.Error> = try {
+        .Ok(jsonrpc.parse_incoming_bytes_with(line, mcp_jsonrpc_options())?)
+    } catch {
+        jsonrpc.Error { kind, code, message, data, at } => .Err(jsonrpc.Error { kind, code, message, data, at }),
+    }
+    let has_output: bool = match parsed {
+        .Err(err) => {
+            let rpc_err: jsonrpc.RpcError = if err.kind is .ParseError {
+                jsonrpc.RpcError.parse_error()
+            } else if err.kind is .PayloadTooLarge {
+                jsonrpc.RpcError.invalid_request_msg("payload exceeds maximum size")
+            } else if err.kind is .BatchTooLarge {
+                jsonrpc.RpcError.invalid_request_msg("batch exceeds maximum length")
+            } else {
+                jsonrpc.RpcError.invalid_request()
+            }
+            jsonrpc.encode_error_into(jsonrpc.Id.null(), rpc_err, mut out)
+            true
+        },
+        .Ok(jsonrpc.Incoming.Single { item }) => {
+            encode_incoming_item(item, mut out)
+        },
+        .Ok(jsonrpc.Incoming.Batch { items }) => {
+            let emitted: u64 = 0
+            for i in 0u64..items.len() {
+                let item_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+                if encode_incoming_item(items[i].clone(), mut item_buf) {
+                    if emitted == 0 {
+                        out.push_byte('[')
+                    } else {
+                        out.push_byte(',')
+                    }
+                    out.push_bytes(item_buf.view_of())
+                    emitted += 1
+                }
+            }
+            if emitted > 0 {
+                out.push_byte(']')
+                true
+            } else {
+                false
+            }
+        },
+    }
+    if !has_output {
+        return .None
+    }
+    let text: str = try {
+        out.into_str()?
+    } catch {
+        std.Malformed { .. } => fail McpError { message: "encoded invalid UTF-8 response" },
+    }
+    .Some(text)
+}
+
+/// String wrapper over `handle_frame_bytes` for unit and fuzz tests.
+pub fn handle_frame_str(line: str) -> Option<str> needs { McpBackend } fails { McpError } {
+    handle_frame_bytes(line)?
+}
+
+/// Handles one raw JSON-RPC frame line and emits any response through `McpWriter`.
+pub fn handle_frame(line: [u8]) -> bool needs { McpBackend, McpWriter } fails { McpError } {
+    let .Some(text) = handle_frame_bytes(line)? else { return false }
+    McpWriter.write_line(text)?
+    true
+}
+
+priv fn is_blank_ascii(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b != ' ' && b != '\t' && b != '\r' && b != '\n' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn strip_trailing_cr(line: [u8]) -> [u8] {
+    if !line.is_empty() && line[line.len() - 1] == '\r' {
+        line[0u64..(line.len() - 1)]
+    } else {
+        line
+    }
+}
+
+/// Processes a sequence of newline-delimited JSON-RPC lines, emitting responses via `McpWriter`.
+pub fn serve_lines(lines: [str]) needs { McpBackend, McpWriter } fails { McpError } {
+    for i in 0u64..lines.len() {
+        let frame: [u8] = strip_trailing_cr(lines[i])
+        let _ = handle_frame(frame)?
+    }
+}
+
+/// Serves newline-delimited JSON-RPC 2.0 over stdin until EOF, writing responses ONLY via `McpWriter`.
+/// Enforces `MAX_FRAME_BYTES` per line so oversized frames return a JSON-RPC error instead of OOM.
+pub fn serve_stdio() needs { McpBackend, McpWriter, std.sys.Stdio } fails { McpError } {
+    let pending: std.bytes.Bytes = std.bytes.Bytes.new()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8192)
+    let dropping: bool = false
+    loop {
+        chunk.clear()
+        let n: u64 = try {
+            std.sys.Stdio.read_in(mut chunk)?
+        } catch {
+            std.sys.IoError { path, .. } => fail McpError { message: "stdio read failed: ${path}" },
+        }
+        if n == 0 {
+            if !dropping && !pending.is_empty() {
+                let frame: [u8] = strip_trailing_cr(pending.view_of())
+                let _ = handle_frame(frame)?
+            }
+            break
+        }
+        let data: [u8] = chunk.view_of()
+        let pos: u64 = 0
+        while pos < data.len() {
+            let nl: Option<u64> = .None
+            for j in pos..data.len() {
+                if data[j] == '\n' {
+                    nl = .Some(j)
+                    break
+                }
+            }
+            match nl {
+                .Some(idx) => {
+                    if dropping {
+                        dropping = false
+                    } else {
+                        let seg: [u8] = data[pos..idx]
+                        if pending.len() + seg.len() > MAX_FRAME_BYTES {
+                            pending.clear()
+                            McpWriter.write_line("{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"payload exceeds maximum size\"},\"id\":null}")?
+                        } else {
+                            pending.push_bytes(seg)
+                            let frame: [u8] = strip_trailing_cr(pending.view_of())
+                            let _ = handle_frame(frame)?
+                            pending.clear()
+                        }
+                    }
+                    pos = idx + 1
+                },
+                .None => {
+                    if !dropping {
+                        let seg: [u8] = data[pos..data.len()]
+                        if pending.len() + seg.len() > MAX_FRAME_BYTES {
+                            pending.clear()
+                            dropping = true
+                            McpWriter.write_line("{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"payload exceeds maximum size\"},\"id\":null}")?
+                        } else {
+                            pending.push_bytes(seg)
+                        }
+                    }
+                    pos = data.len()
+                },
+            }
+        }
+    }
+}

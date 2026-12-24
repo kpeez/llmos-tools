@@ -1,0 +1,4 @@
+.blood/
+llmos-service
+*.o
+*.dSYM/

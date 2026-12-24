@@ -1,0 +1,137 @@
+namespace llmos_mcp
+
+/// Protocol version used by `llmos doctor`'s MCP probe (`cli/src/mcp-check.ts`).
+pub const DOCTOR_PROTOCOL_VERSION: str = "2025-06-18"
+
+/// Grace period added to the child process limit so the caller's own timeout message wins.
+pub const DOCTOR_KILL_GRACE_MS: u64 = 1000
+
+/// Result of `llmos doctor`'s MCP check.
+@derive(std.Eq, std.Show)
+pub struct McpCheckResult {
+    pub ok: bool,
+    pub detail: str,
+}
+
+/// Builds the JSON-RPC `initialize` request line sent by `llmos doctor`.
+pub fn build_doctor_initialize_request(id: i64) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("jsonrpc", "2.0")
+        w.field_i64("id", id)
+        w.field_str("method", "initialize")
+        w.field_object("params") { mut w =>
+            w.field_str("protocolVersion", DOCTOR_PROTOCOL_VERSION)
+            w.field_object("capabilities") { mut _w => () }
+            w.field_object("clientInfo") { mut w =>
+                w.field_str("name", "llmos doctor")
+                w.field_str("version", "1")
+            }
+        }
+    }
+    w.finish()
+}
+
+/// Builds the JSON-RPC `notifications/initialized` notification line sent by `llmos doctor`.
+pub fn build_doctor_initialized_notification() -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+}
+
+/// Builds the JSON-RPC `tools/list` request line sent by `llmos doctor`.
+pub fn build_doctor_tools_list_request(id: i64) -> str {
+    let w: std.json.Writer = std.json.Writer.new()
+    w.object() { mut w =>
+        w.field_str("jsonrpc", "2.0")
+        w.field_i64("id", id)
+        w.field_str("method", "tools/list")
+        w.field_object("params") { mut _w => () }
+    }
+    w.finish()
+}
+
+/// Parses a single JSON-RPC response line and returns the tool names when `id == expected_id`.
+pub fn parse_tools_list_names(line: str, expected_id: i64) -> Option<Vec<str>> fails { std.json.Bad } {
+    let cur: std.json.Cursor = std.json.Cursor.new(line)
+    let id_opt: Option<i64> = cur.opt_i64("id")?
+    let .Some(id) = id_opt else { return .None }
+    if id != expected_id {
+        return .None
+    }
+    let result_opt: Option<std.json.Cursor> = cur.opt_field("result")?
+    let .Some(result_cur) = result_opt else { return .None }
+    let tools_opt: Option<std.json.Cursor> = result_cur.opt_field("tools")?
+    let .Some(tools_cur) = tools_opt else { return .Some([]) }
+    let names: Vec<str> = []
+    loop {
+        let elem_opt: Option<std.json.Cursor> = tools_cur.next_elem()?
+        let .Some(elem) = elem_opt else { break }
+        let name: str = elem.field("name")?.as_str()?
+        names.push(name)
+    }
+    .Some(names)
+}
+
+/// Checks that `tools` includes every expected read and write MCP tool (`cli/src/mcp-check.ts`).
+pub fn evaluate_tool_list(entry: str, tools: [str]) -> McpCheckResult {
+    let expected: Vec<str> = all_tools()
+    let missing: Vec<str> = []
+    for i in 0u64..expected.len() {
+        let want: str = expected[i]
+        let found: bool = for j in 0u64..tools.len() {
+            if tools[j] == want {
+                break true
+            }
+        } else {
+            false
+        }
+        if !found {
+            missing.push(want.clone())
+        }
+    }
+    if !missing.is_empty() {
+        let joined: str = std.text.join(missing, ", ")
+        return McpCheckResult {
+            ok: false,
+            detail: "${entry} mcp lacks ${joined}",
+        }
+    }
+    McpCheckResult {
+        ok: true,
+        detail: "${entry} mcp lists ${tools.len()} tools",
+    }
+}
+
+/// Evaluates raw newline-delimited JSON-RPC output lines from a doctor probe against `entry`.
+pub fn evaluate_doctor_output(entry: str, lines: [str], stderr_text: str) -> McpCheckResult {
+    for i in 0u64..lines.len() {
+        let line: str = lines[i].trim()
+        if line.is_empty() {
+            continue
+        }
+        let parsed: Result<Option<Vec<str>>, std.json.Bad> = try {
+            .Ok(parse_tools_list_names(line, 2i64)?)
+        } catch {
+            std.json.Bad { at, field, expected, found } => .Err(std.json.Bad { at, field, expected, found }),
+        }
+        match parsed {
+            .Ok(.Some(names)) => return evaluate_tool_list(entry, names),
+            .Ok(.None) => (),
+            .Err(bad) => return McpCheckResult {
+                ok: false,
+                detail: "${entry} mcp: invalid JSON-RPC response at byte ${bad.offset()}",
+            },
+        }
+    }
+    let trimmed_err: str = stderr_text.trim()
+    if trimmed_err.is_empty() {
+        McpCheckResult {
+            ok: false,
+            detail: "${entry} mcp: the server exited before listing its tools",
+        }
+    } else {
+        McpCheckResult {
+            ok: false,
+            detail: "${entry} mcp: the server exited before listing its tools: ${trimmed_err}",
+        }
+    }
+}

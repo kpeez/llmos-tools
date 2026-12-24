@@ -212,6 +212,7 @@ pub fn cmd_health(values: Values) -> Outcome needs {
     std.sys.Fs,
     std.sys.Process,
     std.sys.Clock,
+    llmos_qmd.SqliteRaw,
 } fails { CliError } {
     let vault = values.get_str("vault") ?? "llmos"
     let collection = values.get_str("qmd-collection") ?? "llmos"
@@ -233,7 +234,9 @@ pub fn cmd_health(values: Values) -> Outcome needs {
             today: today_day
         },
     )
-    let qmd = llmos_vault.qmd_section(model, .None, collection, .None)
+    let env = host_env_map()
+    let (paths_opt, unemb_opt) = qmd_index_state(env, collection)
+    let qmd = llmos_vault.qmd_section(model, paths_opt, collection, unemb_opt)
     let exit_code: u8 = if llmos_vault.is_health_clean(h, qmd) { 0 } else { 1 }
     if values.get_bool("json") {
         Outcome.json_with_exit(encode_health_report(h, qmd), exit_code)
@@ -248,6 +251,7 @@ pub fn cmd_discover(values: Values) -> Outcome needs {
     std.sys.Process,
     std.sys.Clock,
     std.sys.Random,
+    llmos_qmd.SqliteRaw,
 } fails { CliError } {
     let vault = values.get_str("vault") ?? "llmos"
     let top = require_count(values, "top", 1)?
@@ -263,7 +267,7 @@ pub fn cmd_discover(values: Values) -> Outcome needs {
         today: host_today()
         record: vault == "llmos" && !values.get_bool("no-record")
     }
-    let report = provide { CoreNoteLock, CoreDirtySink, NoopDocumentVectors } {
+    let report = provide { CoreNoteLock, CoreDirtySink, QmdDocumentVectors } {
         llmos_vault.discover(model, opts) catch {
             e => fail map_vault_error(e)
         }

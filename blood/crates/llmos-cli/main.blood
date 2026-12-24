@@ -1,7 +1,6 @@
 namespace llmos_cli
 
-/// Local CLI backend dispatching vault, daily, audit, doctor, docs, and config commands.
-/// qmd/service/mcp commands plug in during PR-6; fmt and source add plug in during PR-7.
+/// Live CLI backend dispatching local, qmd, service, and MCP commands (`fmt`/`source add` plug in during PR-7).
 pub layer LiveCliBackend: CliBackend needs {
     std.sys.Env,
     std.sys.Fs,
@@ -9,6 +8,10 @@ pub layer LiveCliBackend: CliBackend needs {
     std.sys.Stdio,
     std.sys.Clock,
     std.sys.Random,
+    std.os.Libc,
+    llmos_qmd.SqliteRaw,
+    llmos_qmd.LlamaRaw,
+    llmos_service.SvcSys,
 } {
     fn dispatch(command: str, values: Values) -> Outcome fails { CliError } {
         match command {
@@ -33,6 +36,11 @@ pub layer LiveCliBackend: CliBackend needs {
             "daily append-thought" => cmd_daily_append_thought(values)?
             "daily recent" => cmd_daily_recent(values)?
             "daily activity" => cmd_daily_activity(values)?
+            "search" => cmd_search(values)?
+            "reindex" => cmd_reindex(values)?
+            "service serve" => cmd_service_serve(values)?
+            "service status" => cmd_service_status()
+            "mcp" => cmd_mcp()?
             "config set-root" => cmd_config_set_root(values)?
             "doctor" => {
                 let report = provide { LiveDoctorHost } { run_doctor() }
@@ -56,31 +64,36 @@ pub layer LiveCliBackend: CliBackend needs {
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        let args = std.os.args()
-        if args.len() >= 2 && args[0] == "hook" {
-            return run_hook_event(args[1])
-        }
-        if args.len() == 1 && is_hook_event(args[0]) {
-            return run_hook_event(args[0])
-        }
-        if args.len() == 1 && (args[0] == "--version" || args[0] == "-V") {
-            let ver = llmos_core.version()
-            std.sys.Stdio.write_out("llmos $ver\n") catch {
-                std.sys.IoError { .. } => return 1
+        provide { llmos_qmd.SqliteRaw, llmos_qmd.LlamaRaw, std.os.Libc, llmos_service.SvcSys } {
+            let args = std.os.args()
+            if args.len() >= 2 && args[0] == "hook" {
+                return run_hook_event(args[1])
             }
-            return 0
-        }
-        let result = provide { LiveCliBackend } {
-            run_cli(args.view_of(), commands().view_of())
-        }
-        if !result.stdout.is_empty() {
-            std.sys.Stdio.write_out(result.stdout) catch {
-                std.sys.IoError { .. } => return 1
+            if args.len() == 1 && is_hook_event(args[0]) {
+                return run_hook_event(args[0])
             }
+            if args.len() >= 1 && args[0] == "serve" {
+                return run_detached_serve_args(args.view_of())
+            }
+            if args.len() == 1 && (args[0] == "--version" || args[0] == "-V") {
+                let ver = llmos_core.version()
+                std.sys.Stdio.write_out("llmos $ver\n") catch {
+                    std.sys.IoError { .. } => return 1
+                }
+                return 0
+            }
+            let result = provide { LiveCliBackend } {
+                run_cli(args.view_of(), commands().view_of())
+            }
+            if !result.stdout.is_empty() {
+                std.sys.Stdio.write_out(result.stdout) catch {
+                    std.sys.IoError { .. } => return 1
+                }
+            }
+            if !result.stderr.is_empty() {
+                std.sys.Stdio.eprintln(result.stderr.trim())
+            }
+            result.exit_code
         }
-        if !result.stderr.is_empty() {
-            std.sys.Stdio.eprintln(result.stderr.trim())
-        }
-        result.exit_code
     }
 }

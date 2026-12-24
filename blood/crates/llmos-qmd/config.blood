@@ -1,0 +1,445 @@
+namespace llmos_qmd
+
+/// Default GGUF HuggingFace URIs matching `@tobilu/qmd` 2.9.0 `llm.js`.
+pub const DEFAULT_EMBED_MODEL: str = "hf:ggml-org/embeddinggemma-300M-GGUF/embeddinggemma-300M-Q8_0.gguf"
+pub const DEFAULT_RERANK_MODEL: str = "hf:ggml-org/Qwen3-Reranker-0.6B-Q8_0-GGUF/qwen3-reranker-0.6b-q8_0.gguf"
+pub const DEFAULT_GENERATE_MODEL: str = "hf:tobil/qmd-query-expansion-1.7B-gguf/qmd-query-expansion-1.7B-q4_k_m.gguf"
+pub const DEFAULT_GLOB: str = "**/*.md"
+
+/// Where the `qmd` index SQLite file and optional YAML config live.
+pub struct QmdLocation {
+    pub db_path: str
+    pub config_path: Option<str>
+}
+
+/// Configured model URIs (from `index.yml` `models:` block and/or `QMD_*_MODEL` env vars).
+pub struct ModelConfig {
+    pub embed: str
+    pub generate: str
+    pub rerank: str
+}
+
+/// One collection entry parsed from `~/.config/qmd/index.yml`.
+pub struct CollectionConfig {
+    pub name: str
+    pub path: str
+    pub pattern: str
+    pub ignore: Vec<str>
+    pub include_by_default: bool
+}
+
+/// Parsed `~/.config/qmd/index.yml` document.
+pub struct QmdConfig {
+    pub collections: Vec<CollectionConfig>
+    pub models: ModelConfig
+    pub global_context: Option<str>
+}
+
+/// Returns default model URIs.
+pub fn default_model_config() -> ModelConfig {
+    ModelConfig {
+        embed: DEFAULT_EMBED_MODEL,
+        generate: DEFAULT_GENERATE_MODEL,
+        rerank: DEFAULT_RERANK_MODEL,
+    }
+}
+
+priv fn env_non_empty(env: Map<str, str>, key: str) -> Option<str> {
+    match env.get_view(key) {
+        .Some(v) => {
+            if v.is_empty() { .None } else { .Some(v.to_owned()) }
+        }
+        .None => .None,
+    }
+}
+
+/// Resolves the qmd database and config paths from `env`, matching `cli/src/qmd-location.ts`.
+pub fn qmd_location(env: Map<str, str>) -> QmdLocation needs { std.sys.Fs } {
+    let home = env_non_empty(env, "HOME") ?? "/"
+    let db_path = match env_non_empty(env, "INDEX_PATH") {
+        .Some(p) => move p,
+        .None => {
+            let cache_base = env_non_empty(env, "XDG_CACHE_HOME") ?? std.path.join(home, ".cache")
+            std.path.join(std.path.join(cache_base, "qmd"), "index.sqlite")
+        }
+    }
+    let config_dir = match env_non_empty(env, "QMD_CONFIG_DIR") {
+        .Some(d) => move d,
+        .None => match env_non_empty(env, "XDG_CONFIG_HOME") {
+            .Some(xdg) => std.path.join(xdg, "qmd"),
+            .None => std.path.join(std.path.join(home, ".config"), "qmd"),
+        },
+    }
+    let candidate = std.path.join(config_dir, "index.yml")
+    let exists = try { std.sys.Fs.exists(candidate)? } catch {
+        std.sys.IoError { .. } => false
+    }
+    let config_path: Option<str> = if exists { .Some(move candidate) } else { .None }
+    QmdLocation { db_path, config_path }
+}
+
+/// Reads the relevant qmd environment variables from the host process environment.
+pub fn read_host_qmd_env() -> Map<str, str> needs { std.sys.Env } {
+    let keys: [str; 8] = [
+        "HOME",
+        "INDEX_PATH",
+        "XDG_CACHE_HOME",
+        "QMD_CONFIG_DIR",
+        "XDG_CONFIG_HOME",
+        "QMD_EMBED_MODEL",
+        "QMD_GENERATE_MODEL",
+        "QMD_RERANK_MODEL",
+    ]
+    let m: Map<str, str> = Map.new()
+    for k in keys {
+        if std.sys.Env.var(k) is .Some(v) {
+            m.insert(k.clone(), move v)
+        }
+    }
+    m
+}
+
+/// Resolves qmd's GGUF model cache directory (`$XDG_CACHE_HOME/qmd/models` or `$HOME/.cache/qmd/models`).
+pub fn model_cache_dir(env: Map<str, str>) -> str {
+    let home = env_non_empty(env, "HOME") ?? "/"
+    let cache_base = env_non_empty(env, "XDG_CACHE_HOME") ?? std.path.join(home, ".cache")
+    std.path.join(std.path.join(cache_base, "qmd"), "models")
+}
+
+priv fn count_leading_spaces(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == ' ' {
+        n += 1
+    }
+    n
+}
+
+priv fn strip_yaml_comment(s: str) -> str {
+    let in_single = false
+    let in_double = false
+    let len = s.len()
+    let i: u64 = 0
+    while i < len {
+        let b = s.byte(i)
+        if b == '\'' && !in_double {
+            in_single = !in_single
+        } else if b == '"' && !in_single {
+            in_double = !in_double
+        } else if b == '#' && !in_single && !in_double {
+            if i == 0 || s.byte(i - 1) == ' ' || s.byte(i - 1) == '\t' {
+                let v: view str = s[0..i]
+                return v.trim()
+            }
+        }
+        i += 1
+    }
+    s.trim()
+}
+
+priv fn unquote_yaml_scalar(raw: str) -> str {
+    let t = strip_yaml_comment(raw)
+    if t.len() >= 2 {
+        let first = t.byte(0)
+        let last = t.byte(t.len() - 1)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            let inner: view str = t[1..t.len() - 1]
+            return inner.to_owned()
+        }
+    }
+    t
+}
+
+priv fn split_yaml_kv(line: str) -> Option<(str, str)> {
+    let len = line.len()
+    let in_single = false
+    let in_double = false
+    for i in 0u64..len {
+        let b = line.byte(i)
+        if b == '\'' && !in_double {
+            in_single = !in_single
+        } else if b == '"' && !in_single {
+            in_double = !in_double
+        } else if b == ':' && !in_single && !in_double {
+            let at_end = i + 1 == len
+            let next_ws = !at_end && (line.byte(i + 1) == ' ' || line.byte(i + 1) == '\t')
+            if at_end || next_ws {
+                let k_v: view str = line[0..i]
+                let v_v: view str = if at_end { line[len..len] } else { line[i + 1..len] }
+                return .Some((unquote_yaml_scalar(k_v.to_owned()), v_v.trim()))
+            }
+        }
+    }
+    .None
+}
+
+priv fn parse_inline_yaml_list(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let t = s.trim()
+    if t.len() < 2 || t.byte(0) != '[' || t.byte(t.len() - 1) != ']' {
+        return out
+    }
+    let inner_v: view str = t[1..t.len() - 1]
+    let inner = inner_v.to_owned()
+    let parts = inner.split(",")
+    for p in parts {
+        let item = unquote_yaml_scalar(p)
+        if !item.is_empty() {
+            out.push(move item)
+        }
+    }
+    out
+}
+
+/// Parses `~/.config/qmd/index.yml` (`models`, `collections`, `global_context`) without external deps.
+pub fn parse_qmd_config_yaml(yaml: str) -> QmdConfig {
+    let embed = ""
+    let generate = ""
+    let rerank = ""
+    let global_context: Option<str> = .None
+    let collections: Vec<CollectionConfig> = []
+
+    // Section state: 0 = root, 1 = models, 2 = collections
+    let section: u8 = 0
+    let cur_col_idx: Option<u64> = .None
+    let cur_col_indent: u64 = 0
+    let in_ignore = false
+    let ignore_indent: u64 = 0
+
+    let lines = yaml.lines()
+    for raw_line in lines {
+        let cleaned = raw_line.replace("\r", "")
+        let trimmed = cleaned.trim()
+        if trimmed.is_empty() || trimmed.starts_with("#") {
+            continue
+        }
+        let indent = count_leading_spaces(cleaned)
+
+        if indent == 0 {
+            in_ignore = false
+            cur_col_idx = .None
+            if split_yaml_kv(trimmed) is .Some((key, val)) {
+                if key == "models" {
+                    section = 1
+                } else if key == "collections" {
+                    section = 2
+                } else if key == "global_context" {
+                    section = 0
+                    let u = unquote_yaml_scalar(val)
+                    if !u.is_empty() {
+                        global_context = .Some(move u)
+                    }
+                } else {
+                    section = 0
+                }
+            }
+            continue
+        }
+
+        if section == 1 {
+            if split_yaml_kv(trimmed) is .Some((key, val)) {
+                let u = unquote_yaml_scalar(val)
+                if !u.is_empty() {
+                    if key == "embed" {
+                        embed = move u
+                    } else if key == "generate" {
+                        generate = move u
+                    } else if key == "rerank" {
+                        rerank = move u
+                    }
+                }
+            }
+            continue
+        }
+
+        if section == 2 {
+            if in_ignore && indent > ignore_indent && trimmed.starts_with("-") {
+                if cur_col_idx is .Some(idx) {
+                    let rest_v: view str = trimmed[1..trimmed.len()]
+                    let item = unquote_yaml_scalar(rest_v.to_owned())
+                    if !item.is_empty() {
+                        collections[idx].ignore.push(move item)
+                    }
+                }
+                continue
+            }
+            if in_ignore && indent <= ignore_indent {
+                in_ignore = false
+            }
+
+            if cur_col_idx is .None || indent <= cur_col_indent {
+                if split_yaml_kv(trimmed) is .Some((col_name, _)) {
+                    let idx = collections.len()
+                    collections.push(CollectionConfig {
+                        name: move col_name,
+                        path: "",
+                        pattern: DEFAULT_GLOB,
+                        ignore: [],
+                        include_by_default: true,
+                    })
+                    cur_col_idx = .Some(idx)
+                    cur_col_indent = indent
+                    in_ignore = false
+                }
+                continue
+            }
+
+            if cur_col_idx is .Some(idx) {
+                if indent > cur_col_indent + 2 {
+                    // Nested map such as `context:` entries — skip without clobbering collection fields.
+                    continue
+                }
+                if split_yaml_kv(trimmed) is .Some((field, val)) {
+                    if field == "path" {
+                        collections[idx].path = unquote_yaml_scalar(val)
+                    } else if field == "pattern" {
+                        let p = unquote_yaml_scalar(val)
+                        if !p.is_empty() {
+                            collections[idx].pattern = move p
+                        }
+                    } else if field == "includeByDefault" {
+                        let b = unquote_yaml_scalar(val)
+                        if b == "false" {
+                            collections[idx].include_by_default = false
+                        }
+                    } else if field == "ignore" {
+                        let t = strip_yaml_comment(val)
+                        if t.starts_with("[") {
+                            let items = parse_inline_yaml_list(t)
+                            for it in items {
+                                collections[idx].ignore.push(it.clone())
+                            }
+                        } else {
+                            in_ignore = true
+                            ignore_indent = indent
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    QmdConfig {
+        collections: move collections,
+        models: ModelConfig { embed, generate, rerank },
+        global_context,
+    }
+}
+
+/// Loads `index.yml` (if present) and resolves effective model URIs honoring `cli/src/qmd.ts`
+/// (`models` in YAML override env on read-only open, falling back to `QMD_*_MODEL`, then defaults).
+pub fn load_qmd_config(config_path: Option<str>, env: Map<str, str>) -> QmdConfig needs { std.sys.Fs } {
+    let parsed = match config_path {
+        .Some(p) => {
+            let text_opt: Option<str> = try {
+                .Some(std.sys.Fs.read_text(p)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+                std.Malformed { .. } => .None,
+            }
+            match text_opt {
+                .Some(text) => parse_qmd_config_yaml(text),
+                .None => QmdConfig {
+                    collections: [],
+                    models: ModelConfig { embed: "", generate: "", rerank: "" },
+                    global_context: .None,
+                },
+            }
+        }
+        .None => QmdConfig {
+            collections: [],
+            models: ModelConfig { embed: "", generate: "", rerank: "" },
+            global_context: .None,
+        },
+    }
+
+    let embed = if !parsed.models.embed.is_empty() {
+        parsed.models.embed.clone()
+    } else {
+        env_non_empty(env, "QMD_EMBED_MODEL") ?? DEFAULT_EMBED_MODEL
+    }
+    let generate = if !parsed.models.generate.is_empty() {
+        parsed.models.generate.clone()
+    } else {
+        env_non_empty(env, "QMD_GENERATE_MODEL") ?? DEFAULT_GENERATE_MODEL
+    }
+    let rerank = if !parsed.models.rerank.is_empty() {
+        parsed.models.rerank.clone()
+    } else {
+        env_non_empty(env, "QMD_RERANK_MODEL") ?? DEFAULT_RERANK_MODEL
+    }
+
+    QmdConfig {
+        collections: move parsed.collections,
+        models: ModelConfig { embed, generate, rerank },
+        global_context: parsed.global_context,
+    }
+}
+
+priv fn file_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Resolves a configured model URI (`hf:<org>/<repo>/<file>` or local filesystem path)
+/// to an existing `.gguf` file on disk inside `cache_dir` (never downloads).
+pub fn resolve_cached_model_path(model_uri: str, cache_dir: str) -> Option<str> needs { std.sys.Fs } {
+    if model_uri.is_empty() {
+        return .None
+    }
+    if !model_uri.starts_with("hf:") {
+        return if file_exists_quiet(model_uri) { .Some(model_uri.clone()) } else { .None }
+    }
+
+    let without_v: view str = model_uri[3..model_uri.len()]
+    let parts = without_v.to_owned().split("/")
+    if parts.len() < 3 {
+        return .None
+    }
+    let org = parts[0]
+    let file = parts[parts.len() - 1]
+    if file.is_empty() {
+        return .None
+    }
+
+    // Standard node-llama-cpp cache naming: `hf_<org>_<file>`.
+    let direct = std.path.join(cache_dir, "hf_${org}_$file")
+    if file_exists_quiet(direct) {
+        return .Some(move direct)
+    }
+
+    // Fallback: exact filename in cache_dir.
+    let plain = std.path.join(cache_dir, file)
+    if file_exists_quiet(plain) {
+        return .Some(move plain)
+    }
+
+    // Fallback: scan cache_dir for case-insensitive suffix `_<file>` or exact `<file>`.
+    let entries = try { std.sys.Fs.list(cache_dir)? } catch {
+        std.sys.IoError { .. } => return .None
+    }
+    let target_lower = to_ascii_lower(file)
+    let suffix_lower = "_$target_lower"
+    for ent in entries {
+        let name_lower = to_ascii_lower(ent.name)
+        if name_lower == target_lower || name_lower.ends_with(suffix_lower) {
+            return .Some(std.path.join(cache_dir, ent.name))
+        }
+    }
+    .None
+}
+
+/// Returns true if any `.gguf` embedding model file is cached in `cache_dir`,
+/// matching `cli/src/service.ts` `embeddingModelOnDisk`.
+pub fn embedding_model_on_disk(cache_dir: str) -> bool needs { std.sys.Fs } {
+    let entries = try { std.sys.Fs.list(cache_dir)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    for ent in entries {
+        let lower = to_ascii_lower(ent.name)
+        if lower.ends_with(".gguf") && lower.contains("embed") {
+            return true
+        }
+    }
+    false
+}

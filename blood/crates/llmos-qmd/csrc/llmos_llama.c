@@ -15,6 +15,7 @@
 
 #include <dlfcn.h>
 #include <limits.h>
+#include <math.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -92,6 +93,8 @@ typedef struct {
     __typeof__(llama_model_free) *model_free;
     __typeof__(llama_model_get_vocab) *model_get_vocab;
     __typeof__(llama_model_n_embd_out) *model_n_embd_out;
+    __typeof__(llama_model_n_cls_out) *model_n_cls_out;
+    __typeof__(llama_model_meta_val_str) *model_meta_val_str;
     __typeof__(llama_model_has_encoder) *model_has_encoder;
     __typeof__(llama_model_has_decoder) *model_has_decoder;
     __typeof__(llama_context_default_params) *context_default_params;
@@ -101,14 +104,28 @@ typedef struct {
     __typeof__(llama_get_memory) *get_memory;
     __typeof__(llama_memory_clear) *memory_clear;
     __typeof__(llama_tokenize) *tokenize;
+    __typeof__(llama_token_to_piece) *token_to_piece;
+    __typeof__(llama_vocab_n_tokens) *vocab_n_tokens;
     __typeof__(llama_vocab_eos) *vocab_eos;
     __typeof__(llama_vocab_get_add_eos) *vocab_get_add_eos;
+    __typeof__(llama_vocab_is_eog) *vocab_is_eog;
     __typeof__(llama_batch_init) *batch_init;
     __typeof__(llama_batch_free) *batch_free;
     __typeof__(llama_decode) *decode;
     __typeof__(llama_encode) *encode;
     __typeof__(llama_get_embeddings_seq) *get_embeddings_seq;
     __typeof__(llama_get_embeddings_ith) *get_embeddings_ith;
+    __typeof__(llama_sampler_chain_default_params) *sampler_chain_default_params;
+    __typeof__(llama_sampler_chain_init) *sampler_chain_init;
+    __typeof__(llama_sampler_chain_add) *sampler_chain_add;
+    __typeof__(llama_sampler_init_grammar) *sampler_init_grammar;
+    __typeof__(llama_sampler_init_penalties) *sampler_init_penalties;
+    __typeof__(llama_sampler_init_top_k) *sampler_init_top_k;
+    __typeof__(llama_sampler_init_top_p) *sampler_init_top_p;
+    __typeof__(llama_sampler_init_temp) *sampler_init_temp;
+    __typeof__(llama_sampler_init_dist) *sampler_init_dist;
+    __typeof__(llama_sampler_sample) *sampler_sample;
+    __typeof__(llama_sampler_free) *sampler_free;
 } llama_api;
 #pragma GCC diagnostic pop
 
@@ -141,6 +158,8 @@ static int try_open_llama_lib(const char *path) {
     LOAD_FN(model_free, "llama_model_free");
     LOAD_FN(model_get_vocab, "llama_model_get_vocab");
     LOAD_FN(model_n_embd_out, "llama_model_n_embd_out");
+    LOAD_FN(model_n_cls_out, "llama_model_n_cls_out");
+    LOAD_FN(model_meta_val_str, "llama_model_meta_val_str");
     LOAD_FN(model_has_encoder, "llama_model_has_encoder");
     LOAD_FN(model_has_decoder, "llama_model_has_decoder");
     LOAD_FN(context_default_params, "llama_context_default_params");
@@ -150,14 +169,28 @@ static int try_open_llama_lib(const char *path) {
     LOAD_FN(get_memory, "llama_get_memory");
     LOAD_FN(memory_clear, "llama_memory_clear");
     LOAD_FN(tokenize, "llama_tokenize");
+    LOAD_FN(token_to_piece, "llama_token_to_piece");
+    LOAD_FN(vocab_n_tokens, "llama_vocab_n_tokens");
     LOAD_FN(vocab_eos, "llama_vocab_eos");
     LOAD_FN(vocab_get_add_eos, "llama_vocab_get_add_eos");
+    LOAD_FN(vocab_is_eog, "llama_vocab_is_eog");
     LOAD_FN(batch_init, "llama_batch_init");
     LOAD_FN(batch_free, "llama_batch_free");
     LOAD_FN(decode, "llama_decode");
     LOAD_FN(encode, "llama_encode");
     LOAD_FN(get_embeddings_seq, "llama_get_embeddings_seq");
     LOAD_FN(get_embeddings_ith, "llama_get_embeddings_ith");
+    LOAD_FN(sampler_chain_default_params, "llama_sampler_chain_default_params");
+    LOAD_FN(sampler_chain_init, "llama_sampler_chain_init");
+    LOAD_FN(sampler_chain_add, "llama_sampler_chain_add");
+    LOAD_FN(sampler_init_grammar, "llama_sampler_init_grammar");
+    LOAD_FN(sampler_init_penalties, "llama_sampler_init_penalties");
+    LOAD_FN(sampler_init_top_k, "llama_sampler_init_top_k");
+    LOAD_FN(sampler_init_top_p, "llama_sampler_init_top_p");
+    LOAD_FN(sampler_init_temp, "llama_sampler_init_temp");
+    LOAD_FN(sampler_init_dist, "llama_sampler_init_dist");
+    LOAD_FN(sampler_sample, "llama_sampler_sample");
+    LOAD_FN(sampler_free, "llama_sampler_free");
 
     #undef LOAD_FN
     #pragma GCC diagnostic pop
@@ -592,6 +625,20 @@ int32_t llmos_llama_embedder_embed(uint64_t handle, const uint8_t *text, size_t 
     return emb->n_embd_out;
 }
 
+int32_t llmos_llama_embedder_count_tokens(uint64_t handle, const uint8_t *text, size_t text_len) {
+    if (handle == 0) return -1;
+    if (text_len == 0) return 0;
+    if (text_len > (size_t)INT32_MAX) return -1;
+    llmos_embedder *emb = (llmos_embedder *)(uintptr_t)handle;
+    const char *src = (const char *)text;
+#ifdef LLMOS_QMD_STATIC_LINK
+    int32_t n = llama_tokenize(emb->vocab, src, (int32_t)text_len, NULL, 0, false, false);
+#else
+    int32_t n = g_llama.tokenize(emb->vocab, src, (int32_t)text_len, NULL, 0, false, false);
+#endif
+    return n < 0 ? -n : n;
+}
+
 void llmos_llama_embedder_free(uint64_t handle) {
     if (handle == 0) return;
     llmos_embedder *emb = (llmos_embedder *)(uintptr_t)handle;
@@ -604,6 +651,602 @@ void llmos_llama_embedder_free(uint64_t handle) {
     if (emb->model) g_llama.model_free(emb->model);
 #endif
     free(emb);
+    if (g_active_embedders > 0) g_active_embedders--;
+}
+
+// =============================================================================
+// Reranker (Qwen3-Reranker / cross-encoder LLAMA_POOLING_TYPE_RANK)
+// =============================================================================
+
+typedef struct {
+    struct llama_model *model;
+    struct llama_context *ctx;
+    const struct llama_vocab *vocab;
+    uint32_t n_ctx;
+    bool has_encoder;
+    bool has_decoder;
+    bool already_normalized;
+    char rerank_template[2048];
+    bool has_template;
+} llmos_reranker;
+
+int32_t llmos_llama_reranker_load(const char *model_path, uint32_t n_ctx, int32_t n_gpu_layers, uint64_t *out_handle) {
+    if (!out_handle) return -1;
+    *out_handle = 0;
+
+    if (llmos_llama_init("") != 0) return -1;
+    if (!model_path || model_path[0] == '\0') {
+        set_llama_err("empty reranker GGUF model path");
+        return -1;
+    }
+    if (validate_gguf_magic(model_path) != 0) return -1;
+
+    uint32_t ctx_size = n_ctx > 0 ? n_ctx : 4096;
+    int32_t gpu_layers = is_cpu_forced() ? 0 : (n_gpu_layers < 0 ? 999 : n_gpu_layers);
+
+#ifdef LLMOS_QMD_STATIC_LINK
+    struct llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = gpu_layers;
+    struct llama_model *model = llama_model_load_from_file(model_path, mparams);
+#else
+    struct llama_model_params mparams = g_llama.model_default_params();
+    mparams.n_gpu_layers = gpu_layers;
+    struct llama_model *model = g_llama.model_load_from_file(model_path, mparams);
+#endif
+    if (!model) {
+        set_llama_err("llama_model_load_from_file failed for reranker");
+        return -1;
+    }
+
+#ifdef LLMOS_QMD_STATIC_LINK
+    struct llama_context_params cparams = llama_context_default_params();
+#else
+    struct llama_context_params cparams = g_llama.context_default_params();
+#endif
+    cparams.n_ctx = ctx_size;
+    cparams.n_batch = ctx_size;
+    cparams.n_ubatch = ctx_size;
+    cparams.n_seq_max = 1;
+    cparams.embeddings = true;
+    cparams.pooling_type = LLAMA_POOLING_TYPE_RANK;
+    cparams.no_perf = true;
+
+#ifdef LLMOS_QMD_STATIC_LINK
+    struct llama_context *ctx = llama_init_from_model(model, cparams);
+#else
+    struct llama_context *ctx = g_llama.init_from_model(model, cparams);
+#endif
+    if (!ctx) {
+#ifdef LLMOS_QMD_STATIC_LINK
+        llama_model_free(model);
+#else
+        g_llama.model_free(model);
+#endif
+        set_llama_err("llama_init_from_model failed for reranker");
+        return -1;
+    }
+
+    llmos_reranker *rr = (llmos_reranker *)calloc(1, sizeof(llmos_reranker));
+    if (!rr) {
+#ifdef LLMOS_QMD_STATIC_LINK
+        llama_free(ctx);
+        llama_model_free(model);
+#else
+        g_llama.free_ctx(ctx);
+        g_llama.model_free(model);
+#endif
+        set_llama_err("out of memory allocating llmos_reranker");
+        return -1;
+    }
+
+    rr->model = model;
+    rr->ctx = ctx;
+    rr->n_ctx = ctx_size;
+#ifdef LLMOS_QMD_STATIC_LINK
+    rr->vocab = llama_model_get_vocab(model);
+    rr->has_encoder = llama_model_has_encoder(model);
+    rr->has_decoder = llama_model_has_decoder(model);
+#else
+    rr->vocab = g_llama.model_get_vocab(model);
+    rr->has_encoder = g_llama.model_has_encoder(model);
+    rr->has_decoder = g_llama.model_has_decoder(model);
+#endif
+
+    char arch[128] = "";
+#ifdef LLMOS_QMD_STATIC_LINK
+    int32_t arch_len = llama_model_meta_val_str(model, "general.architecture", arch, sizeof(arch));
+    int32_t tmpl_len = llama_model_meta_val_str(model, "tokenizer.chat_template.rerank", rr->rerank_template, sizeof(rr->rerank_template));
+#else
+    int32_t arch_len = g_llama.model_meta_val_str(model, "general.architecture", arch, sizeof(arch));
+    int32_t tmpl_len = g_llama.model_meta_val_str(model, "tokenizer.chat_template.rerank", rr->rerank_template, sizeof(rr->rerank_template));
+#endif
+    rr->already_normalized = (arch_len > 0) && (strcmp(arch, "qwen3") == 0 || strcmp(arch, "qwen3vl") == 0);
+    rr->has_template = (tmpl_len > 0 && (size_t)tmpl_len < sizeof(rr->rerank_template));
+
+    g_active_embedders++;
+    *out_handle = (uint64_t)(uintptr_t)rr;
+    set_llama_err("");
+    return 0;
+}
+
+static int32_t tokenize_alloc(const struct llama_vocab *vocab, const char *text, int32_t len, bool add_special, bool parse_special, llama_token **out_toks) {
+    *out_toks = NULL;
+    if (len <= 0) return 0;
+#ifdef LLMOS_QMD_STATIC_LINK
+    int32_t need = llama_tokenize(vocab, text, len, NULL, 0, add_special, parse_special);
+#else
+    int32_t need = g_llama.tokenize(vocab, text, len, NULL, 0, add_special, parse_special);
+#endif
+    int32_t count = need < 0 ? -need : need;
+    if (count <= 0) return 0;
+    llama_token *buf = (llama_token *)malloc((size_t)count * sizeof(llama_token));
+    if (!buf) return -1;
+#ifdef LLMOS_QMD_STATIC_LINK
+    int32_t got = llama_tokenize(vocab, text, len, buf, count, add_special, parse_special);
+#else
+    int32_t got = g_llama.tokenize(vocab, text, len, buf, count, add_special, parse_special);
+#endif
+    if (got < 0) {
+        free(buf);
+        return -1;
+    }
+    *out_toks = buf;
+    return got;
+}
+
+int32_t llmos_llama_reranker_score(
+    uint64_t handle,
+    const uint8_t *query,
+    size_t query_len,
+    const uint8_t *doc,
+    size_t doc_len,
+    double *out_score
+) {
+    if (handle == 0 || !out_score) {
+        set_llama_err("invalid reranker handle or output pointer");
+        return -1;
+    }
+    *out_score = 0.0;
+    llmos_reranker *rr = (llmos_reranker *)(uintptr_t)handle;
+    if (query_len > (size_t)INT32_MAX || doc_len > (size_t)INT32_MAX) {
+        set_llama_err("rerank input exceeds 2 GiB");
+        return -1;
+    }
+
+    const char *q_src = (query_len == 0) ? "" : (const char *)query;
+    const char *d_src = (doc_len == 0) ? "" : (const char *)doc;
+
+    llama_token *q_toks = NULL;
+    llama_token *d_toks = NULL;
+    int32_t n_q = tokenize_alloc(rr->vocab, q_src, (int32_t)query_len, false, false, &q_toks);
+    int32_t n_d = tokenize_alloc(rr->vocab, d_src, (int32_t)doc_len, false, false, &d_toks);
+    if (n_q < 0 || n_d < 0) {
+        free(q_toks);
+        free(d_toks);
+        set_llama_err("failed tokenizing reranker query or document");
+        return -1;
+    }
+
+    // Reserve template overhead (matches qmd RERANK_TEMPLATE_OVERHEAD = 512) and cap doc tokens.
+    int32_t max_doc = (int32_t)rr->n_ctx - 512 - n_q;
+    if (max_doc < 16) max_doc = 16;
+    if (n_d > max_doc) n_d = max_doc;
+
+    // Build combined token sequence using GGUF tokenizer.chat_template.rerank (or fallback).
+    const char *tmpl = rr->has_template
+        ? rr->rerank_template
+        : "<|im_start|>system\nJudge whether the Document meets the requirements based on the Query and the Instruct provided. Note that the answer can only be \"yes\" or \"no\".<|im_end|>\n<|im_start|>user\n<Instruct>: Given a web search query, retrieve relevant passages that answer the query\n<Query>: {query}\n<Document>: {document}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+
+    const char *q_ph = strstr(tmpl, "{query}");
+    const char *d_ph = strstr(tmpl, "{document}");
+
+    llama_token *all_toks = (llama_token *)malloc((size_t)rr->n_ctx * sizeof(llama_token));
+    if (!all_toks) {
+        free(q_toks);
+        free(d_toks);
+        set_llama_err("out of memory allocating rerank token buffer");
+        return -1;
+    }
+
+    int32_t total = 0;
+    int32_t cap = (int32_t)rr->n_ctx - 1;
+
+    // Helper macro to append tokenized literal segment (with parse_special=true) or raw tokens.
+    #define APPEND_RAW(src_arr, cnt) do { \
+        for (int32_t _i = 0; _i < (cnt) && total < cap; _i++) { \
+            all_toks[total++] = (src_arr)[_i]; \
+        } \
+    } while (0)
+    #define APPEND_SEG(ptr, slen) do { \
+        if ((slen) > 0) { \
+            llama_token *_seg = NULL; \
+            int32_t _sn = tokenize_alloc(rr->vocab, (ptr), (int32_t)(slen), false, true, &_seg); \
+            if (_sn > 0) { APPEND_RAW(_seg, _sn); } \
+            free(_seg); \
+        } \
+    } while (0)
+
+    if (q_ph && d_ph && q_ph < d_ph) {
+        APPEND_SEG(tmpl, (size_t)(q_ph - tmpl));
+        APPEND_RAW(q_toks, n_q);
+        APPEND_SEG(q_ph + 7, (size_t)(d_ph - (q_ph + 7)));
+        APPEND_RAW(d_toks, n_d);
+        APPEND_SEG(d_ph + 10, strlen(d_ph + 10));
+    } else if (q_ph && d_ph && d_ph < q_ph) {
+        APPEND_SEG(tmpl, (size_t)(d_ph - tmpl));
+        APPEND_RAW(d_toks, n_d);
+        APPEND_SEG(d_ph + 10, (size_t)(q_ph - (d_ph + 10)));
+        APPEND_RAW(q_toks, n_q);
+        APPEND_SEG(q_ph + 7, strlen(q_ph + 7));
+    } else {
+        APPEND_RAW(q_toks, n_q);
+        APPEND_RAW(d_toks, n_d);
+    }
+
+    #undef APPEND_SEG
+    #undef APPEND_RAW
+
+    free(q_toks);
+    free(d_toks);
+
+    if (total <= 0) {
+        free(all_toks);
+        *out_score = 0.0;
+        return 0;
+    }
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#ifdef LLMOS_QMD_STATIC_LINK
+    struct llama_batch batch = llama_batch_init(total, 0, 1);
+#else
+    struct llama_batch batch = g_llama.batch_init(total, 0, 1);
+#endif
+#pragma GCC diagnostic pop
+
+    batch.n_tokens = total;
+    for (int32_t i = 0; i < total; i++) {
+        batch.token[i] = all_toks[i];
+        batch.pos[i] = i;
+        batch.n_seq_id[i] = 1;
+        batch.seq_id[i][0] = 0;
+        batch.logits[i] = (i == total - 1) ? 1 : 0;
+    }
+    free(all_toks);
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#ifdef LLMOS_QMD_STATIC_LINK
+    llama_memory_clear(llama_get_memory(rr->ctx), true);
+    int32_t rc = (rr->has_encoder && !rr->has_decoder)
+        ? llama_encode(rr->ctx, batch)
+        : llama_decode(rr->ctx, batch);
+    llama_batch_free(batch);
+#else
+    g_llama.memory_clear(g_llama.get_memory(rr->ctx), true);
+    int32_t rc = (rr->has_encoder && !rr->has_decoder)
+        ? g_llama.encode(rr->ctx, batch)
+        : g_llama.decode(rr->ctx, batch);
+    g_llama.batch_free(batch);
+#endif
+#pragma GCC diagnostic pop
+
+    if (rc != 0) {
+        set_llama_err("reranker llama_decode/encode failed");
+        return -1;
+    }
+
+#ifdef LLMOS_QMD_STATIC_LINK
+    const float *emb = llama_get_embeddings_seq(rr->ctx, 0);
+    if (!emb) emb = llama_get_embeddings_ith(rr->ctx, -1);
+#else
+    const float *emb = g_llama.get_embeddings_seq(rr->ctx, 0);
+    if (!emb) emb = g_llama.get_embeddings_ith(rr->ctx, -1);
+#endif
+    if (!emb) {
+        set_llama_err("reranker returned NULL embeddings");
+        return -1;
+    }
+
+    double val = (double)emb[0];
+    *out_score = rr->already_normalized ? val : (1.0 / (1.0 + exp(-val)));
+    set_llama_err("");
+    return 0;
+}
+
+void llmos_llama_reranker_free(uint64_t handle) {
+    if (handle == 0) return;
+    llmos_reranker *rr = (llmos_reranker *)(uintptr_t)handle;
+#ifdef LLMOS_QMD_STATIC_LINK
+    if (rr->ctx) llama_free(rr->ctx);
+    if (rr->model) llama_model_free(rr->model);
+#else
+    if (rr->ctx) g_llama.free_ctx(rr->ctx);
+    if (rr->model) g_llama.model_free(rr->model);
+#endif
+    free(rr);
+    if (g_active_embedders > 0) g_active_embedders--;
+}
+
+// =============================================================================
+// Query Expander (qmd-query-expansion-1.7B with GBNF grammar sampling)
+// =============================================================================
+
+typedef struct {
+    struct llama_model *model;
+    const struct llama_vocab *vocab;
+    uint32_t n_ctx;
+    int32_t n_vocab;
+} llmos_expander;
+
+static const char *EXPAND_GBNF =
+    "root ::= line+\n"
+    "line ::= type \": \" content \"\\n\"\n"
+    "type ::= \"lex\" | \"vec\" | \"hyde\"\n"
+    "content ::= [^\\n]+\n";
+
+int32_t llmos_llama_expander_load(const char *model_path, uint32_t n_ctx, int32_t n_gpu_layers, uint64_t *out_handle) {
+    if (!out_handle) return -1;
+    *out_handle = 0;
+
+    if (llmos_llama_init("") != 0) return -1;
+    if (!model_path || model_path[0] == '\0') {
+        set_llama_err("empty expander GGUF model path");
+        return -1;
+    }
+    if (validate_gguf_magic(model_path) != 0) return -1;
+
+    uint32_t ctx_size = n_ctx > 0 ? n_ctx : 2048;
+    int32_t gpu_layers = is_cpu_forced() ? 0 : (n_gpu_layers < 0 ? 999 : n_gpu_layers);
+
+#ifdef LLMOS_QMD_STATIC_LINK
+    struct llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = gpu_layers;
+    struct llama_model *model = llama_model_load_from_file(model_path, mparams);
+#else
+    struct llama_model_params mparams = g_llama.model_default_params();
+    mparams.n_gpu_layers = gpu_layers;
+    struct llama_model *model = g_llama.model_load_from_file(model_path, mparams);
+#endif
+    if (!model) {
+        set_llama_err("llama_model_load_from_file failed for expander");
+        return -1;
+    }
+
+    llmos_expander *ex = (llmos_expander *)calloc(1, sizeof(llmos_expander));
+    if (!ex) {
+#ifdef LLMOS_QMD_STATIC_LINK
+        llama_model_free(model);
+#else
+        g_llama.model_free(model);
+#endif
+        set_llama_err("out of memory allocating llmos_expander");
+        return -1;
+    }
+
+    ex->model = model;
+    ex->n_ctx = ctx_size;
+#ifdef LLMOS_QMD_STATIC_LINK
+    ex->vocab = llama_model_get_vocab(model);
+    ex->n_vocab = llama_vocab_n_tokens(ex->vocab);
+#else
+    ex->vocab = g_llama.model_get_vocab(model);
+    ex->n_vocab = g_llama.vocab_n_tokens(ex->vocab);
+#endif
+
+    g_active_embedders++;
+    *out_handle = (uint64_t)(uintptr_t)ex;
+    set_llama_err("");
+    return 0;
+}
+
+int32_t llmos_llama_expander_expand(
+    uint64_t handle,
+    const uint8_t *query,
+    size_t query_len,
+    uint32_t max_tokens,
+    uint32_t seed,
+    uint8_t *out_buf,
+    size_t out_cap
+) {
+    if (handle == 0 || !out_buf || out_cap == 0) {
+        set_llama_err("invalid expander handle or output buffer");
+        return -1;
+    }
+    llmos_expander *ex = (llmos_expander *)(uintptr_t)handle;
+
+    // Build Qwen3 non-thinking chat prompt matching node-llama-cpp QwenChatWrapper + qmd llm.js expandQuery.
+    const char *prefix = "<|im_start|>user\n/no_think Expand this search query: ";
+    const char *suffix = "<|im_end|>\n<|im_start|>assistant\n";
+    size_t prompt_len = strlen(prefix) + query_len + strlen(suffix);
+    char *prompt = (char *)malloc(prompt_len + 1);
+    if (!prompt) {
+        set_llama_err("out of memory building expansion prompt");
+        return -1;
+    }
+    memcpy(prompt, prefix, strlen(prefix));
+    if (query_len > 0 && query) memcpy(prompt + strlen(prefix), query, query_len);
+    memcpy(prompt + strlen(prefix) + query_len, suffix, strlen(suffix) + 1);
+
+    llama_token *prompt_toks = NULL;
+    int32_t n_prompt = tokenize_alloc(ex->vocab, prompt, (int32_t)prompt_len, true, true, &prompt_toks);
+    free(prompt);
+    if (n_prompt <= 0 || !prompt_toks) {
+        free(prompt_toks);
+        set_llama_err("failed tokenizing expansion prompt");
+        return -1;
+    }
+    if ((uint32_t)n_prompt >= ex->n_ctx) {
+        n_prompt = (int32_t)ex->n_ctx - 16;
+        if (n_prompt <= 0) {
+            free(prompt_toks);
+            set_llama_err("expansion prompt exceeds context size");
+            return -1;
+        }
+    }
+
+    // Fresh context per expansion call (matches qmd llm.js expandQueryOnContext).
+#ifdef LLMOS_QMD_STATIC_LINK
+    struct llama_context_params cparams = llama_context_default_params();
+#else
+    struct llama_context_params cparams = g_llama.context_default_params();
+#endif
+    cparams.n_ctx = ex->n_ctx;
+    cparams.n_batch = ex->n_ctx;
+    cparams.n_ubatch = 512;
+    cparams.n_seq_max = 1;
+    cparams.no_perf = true;
+
+#ifdef LLMOS_QMD_STATIC_LINK
+    struct llama_context *ctx = llama_init_from_model(ex->model, cparams);
+#else
+    struct llama_context *ctx = g_llama.init_from_model(ex->model, cparams);
+#endif
+    if (!ctx) {
+        free(prompt_toks);
+        set_llama_err("llama_init_from_model failed for expander");
+        return -1;
+    }
+
+    // Build sampler chain matching qmd: grammar + presence_penalty(0.5, 64) + top_k(20) + top_p(0.8) + temp(0.7) + dist.
+#ifdef LLMOS_QMD_STATIC_LINK
+    struct llama_sampler *grammar = llama_sampler_init_grammar(ex->vocab, EXPAND_GBNF, "root");
+    if (!grammar) {
+        free(prompt_toks);
+        llama_free(ctx);
+        set_llama_err("llama_sampler_init_grammar failed");
+        return -1;
+    }
+    struct llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
+    sparams.no_perf = true;
+    struct llama_sampler *chain = llama_sampler_chain_init(sparams);
+    llama_sampler_chain_add(chain, grammar);
+    llama_sampler_chain_add(chain, llama_sampler_init_penalties(ex->n_vocab, 64, 1.0f, 0.0f, 0.5f));
+    llama_sampler_chain_add(chain, llama_sampler_init_top_k(20));
+    llama_sampler_chain_add(chain, llama_sampler_init_top_p(0.8f, 1));
+    llama_sampler_chain_add(chain, llama_sampler_init_temp(0.7f));
+    llama_sampler_chain_add(chain, llama_sampler_init_dist(seed));
+#else
+    struct llama_sampler *grammar = g_llama.sampler_init_grammar(ex->vocab, EXPAND_GBNF, "root");
+    if (!grammar) {
+        free(prompt_toks);
+        g_llama.free_ctx(ctx);
+        set_llama_err("llama_sampler_init_grammar failed");
+        return -1;
+    }
+    struct llama_sampler_chain_params sparams = g_llama.sampler_chain_default_params();
+    sparams.no_perf = true;
+    struct llama_sampler *chain = g_llama.sampler_chain_init(sparams);
+    g_llama.sampler_chain_add(chain, grammar);
+    g_llama.sampler_chain_add(chain, g_llama.sampler_init_penalties(ex->n_vocab, 64, 1.0f, 0.0f, 0.5f));
+    g_llama.sampler_chain_add(chain, g_llama.sampler_init_top_k(20));
+    g_llama.sampler_chain_add(chain, g_llama.sampler_init_top_p(0.8f, 1));
+    g_llama.sampler_chain_add(chain, g_llama.sampler_init_temp(0.7f));
+    g_llama.sampler_chain_add(chain, g_llama.sampler_init_dist(seed));
+#endif
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#ifdef LLMOS_QMD_STATIC_LINK
+    struct llama_batch batch = llama_batch_init(n_prompt > 512 ? n_prompt : 512, 0, 1);
+#else
+    struct llama_batch batch = g_llama.batch_init(n_prompt > 512 ? n_prompt : 512, 0, 1);
+#endif
+#pragma GCC diagnostic pop
+
+    // Evaluate prompt tokens.
+    batch.n_tokens = n_prompt;
+    for (int32_t i = 0; i < n_prompt; i++) {
+        batch.token[i] = prompt_toks[i];
+        batch.pos[i] = i;
+        batch.n_seq_id[i] = 1;
+        batch.seq_id[i][0] = 0;
+        batch.logits[i] = (i == n_prompt - 1) ? 1 : 0;
+    }
+    free(prompt_toks);
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#ifdef LLMOS_QMD_STATIC_LINK
+    int32_t rc = llama_decode(ctx, batch);
+#else
+    int32_t rc = g_llama.decode(ctx, batch);
+#endif
+#pragma GCC diagnostic pop
+
+    size_t out_len = 0;
+    uint32_t limit = max_tokens > 0 ? max_tokens : 600;
+    int32_t cur_pos = n_prompt;
+
+    for (uint32_t step = 0; rc == 0 && step < limit && (uint32_t)cur_pos < ex->n_ctx; step++) {
+#ifdef LLMOS_QMD_STATIC_LINK
+        llama_token tok = llama_sampler_sample(chain, ctx, -1);
+        if (llama_vocab_is_eog(ex->vocab, tok)) break;
+        char piece[256];
+        int32_t pn = llama_token_to_piece(ex->vocab, tok, piece, (int32_t)sizeof(piece), 0, false);
+#else
+        llama_token tok = g_llama.sampler_sample(chain, ctx, -1);
+        if (g_llama.vocab_is_eog(ex->vocab, tok)) break;
+        char piece[256];
+        int32_t pn = g_llama.token_to_piece(ex->vocab, tok, piece, (int32_t)sizeof(piece), 0, false);
+#endif
+        if (pn > 0) {
+            size_t avail = out_cap - out_len;
+            size_t take = (size_t)pn < avail ? (size_t)pn : avail;
+            if (take > 0) {
+                memcpy(out_buf + out_len, piece, take);
+                out_len += take;
+            }
+            if (out_len >= out_cap) break;
+        }
+
+        batch.n_tokens = 1;
+        batch.token[0] = tok;
+        batch.pos[0] = cur_pos++;
+        batch.n_seq_id[0] = 1;
+        batch.seq_id[0][0] = 0;
+        batch.logits[0] = 1;
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#ifdef LLMOS_QMD_STATIC_LINK
+        rc = llama_decode(ctx, batch);
+#else
+        rc = g_llama.decode(ctx, batch);
+#endif
+#pragma GCC diagnostic pop
+    }
+
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#ifdef LLMOS_QMD_STATIC_LINK
+    llama_batch_free(batch);
+    llama_sampler_free(chain);
+    llama_free(ctx);
+#else
+    g_llama.batch_free(batch);
+    g_llama.sampler_free(chain);
+    g_llama.free_ctx(ctx);
+#endif
+#pragma GCC diagnostic pop
+
+    if (rc != 0 && out_len == 0) {
+        set_llama_err("expander llama_decode failed");
+        return -1;
+    }
+    set_llama_err("");
+    return (int32_t)out_len;
+}
+
+void llmos_llama_expander_free(uint64_t handle) {
+    if (handle == 0) return;
+    llmos_expander *ex = (llmos_expander *)(uintptr_t)handle;
+#ifdef LLMOS_QMD_STATIC_LINK
+    if (ex->model) llama_model_free(ex->model);
+#else
+    if (ex->model) g_llama.model_free(ex->model);
+#endif
+    free(ex);
     if (g_active_embedders > 0) g_active_embedders--;
 }
 

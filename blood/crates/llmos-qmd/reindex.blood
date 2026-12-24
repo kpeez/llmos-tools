@@ -1,0 +1,1295 @@
+namespace llmos_qmd
+
+/// Maximum file size indexed during collection scan (10 MiB, matching `store.js`).
+pub const REINDEX_MAX_FILE_SIZE: u64 = 10485760
+/// Files modified within 2 seconds of stat get `UNTRUSTED_SYNC_MTIME` (git racily-clean rule).
+pub const RACY_SYNC_WINDOW_MS: i64 = 2000
+pub const UNTRUSTED_SYNC_MTIME: i64 = -1
+/// SQLite busy/locked error codes returned by `BEGIN EXCLUSIVE` under lock contention.
+pub const SQLITE_BUSY: i32 = 5
+pub const SQLITE_LOCKED: i32 = 6
+
+/// Counts returned by `update_collection`, matching `cli/src/qmd.ts` `ScanCounts`.
+@derive(std.Json, Copy, Eq)
+pub struct ScanCounts {
+    pub indexed: u64
+    pub updated: u64
+    pub unchanged: u64
+    pub removed: u64
+    pub skipped: u64
+}
+
+/// Summary returned by `embed_collection`, matching `cli/src/qmd.ts` `ReindexResult.embed`.
+@derive(std.Json, Copy, Eq)
+pub struct EmbedSummary {
+    pub docs_processed: u64
+    pub chunks_embedded: u64
+    pub errors: u64
+    pub duration_ms: u64
+}
+
+/// Summary returned by `run_maintenance`, matching `cli/src/qmd.ts` `ReindexResult.cleanup`.
+@derive(std.Json, Copy, Eq)
+pub struct CleanupSummary {
+    pub cache_count: u64
+    pub orphaned_vectors: u64
+    pub inactive_docs: u64
+    pub orphaned_content: u64
+}
+
+/// Combined result returned by `reindex_collection`, matching `cli/src/qmd.ts` `ReindexResult`.
+@derive(std.Json)
+pub struct ReindexResult {
+    pub update: ScanCounts
+    pub embed: Option<EmbedSummary>
+    pub cleanup: Option<CleanupSummary>
+}
+
+/// Creates the canonical qmd 2.9.0 SQLite schema (tables, indexes, FTS5 table, and triggers).
+pub fn init_qmd_schema(db: QmdDb) needs { SqliteRaw } fails { QmdError } {
+    let ddl = """
+PRAGMA foreign_keys = ON;
+CREATE TABLE IF NOT EXISTS content (
+  hash TEXT PRIMARY KEY,
+  doc TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS documents (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  collection TEXT NOT NULL,
+  path TEXT NOT NULL,
+  title TEXT NOT NULL,
+  hash TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  modified_at TEXT NOT NULL,
+  active INTEGER NOT NULL DEFAULT 1,
+  FOREIGN KEY (hash) REFERENCES content(hash) ON DELETE CASCADE,
+  UNIQUE(collection, path)
+);
+CREATE INDEX IF NOT EXISTS idx_documents_collection ON documents(collection, active);
+CREATE INDEX IF NOT EXISTS idx_documents_hash ON documents(hash);
+CREATE INDEX IF NOT EXISTS idx_documents_path ON documents(path, active);
+CREATE TABLE IF NOT EXISTS llm_cache (
+  hash TEXT PRIMARY KEY,
+  result TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS content_vectors (
+  hash TEXT NOT NULL,
+  seq INTEGER NOT NULL DEFAULT 0,
+  pos INTEGER NOT NULL DEFAULT 0,
+  model TEXT NOT NULL,
+  embed_fingerprint TEXT NOT NULL DEFAULT '',
+  total_chunks INTEGER NOT NULL DEFAULT 1,
+  embedded_at TEXT NOT NULL,
+  PRIMARY KEY (hash, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_content_vectors_model_fingerprint
+  ON content_vectors(model, embed_fingerprint, hash, total_chunks);
+CREATE TABLE IF NOT EXISTS vector_collection_ids (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS vector_rows (
+  id INTEGER PRIMARY KEY,
+  hash TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  collection_id INTEGER NOT NULL,
+  UNIQUE(hash, seq, collection_id)
+);
+CREATE INDEX IF NOT EXISTS idx_vector_rows_collection ON vector_rows(collection_id);
+CREATE TABLE IF NOT EXISTS store_collections (
+  name TEXT PRIMARY KEY,
+  path TEXT NOT NULL,
+  pattern TEXT NOT NULL DEFAULT '**/*.md',
+  ignore_patterns TEXT,
+  include_by_default INTEGER DEFAULT 1,
+  update_command TEXT,
+  context TEXT
+);
+CREATE TABLE IF NOT EXISTS store_config (
+  key TEXT PRIMARY KEY,
+  value TEXT
+);
+CREATE TABLE IF NOT EXISTS file_sync_state (
+  collection TEXT NOT NULL,
+  relative_path TEXT NOT NULL,
+  mtime_ms INTEGER NOT NULL,
+  size INTEGER NOT NULL,
+  content_hash TEXT NOT NULL,
+  document_id INTEGER NOT NULL,
+  PRIMARY KEY (collection, relative_path)
+);
+CREATE INDEX IF NOT EXISTS idx_file_sync_state_collection ON file_sync_state(collection);
+CREATE VIRTUAL TABLE IF NOT EXISTS documents_fts USING fts5(
+  filepath, title, body,
+  tokenize='porter unicode61'
+);
+CREATE TRIGGER IF NOT EXISTS documents_ai AFTER INSERT ON documents
+WHEN new.active = 1
+BEGIN
+  INSERT INTO documents_fts(rowid, filepath, title, body)
+  SELECT
+    new.id,
+    new.collection || '/' || new.path,
+    new.title,
+    (SELECT doc FROM content WHERE hash = new.hash)
+  WHERE new.active = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS documents_ad AFTER DELETE ON documents BEGIN
+  DELETE FROM documents_fts WHERE rowid = old.id;
+END;
+CREATE TRIGGER IF NOT EXISTS documents_au AFTER UPDATE ON documents
+BEGIN
+  DELETE FROM documents_fts WHERE rowid = old.id AND new.active = 0;
+  INSERT OR REPLACE INTO documents_fts(rowid, filepath, title, body)
+  SELECT
+    new.id,
+    new.collection || '/' || new.path,
+    new.title,
+    (SELECT doc FROM content WHERE hash = new.hash)
+  WHERE new.active = 1;
+END;
+INSERT OR IGNORE INTO store_config(key, value) VALUES ('fts_cjk_normalized_version', '1');
+"""
+    db.exec(ddl)?
+}
+
+/// Inserts or updates a collection record in `store_collections`.
+pub fn upsert_store_collection(db: QmdDb, col: CollectionConfig) needs { SqliteRaw } fails { QmdError } {
+    let stmt = db.prepare(
+        """
+INSERT INTO store_collections (name, path, pattern, ignore_patterns, include_by_default, update_command, context)
+VALUES (?, ?, ?, ?, ?, NULL, NULL)
+ON CONFLICT(name) DO UPDATE SET
+  path = excluded.path,
+  pattern = excluded.pattern,
+  ignore_patterns = excluded.ignore_patterns,
+  include_by_default = excluded.include_by_default
+"""
+    )?
+    defer stmt.finalize()
+    stmt.bind_str(1, col.name)?
+    stmt.bind_str(2, col.path)?
+    stmt.bind_str(3, if col.pattern.is_empty() { DEFAULT_GLOB } else { col.pattern })?
+    if col.ignore.is_empty() {
+        stmt.bind_null(4)?
+    } else {
+        stmt.bind_str(4, std.json.encode(col.ignore))?
+    }
+    stmt.bind_i64(5, if col.include_by_default { 1 } else { 0 })?
+    let _ = stmt.step()?
+}
+
+priv fn rollback_quiet(db: QmdDb) -> bool needs { SqliteRaw } {
+    let r = try db.exec("ROLLBACK")
+    r.is_ok()
+}
+
+/// Synchronizes `QmdConfig` (`collections` and `global_context`) into `store_collections` / `store_config`.
+pub fn sync_config_to_db(db: QmdDb, cfg: QmdConfig) needs { SqliteRaw } fails { QmdError } {
+    db.exec("BEGIN IMMEDIATE")?
+    let res = try {
+        let keep: Set<str> = Set.new()
+        for col in cfg.collections {
+            keep.insert(col.name.clone())
+            upsert_store_collection(db, col)?
+        }
+        let existing = list_collections(db)?
+        let del_stmt = db.prepare("DELETE FROM store_collections WHERE name = ?")?
+        defer del_stmt.finalize()
+        for name in existing {
+            if !keep.contains(name) {
+                del_stmt.reset()?
+                del_stmt.bind_str(1, name)?
+                let _ = del_stmt.step()?
+            }
+        }
+        match cfg.global_context {
+            .Some(gc) => {
+                let s = db.prepare(
+                    "INSERT INTO store_config (key, value) VALUES ('global_context', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+                )?
+                defer s.finalize()
+                s.bind_str(1, gc)?
+                let _ = s.step()?
+            }
+            .None => {
+                db.exec("DELETE FROM store_config WHERE key = 'global_context'")?
+            }
+        }
+    }
+    match move res {
+        .Ok(_) => db.exec("COMMIT")?,
+        .Err(e) => {
+            let _rolled_back = rollback_quiet(db)
+            fail e
+        }
+    }
+}
+
+// =============================================================================
+// Sidecar embed lock (.qmd-embed.lock.sqlite, BEGIN EXCLUSIVE, never unlinked)
+// =============================================================================
+
+/// Linear handle to qmd's exclusive sidecar embed lock (`.qmd-embed.lock.sqlite`).
+/// Kernel-dropped on exit/crash; the sidecar file is intentionally never unlinked.
+pub linear struct EmbedLock {
+    priv db: QmdDb
+    pub lock_path: str
+}
+
+/// Derives the sidecar embed lock database path sibling to `db_path`.
+pub fn embed_lock_db_path(db_path: str) -> str {
+    let parent = try { std.path.parent(db_path)? } catch {
+        NotFound => "."
+    }
+    std.path.join(parent, ".qmd-embed.lock.sqlite")
+}
+
+/// Acquires the exclusive sidecar embed lock for `db_path`, failing `QmdError.EmbedLockBusy`
+/// if another process or handle currently holds it.
+pub fn EmbedLock.acquire(db_path: str) -> EmbedLock needs { SqliteRaw } fails { QmdError } {
+    let lock_path = embed_lock_db_path(db_path)
+    let open_res = try QmdDb.open(lock_path, OpenMode.LockFile)
+    let db = match move open_res {
+        .Ok(d) => move d,
+        .Err(e) => match e {
+            .Sqlite { code, message } => {
+                let base = code & 0xFF
+                if base == SQLITE_BUSY || base == SQLITE_LOCKED {
+                    fail QmdError.EmbedLockBusy {
+                        message: "Another embed run already owns this index: $lock_path",
+                    }
+                }
+                fail QmdError.Sqlite { code, message }
+            }
+            .CollectionMissing { name } => fail QmdError.CollectionMissing { name },
+            .NoVectorIndex { message } => fail QmdError.NoVectorIndex { message },
+            .Llama { message } => fail QmdError.Llama { message },
+            .EmbedLockBusy { message } => fail QmdError.EmbedLockBusy { message },
+            .InvalidInput { message } => fail QmdError.InvalidInput { message },
+        },
+    }
+
+    let begin_res = try db.exec("BEGIN EXCLUSIVE")
+    match move begin_res {
+        .Ok(_) => EmbedLock { db: move db, lock_path },
+        .Err(e) => {
+            db.close()
+            match e {
+                .Sqlite { code, message } => {
+                    let base = code & 0xFF
+                    if base == SQLITE_BUSY || base == SQLITE_LOCKED {
+                        fail QmdError.EmbedLockBusy {
+                            message: "Another embed run already owns this index: $lock_path",
+                        }
+                    }
+                    fail QmdError.Sqlite { code, message }
+                }
+                .CollectionMissing { name } => fail QmdError.CollectionMissing { name },
+                .NoVectorIndex { message } => fail QmdError.NoVectorIndex { message },
+                .Llama { message } => fail QmdError.Llama { message },
+                .EmbedLockBusy { message } => fail QmdError.EmbedLockBusy { message },
+                .InvalidInput { message } => fail QmdError.InvalidInput { message },
+            }
+        }
+    }
+}
+
+/// Releases the sidecar embed lock cleanly (ROLLBACK + close; never unlinks the sidecar).
+pub fn EmbedLock.release(move lock: EmbedLock) needs { SqliteRaw } {
+    let EmbedLock { db, lock_path: _ } = move lock
+    let _rolled_back = rollback_quiet(db)
+    db.close()
+}
+
+// =============================================================================
+// Collection scan / update (matching @tobilu/qmd reindexCollection)
+// =============================================================================
+
+priv struct CollectionMeta {
+    path: str
+    pattern: str
+    ignore: Vec<str>
+}
+
+priv fn get_collection_meta(db: QmdDb, collection: str) -> CollectionMeta needs { SqliteRaw } fails { QmdError } {
+    let stmt = db.prepare("SELECT path, pattern, ignore_patterns FROM store_collections WHERE name = ? LIMIT 1")?
+    defer stmt.finalize()
+    stmt.bind_str(1, collection)?
+    if !stmt.step()? {
+        fail QmdError.CollectionMissing { name: collection.clone() }
+    }
+    let path = stmt.col_text(0)
+    let pat_raw = stmt.col_text(1)
+    let pattern = if pat_raw.is_empty() { DEFAULT_GLOB } else { pat_raw }
+    let ignore_json = stmt.col_text(2)
+    let ignore: Vec<str> = if ignore_json.is_empty() {
+        []
+    } else {
+        (try std.json.decode<Vec<str>>(ignore_json)).ok() ?? []
+    }
+    CollectionMeta { path, pattern, ignore }
+}
+
+priv struct SyncRow {
+    mtime_ms: i64
+    size: i64
+    content_hash: str
+    document_id: i64
+}
+
+priv fn load_file_sync_map(db: QmdDb, collection: str) -> Map<str, SyncRow> needs { SqliteRaw } fails { QmdError } {
+    let sql = """
+SELECT s.relative_path, s.mtime_ms, s.size, s.content_hash, s.document_id
+FROM file_sync_state s
+JOIN documents d ON d.id = s.document_id
+WHERE s.collection = ?
+  AND d.active = 1
+  AND d.collection = s.collection
+  AND d.path = s.relative_path
+  AND d.hash = s.content_hash
+"""
+    let stmt = db.prepare(sql)?
+    defer stmt.finalize()
+    stmt.bind_str(1, collection)?
+    let m: Map<str, SyncRow> = Map.new()
+    while stmt.step()? {
+        m.insert(
+            stmt.col_text(0),
+            SyncRow {
+                mtime_ms: stmt.col_i64(1),
+                size: stmt.col_i64(2),
+                content_hash: stmt.col_text(3),
+                document_id: stmt.col_i64(4),
+            },
+        )
+    }
+    m
+}
+
+priv fn walk_collection_files(
+    root: str,
+    rel_dir: str,
+    pattern: str,
+    ignore: [str],
+    mut out: Vec<str>,
+) needs { std.sys.Fs } {
+    let full_dir = if rel_dir.is_empty() { root.clone() } else { std.path.join(root, rel_dir) }
+    let entries = try { std.sys.Fs.list(full_dir)? } catch {
+        std.sys.IoError { .. } => return
+    }
+    for ent in entries {
+        if ent.name.starts_with(".") {
+            continue
+        }
+        if ent.name == "node_modules" || ent.name == "vendor" || ent.name == "dist" || ent.name == "build" {
+            continue
+        }
+        let child_rel = if rel_dir.is_empty() { ent.name.clone() } else { "$rel_dir/${ent.name}" }
+        match ent.kind {
+            .Dir => {
+                walk_collection_files(root, child_rel, pattern, ignore, mut out)
+            }
+            .File => {
+                if matches_collection_masks(child_rel, pattern, ignore) {
+                    out.push(move child_rel)
+                }
+            }
+            .Symlink => (),
+            .Other => (),
+        }
+    }
+}
+
+priv fn is_inside_dir(real_root: str, candidate: str) -> bool {
+    if candidate == real_root {
+        return true
+    }
+    let prefix = if real_root.ends_with("/") { real_root.clone() } else { "$real_root/" }
+    candidate.starts_with(prefix)
+}
+
+priv struct FtsDocRow {
+    collection: str
+    path: str
+    title: str
+    body: str
+}
+
+priv fn rebuild_doc_fts_row(db: QmdDb, doc_id: i64, doc: FtsDocRow) needs { SqliteRaw } fails { QmdError } {
+    let del = db.prepare("DELETE FROM documents_fts WHERE rowid = ?")?
+    defer del.finalize()
+    del.bind_i64(1, doc_id)?
+    let _ = del.step()?
+
+    let ins = db.prepare("INSERT INTO documents_fts(rowid, filepath, title, body) VALUES (?, ?, ?, ?)")?
+    defer ins.finalize()
+    ins.bind_i64(1, doc_id)?
+    ins.bind_str(2, normalize_cjk_for_fts("${doc.collection}/${doc.path}"))?
+    ins.bind_str(3, normalize_cjk_for_fts(doc.title))?
+    ins.bind_str(4, normalize_cjk_for_fts(doc.body))?
+    let _ = ins.step()?
+}
+
+priv fn retire_doc_if_present(db: QmdDb, collection: str, rel_path: str) needs { SqliteRaw } fails { QmdError } {
+    let deact = db.prepare("UPDATE documents SET active = 0 WHERE collection = ? AND path = ? AND active = 1")?
+    defer deact.finalize()
+    deact.bind_str(1, collection)?
+    deact.bind_str(2, rel_path)?
+    let _ = deact.step()?
+
+    let del_sync = db.prepare("DELETE FROM file_sync_state WHERE collection = ? AND relative_path = ?")?
+    defer del_sync.finalize()
+    del_sync.bind_str(1, collection)?
+    del_sync.bind_str(2, rel_path)?
+    let _ = del_sync.step()?
+}
+
+/// Scans `collection` on disk and updates `content`, `documents`, `documents_fts`, and
+/// `file_sync_state`, matching `@tobilu/qmd` 2.9.0 `reindexCollection`.
+pub fn update_collection(db: QmdDb, collection: str) -> ScanCounts needs { SqliteRaw, std.sys.Fs, std.sys.Clock } fails { QmdError } {
+    let meta = get_collection_meta(db, collection)?
+    let resolved_root = try { std.sys.Fs.resolve(meta.path)? } catch {
+        std.sys.IoError { .. } => return ScanCounts { indexed: 0, updated: 0, unchanged: 0, removed: 0, skipped: 1 }
+    }
+    let root_ok = try {
+        let st = std.sys.Fs.stat(resolved_root)?
+        st.kind == std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !root_ok {
+        return ScanCounts { indexed: 0, updated: 0, unchanged: 0, removed: 0, skipped: 1 }
+    }
+
+    let files: Vec<str> = []
+    walk_collection_files(resolved_root, "", meta.pattern, meta.ignore.view_of(), mut files)
+    files.sort()
+
+    let now_ns = std.time.wall_ns()
+    let now_iso = std.time.format_rfc3339(std.time.Timestamp { ns: now_ns })
+    let sync_map = load_file_sync_map(db, collection)?
+
+    let indexed: u64 = 0
+    let updated: u64 = 0
+    let unchanged: u64 = 0
+    let removed: u64 = 0
+    let skipped: u64 = 0
+    let seen: Set<str> = Set.new()
+
+    db.exec("BEGIN IMMEDIATE")?
+    let run_res = try {
+        let find_doc = db.prepare("SELECT id, title, hash, active FROM documents WHERE collection = ? AND path = ? LIMIT 1")?
+        defer find_doc.finalize()
+        let ins_content = db.prepare("INSERT OR IGNORE INTO content (hash, doc, created_at) VALUES (?, ?, ?)")?
+        defer ins_content.finalize()
+        let ins_doc = db.prepare(
+            "INSERT INTO documents (collection, path, title, hash, created_at, modified_at, active) VALUES (?, ?, ?, ?, ?, ?, 1)"
+        )?
+        defer ins_doc.finalize()
+        let upd_doc = db.prepare(
+            "UPDATE documents SET title = ?, hash = ?, modified_at = ?, active = 1 WHERE id = ?"
+        )?
+        defer upd_doc.finalize()
+        let upd_title = db.prepare(
+            "UPDATE documents SET title = ?, modified_at = ?, active = 1 WHERE id = ?"
+        )?
+        defer upd_title.finalize()
+        let upsert_sync = db.prepare(
+            """
+INSERT INTO file_sync_state(collection, relative_path, mtime_ms, size, content_hash, document_id)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(collection, relative_path) DO UPDATE SET
+  mtime_ms = excluded.mtime_ms,
+  size = excluded.size,
+  content_hash = excluded.content_hash,
+  document_id = excluded.document_id
+"""
+        )?
+        defer upsert_sync.finalize()
+
+        for rel in files {
+            let full = std.path.join(resolved_root, rel)
+            let real_full = try { std.sys.Fs.resolve(full)? } catch {
+                std.sys.IoError { .. } => {
+                    skipped += 1
+                    continue
+                }
+            }
+            if !is_inside_dir(resolved_root, real_full) {
+                skipped += 1
+                continue
+            }
+
+            let stat_time_ms = std.time.wall_ns() / 1000000
+            let stat_res = try std.sys.Fs.stat(real_full)
+            let st = match stat_res {
+                .Ok(s) => s,
+                .Err(_) => {
+                    skipped += 1
+                    continue
+                }
+            }
+            if st.kind != std.sys.FileKind.File {
+                skipped += 1
+                continue
+            }
+
+            seen.insert(rel.clone())
+            let mtime_ms = st.modified.ns / 1000000
+            let size = st.len
+            let sync_mtime_ms = if stat_time_ms - mtime_ms < RACY_SYNC_WINDOW_MS {
+                UNTRUSTED_SYNC_MTIME
+            } else {
+                mtime_ms
+            }
+
+            if size > REINDEX_MAX_FILE_SIZE {
+                retire_doc_if_present(db, collection, rel)?
+                skipped += 1
+                continue
+            }
+
+            // Fast-path: mtime + size match cached file_sync_state.
+            let fast_hit = match sync_map.get_view(rel) {
+                .Some(cached) => cached.mtime_ms == mtime_ms && cached.size == size.to_i64(),
+                .None => false,
+            }
+            if fast_hit {
+                unchanged += 1
+                continue
+            }
+
+            let content_opt: Option<str> = try {
+                .Some(std.sys.Fs.read_text(real_full)?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+                std.Malformed { .. } => .None,
+            }
+            let .Some(content) = content_opt else {
+                skipped += 1
+                continue
+            }
+            if content.trim().is_empty() {
+                retire_doc_if_present(db, collection, rel)?
+                continue
+            }
+
+            let hash = sha256_hex(content)
+            let hash_match_doc: Option<i64> = match sync_map.get_view(rel) {
+                .Some(cached) => if cached.content_hash == hash { .Some(cached.document_id) } else { .None },
+                .None => .None,
+            }
+            if hash_match_doc is .Some(doc_id) {
+                upsert_sync.reset()?
+                upsert_sync.bind_str(1, collection)?
+                upsert_sync.bind_str(2, rel)?
+                upsert_sync.bind_i64(3, sync_mtime_ms)?
+                upsert_sync.bind_i64(4, size.to_i64())?
+                upsert_sync.bind_str(5, hash)?
+                upsert_sync.bind_i64(6, doc_id)?
+                let _ = upsert_sync.step()?
+                unchanged += 1
+                continue
+            }
+
+            let title = extract_title(content, rel)
+            let mod_iso = std.time.format_rfc3339(st.modified)
+
+            find_doc.reset()?
+            find_doc.bind_str(1, collection)?
+            find_doc.bind_str(2, rel)?
+
+            let doc_id: i64 = 0
+            let need_fts_refresh = false
+            if find_doc.step()? {
+                doc_id = find_doc.col_i64(0)
+                let old_title = find_doc.col_text(1)
+                let old_hash = find_doc.col_text(2)
+                let old_active = find_doc.col_i64(3)
+                if old_hash == hash && old_active == 1 {
+                    if old_title != title {
+                        upd_title.reset()?
+                        upd_title.bind_str(1, title)?
+                        upd_title.bind_str(2, now_iso)?
+                        upd_title.bind_i64(3, doc_id)?
+                        let _ = upd_title.step()?
+                        need_fts_refresh = true
+                        updated += 1
+                    } else {
+                        unchanged += 1
+                    }
+                } else {
+                    ins_content.reset()?
+                    ins_content.bind_str(1, hash)?
+                    ins_content.bind_str(2, content)?
+                    ins_content.bind_str(3, now_iso)?
+                    let _ = ins_content.step()?
+
+                    upd_doc.reset()?
+                    upd_doc.bind_str(1, title)?
+                    upd_doc.bind_str(2, hash)?
+                    upd_doc.bind_str(3, mod_iso)?
+                    upd_doc.bind_i64(4, doc_id)?
+                    let _ = upd_doc.step()?
+                    need_fts_refresh = true
+                    if old_active == 0 {
+                        indexed += 1
+                    } else {
+                        updated += 1
+                    }
+                }
+            } else {
+                ins_content.reset()?
+                ins_content.bind_str(1, hash)?
+                ins_content.bind_str(2, content)?
+                ins_content.bind_str(3, now_iso)?
+                let _ = ins_content.step()?
+
+                ins_doc.reset()?
+                ins_doc.bind_str(1, collection)?
+                ins_doc.bind_str(2, rel)?
+                ins_doc.bind_str(3, title)?
+                ins_doc.bind_str(4, hash)?
+                ins_doc.bind_str(5, now_iso)?
+                ins_doc.bind_str(6, mod_iso)?
+                let _ = ins_doc.step()?
+                doc_id = db.last_insert_rowid()
+                need_fts_refresh = true
+                indexed += 1
+            }
+
+            if need_fts_refresh {
+                rebuild_doc_fts_row(db, doc_id, FtsDocRow {
+                    collection: collection.clone(),
+                    path: rel.clone(),
+                    title: title.clone(),
+                    body: content.clone(),
+                })?
+            }
+
+            upsert_sync.reset()?
+            upsert_sync.bind_str(1, collection)?
+            upsert_sync.bind_str(2, rel)?
+            upsert_sync.bind_i64(3, sync_mtime_ms)?
+            upsert_sync.bind_i64(4, size.to_i64())?
+            upsert_sync.bind_str(5, hash)?
+            upsert_sync.bind_i64(6, doc_id)?
+            let _ = upsert_sync.step()?
+        }
+
+        // Deactivate documents removed from disk.
+        let active_paths = indexed_paths(db, collection)? ?? []
+        for ap in active_paths {
+            if !seen.contains(ap) {
+                retire_doc_if_present(db, collection, ap)?
+                removed += 1
+            }
+        }
+    }
+
+    match move run_res {
+        .Ok(_) => db.exec("COMMIT")?,
+        .Err(e) => {
+            let _rolled_back = rollback_quiet(db)
+            fail e
+        }
+    }
+
+    let _ = cleanup_orphaned_content(db)?
+    ScanCounts { indexed, updated, unchanged, removed, skipped }
+}
+
+// =============================================================================
+// Vector table helpers & batched embedding (matching @tobilu/qmd generateEmbeddings)
+// =============================================================================
+
+priv fn allocate_collection_id(db: QmdDb, collection: str) -> i64 needs { SqliteRaw } fails { QmdError } {
+    let ins = db.prepare("INSERT OR IGNORE INTO vector_collection_ids (name) VALUES (?)")?
+    defer ins.finalize()
+    ins.bind_str(1, collection)?
+    let _ = ins.step()?
+
+    let sel = db.prepare("SELECT id FROM vector_collection_ids WHERE name = ? LIMIT 1")?
+    defer sel.finalize()
+    sel.bind_str(1, collection)?
+    if sel.step()? {
+        sel.col_i64(0)
+    } else {
+        fail QmdError.Sqlite { code: -1, message: "could not allocate vector collection id for '$collection'" }
+    }
+}
+
+priv fn parse_vec_table_dims(sql: str) -> Option<u64> {
+    let marker = "float["
+    let found = (try sql.find(marker)).ok()
+    let .Some(idx) = found else {
+        return .None
+    }
+    let start = idx + marker.len()
+    let end = start
+    while end < sql.len() && sql.byte(end) >= '0' && sql.byte(end) <= '9' {
+        end += 1
+    }
+    if end == start {
+        return .None
+    }
+    let digits: view str = sql[start..end]
+    (try std.num.parse_u64(digits.to_owned())).ok()
+}
+
+priv fn ensure_vec_table(db: QmdDb, dims: u64) needs { SqliteRaw } fails { QmdError } {
+    if !db.has_vec() {
+        fail QmdError.NoVectorIndex { message: "sqlite-vec extension is not loaded" }
+    }
+    let stmt = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'vectors_by_collection' LIMIT 1")?
+    defer stmt.finalize()
+    if stmt.step()? {
+        let existing_sql = stmt.col_text(0)
+        if parse_vec_table_dims(existing_sql) is .Some(existing_dims) {
+            if existing_dims == dims {
+                return
+            }
+            fail QmdError.InvalidInput {
+                message: "Embedding dimension mismatch: existing vectors are ${existing_dims}d but model produces ${dims}d",
+            }
+        }
+        db.exec("BEGIN IMMEDIATE; DROP TABLE IF EXISTS vectors_by_collection; DELETE FROM vector_rows; COMMIT;")?
+    }
+    db.exec(
+        "CREATE VIRTUAL TABLE IF NOT EXISTS vectors_by_collection USING vec0(collection_id INTEGER PARTITION KEY, embedding float[$dims] distance_metric=cosine)"
+    )?
+}
+
+priv fn active_collections_of_hash(db: QmdDb, hash: str) -> Vec<str> needs { SqliteRaw } fails { QmdError } {
+    let stmt = db.prepare("SELECT DISTINCT collection FROM documents WHERE hash = ? AND active = 1")?
+    defer stmt.finalize()
+    stmt.bind_str(1, hash)?
+    let out: Vec<str> = []
+    while stmt.step()? {
+        out.push(stmt.col_text(0))
+    }
+    out
+}
+
+priv fn upsert_partition_vector(
+    db: QmdDb,
+    hash: str,
+    seq: i64,
+    collection_id: i64,
+    embedding: [f32],
+) needs { SqliteRaw } fails { QmdError } {
+    let find = db.prepare("SELECT id FROM vector_rows WHERE hash = ? AND seq = ? AND collection_id = ? LIMIT 1")?
+    defer find.finalize()
+    find.bind_str(1, hash)?
+    find.bind_i64(2, seq)?
+    find.bind_i64(3, collection_id)?
+
+    let rowid: i64 = 0
+    if find.step()? {
+        rowid = find.col_i64(0)
+        let del = db.prepare("DELETE FROM vectors_by_collection WHERE rowid = ?")?
+        defer del.finalize()
+        del.bind_i64(1, rowid)?
+        let _ = del.step()?
+    } else {
+        let ins_row = db.prepare("INSERT INTO vector_rows (hash, seq, collection_id) VALUES (?, ?, ?)")?
+        defer ins_row.finalize()
+        ins_row.bind_str(1, hash)?
+        ins_row.bind_i64(2, seq)?
+        ins_row.bind_i64(3, collection_id)?
+        let _ = ins_row.step()?
+        rowid = db.last_insert_rowid()
+    }
+
+    let ins_vec = db.prepare("INSERT INTO vectors_by_collection (rowid, collection_id, embedding) VALUES (?, ?, ?)")?
+    defer ins_vec.finalize()
+    ins_vec.bind_i64(1, rowid)?
+    ins_vec.bind_i64(2, collection_id)?
+    ins_vec.bind_f32_vec(3, embedding)?
+    let _ = ins_vec.step()?
+}
+
+priv fn clear_collection_embeddings_locked(db: QmdDb, collection: str) needs { SqliteRaw } fails { QmdError } {
+    let has_vec = has_partitioned_vec_table(db)
+    db.exec("BEGIN IMMEDIATE")?
+    let res = try {
+        let sel_cid = db.prepare("SELECT id FROM vector_collection_ids WHERE name = ? LIMIT 1")?
+        defer sel_cid.finalize()
+        sel_cid.bind_str(1, collection)?
+        let cid_opt: Option<i64> = if sel_cid.step()? { .Some(sel_cid.col_i64(0)) } else { .None }
+
+        let excl_sql = """
+SELECT DISTINCT d.hash
+FROM documents d
+WHERE d.collection = ? AND d.active = 1
+  AND NOT EXISTS (
+    SELECT 1 FROM documents d2
+    WHERE d2.hash = d.hash AND d2.active = 1 AND d2.collection != d.collection
+  )
+"""
+        if cid_opt is .Some(cid) {
+            let sel_rows = db.prepare(
+                "SELECT id FROM vector_rows WHERE collection_id = ? AND hash IN ($excl_sql)"
+            )?
+            defer sel_rows.finalize()
+            sel_rows.bind_i64(1, cid)?
+            sel_rows.bind_str(2, collection)?
+            let rowids: Vec<i64> = []
+            while sel_rows.step()? {
+                rowids.push(sel_rows.col_i64(0))
+            }
+            if !rowids.is_empty() {
+                let del_row = db.prepare("DELETE FROM vector_rows WHERE id = ?")?
+                defer del_row.finalize()
+                if has_vec {
+                    let del_vec = db.prepare("DELETE FROM vectors_by_collection WHERE rowid = ?")?
+                    defer del_vec.finalize()
+                    for rid in rowids {
+                        del_vec.reset()?
+                        del_vec.bind_i64(1, rid)?
+                        let _ = del_vec.step()?
+                        del_row.reset()?
+                        del_row.bind_i64(1, rid)?
+                        let _ = del_row.step()?
+                    }
+                } else {
+                    for rid in rowids {
+                        del_row.reset()?
+                        del_row.bind_i64(1, rid)?
+                        let _ = del_row.step()?
+                    }
+                }
+            }
+        }
+
+        let del_cv = db.prepare("DELETE FROM content_vectors WHERE hash IN ($excl_sql)")?
+        defer del_cv.finalize()
+        del_cv.bind_str(1, collection)?
+        let _ = del_cv.step()?
+
+        let rem = db.prepare("SELECT COUNT(*) FROM content_vectors")?
+        defer rem.finalize()
+        if rem.step()? && rem.col_i64(0) == 0 {
+            db.exec("DROP TABLE IF EXISTS vectors_by_collection; DELETE FROM vector_rows;")?
+        }
+    }
+    match move res {
+        .Ok(_) => db.exec("COMMIT")?,
+        .Err(e) => {
+            let _rolled_back = rollback_quiet(db)
+            fail e
+        }
+    }
+}
+
+priv struct MissingPartitionRow {
+    hash: str
+    seq: i64
+    collection: str
+}
+
+priv fn copy_vectors_to_new_collections(db: QmdDb, collection: str) -> u64 needs { SqliteRaw } fails { QmdError } {
+    if !has_partitioned_vec_table(db) {
+        return 0
+    }
+    let sel_missing = db.prepare(
+        """
+SELECT cv.hash, cv.seq, d.collection
+FROM content_vectors cv
+JOIN (SELECT DISTINCT hash, collection FROM documents WHERE active = 1 AND collection = ?) d ON d.hash = cv.hash
+LEFT JOIN vector_collection_ids ci ON ci.name = d.collection
+LEFT JOIN vector_rows vr ON vr.hash = cv.hash AND vr.seq = cv.seq AND vr.collection_id = ci.id
+WHERE vr.id IS NULL
+ORDER BY cv.hash, cv.seq
+"""
+    )?
+    defer sel_missing.finalize()
+    sel_missing.bind_str(1, collection)?
+    let missing: Vec<MissingPartitionRow> = []
+    while sel_missing.step()? {
+        missing.push(MissingPartitionRow {
+            hash: sel_missing.col_text(0),
+            seq: sel_missing.col_i64(1),
+            collection: sel_missing.col_text(2),
+        })
+    }
+    if missing.is_empty() {
+        return 0
+    }
+
+    let copied: u64 = 0
+    db.exec("BEGIN IMMEDIATE")?
+    let res = try {
+        let find_src = db.prepare("SELECT id FROM vector_rows WHERE hash = ? AND seq = ? LIMIT 1")?
+        defer find_src.finalize()
+        let load_vec = db.prepare("SELECT embedding FROM vectors_by_collection WHERE rowid = ? LIMIT 1")?
+        defer load_vec.finalize()
+        let cid = allocate_collection_id(db, collection)?
+
+        for row in missing {
+            find_src.reset()?
+            find_src.bind_str(1, row.hash)?
+            find_src.bind_i64(2, row.seq)?
+            if !find_src.step()? {
+                continue
+            }
+            let src_rid = find_src.col_i64(0)
+            load_vec.reset()?
+            load_vec.bind_i64(1, src_rid)?
+            if !load_vec.step()? {
+                continue
+            }
+            let vec_f32 = load_vec.col_f32_vec(0)
+            if vec_f32.is_empty() {
+                continue
+            }
+            upsert_partition_vector(db, row.hash, row.seq, cid, vec_f32.view_of())?
+            copied += 1
+        }
+    }
+    match move res {
+        .Ok(_) => db.exec("COMMIT")?,
+        .Err(e) => {
+            let _rolled_back = rollback_quiet(db)
+            fail e
+        }
+    }
+    copied
+}
+
+priv struct PendingEmbedDoc {
+    hash: str
+    path: str
+    body: str
+}
+
+priv fn get_pending_embed_docs(
+    db: QmdDb,
+    collection: str,
+    model: str,
+    fingerprint: str,
+) -> Vec<PendingEmbedDoc> needs { SqliteRaw } fails { QmdError } {
+    let sql = """
+SELECT d.hash, MIN(d.path) AS path, c.doc AS body
+FROM documents d
+JOIN content c ON d.hash = c.hash
+LEFT JOIN (
+  SELECT hash, model, COUNT(*) AS chunk_count, MAX(total_chunks) AS expected_chunks
+  FROM content_vectors
+  WHERE model = ? AND embed_fingerprint = ?
+  GROUP BY hash, model, embed_fingerprint
+) v ON d.hash = v.hash
+WHERE d.active = 1
+  AND d.collection = ?
+  AND (v.hash IS NULL OR v.chunk_count < v.expected_chunks)
+GROUP BY d.hash
+ORDER BY MIN(d.path)
+"""
+    let stmt = db.prepare(sql)?
+    defer stmt.finalize()
+    stmt.bind_str(1, model)?
+    stmt.bind_str(2, fingerprint)?
+    stmt.bind_str(3, collection)?
+    let out: Vec<PendingEmbedDoc> = []
+    while stmt.step()? {
+        out.push(PendingEmbedDoc {
+            hash: stmt.col_text(0),
+            path: stmt.col_text(1),
+            body: stmt.col_text(2),
+        })
+    }
+    out
+}
+
+priv struct EmbedChunkJob {
+    hash: str
+    title: str
+    text: str
+    seq: i64
+    pos: i64
+    total_chunks: i64
+}
+
+priv struct EmbeddedChunk {
+    hash: str
+    seq: i64
+    pos: i64
+    total_chunks: i64
+    vector: Vec<f32>
+}
+
+/// Embeds all unembedded active documents in `collection` under qmd's exclusive sidecar lock
+/// (`.qmd-embed.lock.sqlite`), failing `QmdError.EmbedLockBusy` if another process is embedding.
+pub fn embed_collection(
+    mut store: QmdStore,
+    collection: str,
+    force: bool,
+) -> EmbedSummary needs { SqliteRaw, LlamaRaw, std.sys.Fs, std.sys.Clock } fails { QmdError } {
+    if !has_collection(store.db, collection)? {
+        fail QmdError.CollectionMissing { name: collection.clone() }
+    }
+    if !store.db.has_vec() {
+        let _ = store.db.load_vec("")?
+    }
+
+    let lock = EmbedLock.acquire(store.db_path)?
+    defer lock.release()
+
+    let t0 = std.sys.Clock.now()
+    let model = store.models.embed.clone()
+    let fingerprint = embedding_fingerprint(model)
+    let now_iso = std.time.format_rfc3339(std.time.Timestamp { ns: std.time.wall_ns() })
+
+    if force {
+        clear_collection_embeddings_locked(store.db, collection)?
+    }
+    let _ = copy_vectors_to_new_collections(store.db, collection)?
+
+    let pending = get_pending_embed_docs(store.db, collection, model, fingerprint)?
+    if pending.is_empty() {
+        return EmbedSummary { docs_processed: 0, chunks_embedded: 0, errors: 0, duration_ms: 0 }
+    }
+
+    store.ensure_embedder()?
+    let dims = store.embed_dims()?
+    ensure_vec_table(store.db, dims)?
+
+    let jobs: Vec<EmbedChunkJob> = []
+    let docs_processed: u64 = 0
+    for doc in pending {
+        if doc.body.trim().is_empty() {
+            continue
+        }
+        docs_processed += 1
+        let title = extract_title(doc.body, doc.path)
+        let chunks = store.chunk_by_tokens(doc.body)?
+        let total = chunks.len().to_i64()
+        for seq in 0u64..chunks.len() {
+            jobs.push(EmbedChunkJob {
+                hash: doc.hash.clone(),
+                title: title.clone(),
+                text: chunks[seq].text.clone(),
+                seq: seq.to_i64(),
+                pos: chunks[seq].pos.to_i64(),
+                total_chunks: total,
+            })
+        }
+    }
+
+    let chunks_embedded: u64 = 0
+    let errors: u64 = 0
+    let batch_size: u64 = 32
+    let idx: u64 = 0
+
+    while idx < jobs.len() {
+        let end = if idx + batch_size < jobs.len() { idx + batch_size } else { jobs.len() }
+        let ready: Vec<EmbeddedChunk> = []
+        for j in idx..end {
+            let job = jobs[j]
+            let emb_res = try store.embed_document(job.text, job.title)
+            match move emb_res {
+                .Ok(vec_f32) => {
+                    ready.push(EmbeddedChunk {
+                        hash: job.hash.clone(),
+                        seq: job.seq,
+                        pos: job.pos,
+                        total_chunks: job.total_chunks,
+                        vector: move vec_f32,
+                    })
+                }
+                .Err(_) => {
+                    errors += 1
+                }
+            }
+        }
+
+        if !ready.is_empty() {
+            store.db.exec("BEGIN IMMEDIATE")?
+            let write_res = try {
+                let ins_cv = store.db.prepare(
+                    """
+INSERT OR REPLACE INTO content_vectors (hash, seq, pos, model, embed_fingerprint, total_chunks, embedded_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)
+"""
+                )?
+                defer ins_cv.finalize()
+
+                for item in ready {
+                    ins_cv.reset()?
+                    ins_cv.bind_str(1, item.hash)?
+                    ins_cv.bind_i64(2, item.seq)?
+                    ins_cv.bind_i64(3, item.pos)?
+                    ins_cv.bind_str(4, model)?
+                    ins_cv.bind_str(5, fingerprint)?
+                    ins_cv.bind_i64(6, item.total_chunks)?
+                    ins_cv.bind_str(7, now_iso)?
+                    let _ = ins_cv.step()?
+
+                    let cols = active_collections_of_hash(store.db, item.hash)?
+                    for col_name in cols {
+                        let cid = allocate_collection_id(store.db, col_name)?
+                        upsert_partition_vector(store.db, item.hash, item.seq, cid, item.vector.view_of())?
+                    }
+                    chunks_embedded += 1
+                }
+            }
+            match move write_res {
+                .Ok(_) => store.db.exec("COMMIT")?,
+                .Err(e) => {
+                    let _rolled_back = rollback_quiet(store.db)
+                    fail e
+                }
+            }
+        }
+        idx = end
+    }
+
+    let t1 = std.sys.Clock.now()
+    let dt_ms = if t1 >= t0 { (t1 - t0) / 1000000 } else { 0 }
+    EmbedSummary {
+        docs_processed,
+        chunks_embedded,
+        errors,
+        duration_ms: dt_ms,
+    }
+}
+
+// =============================================================================
+// Maintenance cleanup (matching @tobilu/qmd Maintenance.run())
+// =============================================================================
+
+/// Deletes all rows from `llm_cache`.
+pub fn delete_llm_cache(db: QmdDb) -> u64 needs { SqliteRaw } fails { QmdError } {
+    db.exec("DELETE FROM llm_cache")?
+    let n = db.changes()
+    if n > 0 { n.to_u64() } else { 0 }
+}
+
+/// Deletes all inactive documents (`active = 0`).
+pub fn delete_inactive_documents(db: QmdDb) -> u64 needs { SqliteRaw } fails { QmdError } {
+    db.exec("DELETE FROM documents WHERE active = 0")?
+    let n = db.changes()
+    if n > 0 { n.to_u64() } else { 0 }
+}
+
+/// Deletes `content` rows not referenced by any document row.
+pub fn cleanup_orphaned_content(db: QmdDb) -> u64 needs { SqliteRaw } fails { QmdError } {
+    db.exec("DELETE FROM content WHERE hash NOT IN (SELECT DISTINCT hash FROM documents)")?
+    let n = db.changes()
+    if n > 0 { n.to_u64() } else { 0 }
+}
+
+/// Removes orphaned vector rows (`vector_rows` + `vectors_by_collection` + `content_vectors`)
+/// in one `BEGIN IMMEDIATE` transaction, matching `@tobilu/qmd` `cleanupOrphanedVectors`.
+pub fn cleanup_orphaned_vectors(db: QmdDb) -> u64 needs { SqliteRaw } fails { QmdError } {
+    if !has_partitioned_vec_table(db) {
+        return 0
+    }
+    db.exec("BEGIN IMMEDIATE")?
+    let count: u64 = 0
+    let res = try {
+        let sel_rows = db.prepare(
+            """
+SELECT vr.id FROM vector_rows vr
+JOIN vector_collection_ids ci ON ci.id = vr.collection_id
+WHERE NOT EXISTS (
+  SELECT 1 FROM documents d WHERE d.hash = vr.hash AND d.collection = ci.name AND d.active = 1
+)
+"""
+        )?
+        defer sel_rows.finalize()
+        let orphan_ids: Vec<i64> = []
+        while sel_rows.step()? {
+            orphan_ids.push(sel_rows.col_i64(0))
+        }
+
+        let sel_cv = db.prepare(
+            """
+SELECT COUNT(*) FROM content_vectors cv
+WHERE NOT EXISTS (
+  SELECT 1 FROM documents d WHERE d.hash = cv.hash AND d.active = 1
+)
+"""
+        )?
+        defer sel_cv.finalize()
+        let orphan_cv: u64 = if sel_cv.step()? {
+            let c = sel_cv.col_i64(0)
+            if c > 0 { c.to_u64() } else { 0 }
+        } else {
+            0
+        }
+
+        if !orphan_ids.is_empty() || orphan_cv > 0 {
+            let del_vec = db.prepare("DELETE FROM vectors_by_collection WHERE rowid = ?")?
+            defer del_vec.finalize()
+            let del_row = db.prepare("DELETE FROM vector_rows WHERE id = ?")?
+            defer del_row.finalize()
+            for rid in orphan_ids {
+                del_vec.reset()?
+                del_vec.bind_i64(1, rid)?
+                let _ = del_vec.step()?
+                del_row.reset()?
+                del_row.bind_i64(1, rid)?
+                let _ = del_row.step()?
+            }
+            db.exec("DELETE FROM content_vectors WHERE hash NOT IN (SELECT hash FROM documents WHERE active = 1)")?
+            count = if orphan_ids.len() > orphan_cv { orphan_ids.len() } else { orphan_cv }
+        }
+    }
+    match move res {
+        .Ok(_) => db.exec("COMMIT")?,
+        .Err(e) => {
+            let _rolled_back = rollback_quiet(db)
+            fail e
+        }
+    }
+    count
+}
+
+/// Runs the full qmd cleanup sequence: LLM cache, orphaned vectors, inactive docs,
+/// orphaned content, FTS5 b-tree optimize, and `VACUUM`.
+pub fn run_maintenance(db: QmdDb) -> CleanupSummary needs { SqliteRaw } fails { QmdError } {
+    let cache_count = delete_llm_cache(db)?
+    let orphaned_vectors = cleanup_orphaned_vectors(db)?
+    let inactive_docs = delete_inactive_documents(db)?
+    let orphaned_content = cleanup_orphaned_content(db)?
+    let opt_res = try db.exec("INSERT INTO documents_fts(documents_fts) VALUES('optimize')")
+    let _fts_optimized = opt_res.is_ok()
+    db.exec("VACUUM")?
+    CleanupSummary {
+        cache_count,
+        orphaned_vectors,
+        inactive_docs,
+        orphaned_content,
+    }
+}
+
+/// Runs full collection reindex (`update`, then optional `embed` + `run_maintenance`),
+/// matching `cli/src/qmd.ts` `reindex(store, collection, { embed })`.
+pub fn reindex_collection(
+    mut store: QmdStore,
+    collection: str,
+    embed: bool,
+) -> ReindexResult needs { SqliteRaw, LlamaRaw, std.sys.Fs, std.sys.Clock } fails { QmdError } {
+    if !has_collection(store.db, collection)? {
+        fail QmdError.CollectionMissing { name: collection.clone() }
+    }
+    let update = update_collection(store.db, collection)?
+    if !embed {
+        return ReindexResult {
+            update,
+            embed: .None,
+            cleanup: .None,
+        }
+    }
+    let emb = embed_collection(mut store, collection, false)?
+    let cleanup = run_maintenance(store.db)?
+    ReindexResult {
+        update,
+        embed: .Some(emb),
+        cleanup: .Some(cleanup),
+    }
+}

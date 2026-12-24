@@ -1,0 +1,501 @@
+namespace llmos_cli
+
+// Live MCP stdio server (`llmos mcp`) wiring `llmos_mcp` protocol & validation onto
+// `WarmVault` (`llmos_vault` signature-cached `VaultModel`) + `llmos_service`/`llmos_qmd` +
+// `llmos_core` + `llmos_workflows`.
+
+priv struct CachedVault {
+    root: str
+    signature: str
+    model: llmos_vault.VaultModel
+}
+
+priv fn mcp_err(msg: str) -> llmos_mcp.McpError {
+    llmos_mcp.McpError { message: msg.clone() }
+}
+
+priv fn mcp_resolve_inside(
+    root: str,
+    model: llmos_vault.VaultModel,
+    name: str,
+) -> (u64, str) needs { std.sys.Fs } fails { llmos_mcp.McpError } {
+    let idx = model.resolve_note_idx(name) catch {
+        e => fail mcp_err(e.message())
+    }
+    let rel = model.notes[idx].path.clone()
+    let _ = llmos_vault.real_target(root, rel) catch {
+        llmos_vault.VaultError.WriteRefused { .. } => fail mcp_err("'$name' is not a note inside the vault")
+        e => fail mcp_err(e.message())
+    }
+    (idx, rel)
+}
+
+priv fn map_mcp_search_mode(m: llmos_mcp.SearchMode) -> llmos_qmd.SearchMode {
+    match m {
+        .Keyword => .Keyword
+        .Semantic => .Semantic
+        .Hybrid => .Hybrid
+    }
+}
+
+/// Lightweight backend used for protocol-only frames (`initialize`, `ping`, `tools/list`)
+/// so handshake avoids loading the vault model until a tool call arrives.
+priv layer HandshakeOnlyMcpBackend: llmos_mcp.McpBackend {
+    fn is_inside_vault(_path: str) -> bool { false }
+    fn read_note(_note: str, _section: Option<str>, _properties_only: bool) -> str fails { llmos_mcp.McpError } {
+        fail mcp_err("vault not loaded")
+    }
+    fn list_notes(_folder: str, _properties_only: bool) -> Vec<llmos_mcp.ListEntry> fails { llmos_mcp.McpError } {
+        fail mcp_err("vault not loaded")
+    }
+    fn neighbors(_note: str) -> str fails { llmos_mcp.McpError } {
+        fail mcp_err("vault not loaded")
+    }
+    fn subgraph(_note: str, _depth: u64) -> str fails { llmos_mcp.McpError } {
+        fail mcp_err("vault not loaded")
+    }
+    fn check(_note: Option<str>) -> str fails { llmos_mcp.McpError } {
+        fail mcp_err("vault not loaded")
+    }
+    fn health(_collection: str, _stale_after_days: u64) -> str fails { llmos_mcp.McpError } {
+        fail mcp_err("vault not loaded")
+    }
+    fn search(_query: str, _options: llmos_mcp.SearchOptions) -> str fails { llmos_mcp.McpError } {
+        fail mcp_err("vault not loaded")
+    }
+    fn daily_append_thought(_text: str) -> llmos_mcp.WriteOutcome fails { llmos_mcp.McpError } {
+        fail mcp_err("vault not loaded")
+    }
+    fn file_inbox(_note: str, _destination: str) -> llmos_mcp.WriteOutcome fails { llmos_mcp.McpError } {
+        fail mcp_err("vault not loaded")
+    }
+    fn set_property(_note: str, _key: str, _value: str) -> llmos_mcp.WriteOutcome fails { llmos_mcp.McpError } {
+        fail mcp_err("vault not loaded")
+    }
+    fn stamp_note(_path: str) fails { llmos_mcp.McpError } {}
+    fn request_vault_embed(_collection: str, _options: llmos_mcp.EmbedOptions) {}
+}
+
+/// Live `McpBackend` wired to the warm `VaultModel`, `llmos_service`/`llmos_qmd`,
+/// `llmos_workflows`, and `llmos_core`.
+priv layer LiveMcpBackend(
+    root_opt: Option<str>,
+    root_err: str,
+    model_opt: Option<llmos_vault.VaultModel>,
+    today: str,
+    env: Map<str, str>,
+): llmos_mcp.McpBackend needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.os.Libc,
+    llmos_qmd.SqliteRaw,
+    llmos_qmd.LlamaRaw,
+    llmos_service.SvcSys,
+} {
+    fn is_inside_vault(path: str) -> bool {
+        let .Some(root) = root_opt else { return false }
+        (try llmos_vault.real_target(root, path)).is_ok()
+    }
+
+    fn read_note(note: str, section: Option<str>, properties_only: bool) -> str fails { llmos_mcp.McpError } {
+        let .Some(root) = root_opt else { fail mcp_err(root_err) }
+        let .Some(model) = model_opt else { fail mcp_err(root_err) }
+        let (_, rel) = mcp_resolve_inside(root, model, note)?
+        let rec = model.read_record(rel, false) catch {
+            e => fail mcp_err(e.message())
+        }
+        match section {
+            .None => encode_note_record(rec, properties_only, .None)
+            .Some(heading) => {
+                let sec_body = llmos_vault.body_section(rec.body, heading) catch {
+                    e => fail mcp_err(e.message())
+                }
+                encode_note_record(rec, false, .Some((heading.clone(), sec_body)))
+            }
+        }
+    }
+
+    fn list_notes(folder: str, properties_only: bool) -> Vec<llmos_mcp.ListEntry> fails { llmos_mcp.McpError } {
+        let .Some(_root) = root_opt else { fail mcp_err(root_err) }
+        let .Some(model) = model_opt else { fail mcp_err(root_err) }
+        let prefix = validate_folder_prefix(folder) catch {
+            e => fail mcp_err(error_message(e))
+        }
+        let entries: Vec<llmos_mcp.ListEntry> = []
+        for n in model.notes {
+            if !n.path.starts_with(prefix) {
+                continue
+            }
+            let rec = llmos_vault.NoteRecord {
+                name: n.name.clone()
+                path: model.absolute_path(n.path)
+                properties: n.properties.clone()
+                body: n.body.clone()
+            }
+            entries.push(llmos_mcp.ListEntry {
+                path: n.path.clone()
+                json: encode_note_record(rec, properties_only, .None)
+            })
+        }
+        entries
+    }
+
+    fn neighbors(note: str) -> str fails { llmos_mcp.McpError } {
+        let .Some(root) = root_opt else { fail mcp_err(root_err) }
+        let .Some(model) = model_opt else { fail mcp_err(root_err) }
+        let (_, rel) = mcp_resolve_inside(root, model, note)?
+        let nb = model.neighbors(rel) catch {
+            e => fail mcp_err(e.message())
+        }
+        encode_neighbors(nb)
+    }
+
+    fn subgraph(note: str, depth: u64) -> str fails { llmos_mcp.McpError } {
+        let .Some(root) = root_opt else { fail mcp_err(root_err) }
+        let .Some(model) = model_opt else { fail mcp_err(root_err) }
+        let (_, rel) = mcp_resolve_inside(root, model, note)?
+        let sg = model.subgraph(rel, depth) catch {
+            e => fail mcp_err(e.message())
+        }
+        encode_subgraph(sg)
+    }
+
+    fn check(note: Option<str>) -> str fails { llmos_mcp.McpError } {
+        let .Some(root) = root_opt else { fail mcp_err(root_err) }
+        let .Some(model) = model_opt else { fail mcp_err(root_err) }
+        match note {
+            .None => {
+                let broken = llmos_vault.invalid_frontmatter(model)
+                encode_invalid_frontmatter_entries(broken.view_of())
+            }
+            .Some(name) => {
+                let (idx, _) = mcp_resolve_inside(root, model, name)?
+                let report = llmos_vault.check_note(model, idx) catch {
+                    e => fail mcp_err(e.message())
+                }
+                encode_note_check(report)
+            }
+        }
+    }
+
+    fn health(collection: str, stale_after_days: u64) -> str fails { llmos_mcp.McpError } {
+        let .Some(_root) = root_opt else { fail mcp_err(root_err) }
+        let .Some(model) = model_opt else { fail mcp_err(root_err) }
+        let .Some(today_day) = llmos_vault.parse_day(today) else {
+            fail mcp_err("today is not a date: '$today'")
+        }
+        let h = llmos_vault.vault_health(
+            model,
+            llmos_vault.HealthOptions {
+                profile: .Llmos
+                stale_after_days: stale_after_days.to_i64()
+                today: today_day
+            },
+        )
+        let (paths_opt, unemb_opt) = qmd_index_state(env, collection)
+        let qmd = llmos_vault.qmd_section(model, paths_opt, collection, unemb_opt)
+        encode_health_report(h, qmd)
+    }
+
+    fn search(query: str, options: llmos_mcp.SearchOptions) -> str fails { llmos_mcp.McpError } {
+        let qopts = llmos_qmd.SearchOptions {
+            collection: options.collection.clone()
+            limit: options.limit
+            mode: map_mcp_search_mode(options.mode)
+            rerank: options.rerank ?? true
+        }
+        // MCP always starts the warm llmOS service on first search (matching `cli/src/mcp.ts`).
+        let hits = run_qmd_search(env, query, qopts, true) catch {
+            e => fail mcp_err(error_message(e))
+        }
+        encode_search_hits(hits.view_of())
+    }
+
+    fn daily_append_thought(text: str) -> llmos_mcp.WriteOutcome fails { llmos_mcp.McpError } {
+        let .Some(root) = root_opt else { fail mcp_err(root_err) }
+        if text.contains(llmos_vault.MARKER_START) || text.contains(llmos_vault.MARKER_END) {
+            fail mcp_err("refusing to write llmos-activity marker syntax into ## Thoughts -- that block is machine-owned")
+        }
+        let daily = ensure_daily_note(root, today) catch {
+            e => fail mcp_err(error_message(e))
+        }
+        provide { CoreNoteLock, CoreDirtySink } {
+            llmos_vault.append_thought(root, daily, text) catch {
+                e => fail mcp_err(e.message())
+            }
+        }
+        llmos_mcp.WriteOutcome {
+            text: "Appended to: $daily"
+            stamped_path: daily
+        }
+    }
+
+    fn file_inbox(note: str, destination: str) -> llmos_mcp.WriteOutcome fails { llmos_mcp.McpError } {
+        let .Some(root) = root_opt else { fail mcp_err(root_err) }
+        let .Some(model) = model_opt else { fail mcp_err(root_err) }
+        // If `note` resolves, ensure its real path is inside the vault before proceeding.
+        match (try model.resolve_note_idx(note)) {
+            .Ok(idx) => {
+                let rel = model.notes[idx].path
+                let _ = llmos_vault.real_target(root, rel) catch {
+                    llmos_vault.VaultError.WriteRefused { .. } => fail mcp_err("'$note' is not a note inside the vault")
+                    e => fail mcp_err(e.message())
+                }
+            }
+            .Err(_) => ()
+        }
+        let (msg, rel_dest) = run_file_inbox(root, .Some(model.clone()), note, destination) catch {
+            e => fail mcp_err(error_message(e))
+        }
+        llmos_mcp.WriteOutcome {
+            text: msg
+            stamped_path: rel_dest
+        }
+    }
+
+    fn set_property(note: str, key: str, value: str) -> llmos_mcp.WriteOutcome fails { llmos_mcp.McpError } {
+        let .Some(root) = root_opt else { fail mcp_err(root_err) }
+        let .Some(model) = model_opt else { fail mcp_err(root_err) }
+        let (_, rel) = mcp_resolve_inside(root, model, note)?
+        refuse_run_record(RunRecordCheck {
+            vault: "llmos"
+            root: root.clone()
+            path: rel.clone()
+            key: key.clone()
+        }) catch {
+            e => fail mcp_err(error_message(e))
+        }
+        provide { CoreNoteLock, CoreDirtySink } {
+            llmos_vault.set_property(
+                root,
+                rel,
+                llmos_vault.PropertyEdit { key: key.clone(), value: value.clone() },
+            ) catch {
+                e => fail mcp_err(e.message())
+            }
+        }
+        llmos_mcp.WriteOutcome {
+            text: "Set: $key = $value"
+            stamped_path: rel
+        }
+    }
+
+    fn stamp_note(path: str) fails { llmos_mcp.McpError } {
+        let .Some(root) = root_opt else { fail mcp_err(root_err) }
+        provide { CoreNoteLock, CoreDirtySink } {
+            let _ = llmos_vault.stamp_note(root, path, today) catch {
+                e => fail mcp_err(e.message())
+            }
+        }
+    }
+
+    fn request_vault_embed(collection: str, options: llmos_mcp.EmbedOptions) {
+        let _ = llmos_service.request_vault_embed(
+            env,
+            collection,
+            llmos_service.VaultEmbedOptions {
+                start: options.start
+                update: options.update
+                cli_path: .None
+            },
+        )
+    }
+}
+
+priv fn strip_cr(line: [u8]) -> [u8] {
+    if !line.is_empty() && line[line.len() - 1] == '\r' {
+        line[0u64..(line.len() - 1)]
+    } else {
+        line
+    }
+}
+
+priv fn is_handshake_method(method: str) -> bool {
+    method == "initialize"
+        || method == "notifications/initialized"
+        || method == "ping"
+        || method == "tools/list"
+}
+
+priv fn is_handshake_object(val: std.json.Value) -> bool {
+    let .Some(mv) = val.get_view("method") else { return false }
+    let .Some(m) = mv.as_str() else { return false }
+    is_handshake_method(m)
+}
+
+/// True ONLY when `frame` is valid JSON containing exclusively handshake/discovery
+/// requests (`initialize`, `notifications/initialized`, `ping`, `tools/list`), with
+/// full JSON escape decoding (`\u002f`, `\/`, etc.) and batch inspection.
+pub fn is_handshake_only_frame(frame: [u8]) -> bool {
+    let text = std.text.from_utf8_slice(frame) catch {
+        std.Malformed { .. } => return false
+    }
+    let val = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => return false
+    }
+    match val {
+        .Object { .. } => is_handshake_object(val)
+        .List { items } => {
+            if items.len() == 0 {
+                return false
+            }
+            for i in 0u64..items.len() {
+                if !is_handshake_object(items[i]) {
+                    return false
+                }
+            }
+            true
+        }
+        _ => false
+    }
+}
+
+priv fn refresh_warm_vault(
+    mut cache: Option<CachedVault>,
+) -> (Option<str>, str, Option<llmos_vault.VaultModel>) needs { std.sys.Env, std.sys.Fs } {
+    let root = resolve_cli_root("llmos") catch {
+        e => return (.None, error_message(e), .None)
+    }
+    let sig = llmos_vault.vault_signature(root) catch {
+        e => return (.Some(root), e.message(), .None)
+    }
+    if cache is .Some(c) {
+        if c.root == root && c.signature == sig {
+            return (.Some(root), "", .Some(c.model.clone()))
+        }
+    }
+    let model = llmos_vault.VaultModel.load(root) catch {
+        e => return (.Some(root), e.message(), .None)
+    }
+    cache = .Some(CachedVault {
+        root: root.clone()
+        signature: sig
+        model: model.clone()
+    })
+    (.Some(root), "", .Some(model))
+}
+
+priv fn process_mcp_frame(
+    frame: [u8],
+    mut cache: Option<CachedVault>,
+    env: Map<str, str>,
+) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Random,
+    std.os.Libc,
+    llmos_qmd.SqliteRaw,
+    llmos_qmd.LlamaRaw,
+    llmos_service.SvcSys,
+} fails { llmos_mcp.McpError } {
+    if is_handshake_only_frame(frame) {
+        provide { HandshakeOnlyMcpBackend, llmos_mcp.StdioWriter } {
+            let _ = llmos_mcp.handle_frame(frame)?
+        }
+        return
+    }
+    let (root_opt, root_err, model_opt) = refresh_warm_vault(mut cache)
+    let today = host_today()
+    provide { LiveMcpBackend(root_opt, root_err, model_opt, today, env), llmos_mcp.StdioWriter } {
+        let _ = llmos_mcp.handle_frame(frame)?
+    }
+}
+
+/// Serve `llmos mcp` over stdio with `WarmVault` signature caching until EOF.
+pub fn cmd_mcp() -> Outcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Random,
+    std.os.Libc,
+    llmos_qmd.SqliteRaw,
+    llmos_qmd.LlamaRaw,
+    llmos_service.SvcSys,
+} fails { CliError } {
+    let env = host_env_map()
+    let cache: Option<CachedVault> = .None
+    let pending = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.with_capacity(8192)
+    let dropping = false
+    loop {
+        chunk.clear()
+        let n = std.sys.Stdio.read_in(mut chunk) catch {
+            std.sys.IoError { path, .. } => fail CliError.Expected { message: "stdio read failed: $path" }
+        }
+        if n == 0 {
+            if !dropping && !pending.is_empty() {
+                let frame = strip_cr(pending.view_of())
+                process_mcp_frame(frame, mut cache, env) catch {
+                    llmos_mcp.McpError { message } => fail CliError.Expected { message }
+                }
+            }
+            break
+        }
+        let data = chunk.view_of()
+        let pos: u64 = 0
+        while pos < data.len() {
+            let nl: Option<u64> = .None
+            for j in pos..data.len() {
+                if data[j] == '\n' {
+                    nl = .Some(j)
+                    break
+                }
+            }
+            match nl {
+                .Some(idx) => {
+                    if dropping {
+                        dropping = false
+                    } else {
+                        let seg = data[pos..idx]
+                        if pending.len() + seg.len() > llmos_mcp.MAX_FRAME_BYTES {
+                            pending.clear()
+                            provide { llmos_mcp.StdioWriter } {
+                                llmos_mcp.McpWriter.write_line(
+                                    "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"payload exceeds maximum size\"},\"id\":null}",
+                                ) catch {
+                                    llmos_mcp.McpError { message } => fail CliError.Expected { message }
+                                }
+                            }
+                        } else {
+                            pending.push_bytes(seg)
+                            let frame = strip_cr(pending.view_of())
+                            process_mcp_frame(frame, mut cache, env) catch {
+                                llmos_mcp.McpError { message } => fail CliError.Expected { message }
+                            }
+                            pending.clear()
+                        }
+                    }
+                    pos = idx + 1
+                }
+                .None => {
+                    if !dropping {
+                        let seg = data[pos..data.len()]
+                        if pending.len() + seg.len() > llmos_mcp.MAX_FRAME_BYTES {
+                            pending.clear()
+                            dropping = true
+                            provide { llmos_mcp.StdioWriter } {
+                                llmos_mcp.McpWriter.write_line(
+                                    "{\"jsonrpc\":\"2.0\",\"error\":{\"code\":-32600,\"message\":\"payload exceeds maximum size\"},\"id\":null}",
+                                ) catch {
+                                    llmos_mcp.McpError { message } => fail CliError.Expected { message }
+                                }
+                            }
+                        } else {
+                            pending.push_bytes(seg)
+                        }
+                    }
+                    pos = data.len()
+                }
+            }
+        }
+    }
+    Outcome.empty()
+}

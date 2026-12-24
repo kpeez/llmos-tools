@@ -1,0 +1,1020 @@
+namespace llmos_qmd
+
+/// Hybrid query thresholds matching `@tobilu/qmd` 2.9.0 `store.js`.
+pub const STRONG_SIGNAL_MIN_SCORE: f64 = 0.85
+pub const STRONG_SIGNAL_MIN_GAP: f64 = 0.15
+pub const RERANK_CANDIDATE_LIMIT: u64 = 40
+pub const INTENT_WEIGHT_SNIPPET: f64 = 0.3
+pub const INTENT_WEIGHT_CHUNK: f64 = 0.5
+
+/// Flags showing which local GGUF models are currently resident in `QmdStore`.
+@derive(std.Json, Copy, Eq)
+pub struct LoadedModels {
+    pub embed: bool
+    pub rerank: bool
+    pub generate: bool
+}
+
+/// Search options matching `cli/src/qmd.ts` `SearchCallOptions`.
+pub struct SearchOptions {
+    pub collection: str
+    pub limit: u64
+    pub mode: SearchMode
+    pub rerank: bool
+}
+
+/// Linear handle owning an open qmd SQLite store plus lazily loaded GGUF models.
+/// Must be consumed by `QmdStore.close(move store)` so Metal/SQLite teardown runs cleanly.
+pub linear struct QmdStore {
+    pub db: QmdDb
+    pub db_path: str
+    pub cache_dir: str
+    pub models: ModelConfig
+    priv embedder: Option<LlamaEmbedder>
+    priv reranker: Option<LlamaReranker>
+    priv expander: Option<LlamaExpander>
+    priv llama_inited: bool
+    priv read_only: bool
+}
+
+priv fn now_rfc3339() -> str needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    std.time.format_rfc3339(std.time.Timestamp { ns })
+}
+
+priv fn is_intent_stop_word(word: str) -> bool {
+    let stops: [str; 75] = [
+        "am", "an", "as", "at", "be", "by", "do", "he", "if",
+        "in", "is", "it", "me", "my", "no", "of", "on", "or", "so",
+        "to", "up", "us", "we",
+        "all", "and", "any", "are", "but", "can", "did", "for", "get",
+        "has", "her", "him", "his", "how", "its", "let", "may", "not",
+        "our", "out", "the", "too", "was", "who", "why", "you",
+        "also", "does", "find", "from", "have", "into", "more", "need",
+        "show", "some", "tell", "that", "them", "this", "want", "what",
+        "when", "will", "with", "your",
+        "about", "looking", "notes", "search", "where", "which",
+    ]
+    for sw in stops {
+        if word == sw {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_alnum_ascii(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+/// Extracts meaningful terms from an intent string, matching `@tobilu/qmd` `extractIntentTerms`.
+pub fn extract_intent_terms(intent: str) -> Vec<str> {
+    let lower = to_ascii_lower(intent)
+    let raw_words = lower.split(" ")
+    let out: Vec<str> = []
+    for raw in raw_words {
+        let w = raw.trim()
+        if w.is_empty() {
+            continue
+        }
+        let start: u64 = 0
+        let end = w.len()
+        while start < end && w.byte(start) < 128u8 && !is_alnum_ascii(w.byte(start)) {
+            start += 1
+        }
+        while end > start && w.byte(end - 1) < 128u8 && !is_alnum_ascii(w.byte(end - 1)) {
+            end -= 1
+        }
+        if end > start {
+            let sliced_v: view str = w[start..end]
+            let tok = sliced_v.to_owned()
+            if tok.len() > 1 && !is_intent_stop_word(tok) {
+                out.push(move tok)
+            }
+        }
+    }
+    out
+}
+
+/// Extracts a snippet with optional `intent` term weighting (`INTENT_WEIGHT_SNIPPET = 0.3` per intent term),
+/// matching `@tobilu/qmd` 2.9.0 `extractSnippet`.
+pub fn extract_snippet_with_intent(
+    body: str,
+    query: str,
+    max_len: u64,
+    chunk_pos: Option<u64>,
+    intent: Option<str>,
+) -> SnippetResult {
+    let .Some(intent_str) = intent else {
+        return extract_snippet(body, query, max_len, chunk_pos)
+    }
+    let intent_terms = extract_intent_terms(intent_str)
+    if intent_terms.is_empty() {
+        return extract_snippet(body, query, max_len, chunk_pos)
+    }
+    extract_snippet_scored(body, query, intent_terms.view_of(), INTENT_WEIGHT_SNIPPET, max_len, chunk_pos)
+}
+
+/// Opens a `QmdStore` with explicit `OpenMode` and optional config sync into `store_collections`.
+/// Honors `models` overrides from `location.config_path` and `QMD_*_MODEL` env vars without
+/// mutating SQLite collections when `sync_config == false`.
+pub fn QmdStore.open_with_mode(
+    location: QmdLocation,
+    cache_dir: str,
+    env: Map<str, str>,
+    mode: OpenMode,
+    sync_config: bool,
+) -> QmdStore needs { SqliteRaw, std.sys.Fs } fails { QmdError } {
+    let cfg = load_qmd_config(location.config_path, env)
+    let db = QmdDb.open(location.db_path, mode)?
+    // Load sqlite-vec best effort so lexical FTS search still works if vec0 is absent.
+    let vec_res = try db.load_vec("")
+    let _vec_ok = vec_res.is_ok()
+    if mode == OpenMode.ReadWrite && sync_config {
+        let init_res = try {
+            init_qmd_schema(db)?
+            sync_config_to_db(db, cfg)?
+        }
+        match move init_res {
+            .Ok(_) => ()
+            .Err(e) => {
+                db.close()
+                fail e
+            }
+        }
+    }
+    QmdStore {
+        db,
+        db_path: location.db_path.clone(),
+        cache_dir: cache_dir.clone(),
+        models: cfg.models,
+        embedder: .None,
+        reranker: .None,
+        expander: .None,
+        llama_inited: false,
+        read_only: mode != OpenMode.ReadWrite,
+    }
+}
+
+/// Opens a read-write `QmdStore` matching `cli/src/qmd.ts` `openQmd(location, syncConfig)`.
+pub fn QmdStore.open(
+    location: QmdLocation,
+    cache_dir: str,
+    env: Map<str, str>,
+    sync_config: bool,
+) -> QmdStore needs { SqliteRaw, std.sys.Fs } fails { QmdError } {
+    QmdStore.open_with_mode(location, cache_dir, env, OpenMode.ReadWrite, sync_config)?
+}
+
+/// Returns which local GGUF models are currently loaded in memory.
+pub fn QmdStore.loaded_models(store: QmdStore) -> LoadedModels {
+    LoadedModels {
+        embed: store.embedder is .Some(_),
+        rerank: store.reranker is .Some(_),
+        generate: store.expander is .Some(_),
+    }
+}
+
+/// Closes all loaded models (in reverse order), shuts down `libllama` if initialized,
+/// and closes the SQLite connection cleanly.
+pub fn QmdStore.close(move store: QmdStore) needs { SqliteRaw, LlamaRaw } {
+    let QmdStore {
+        db,
+        db_path: _,
+        cache_dir: _,
+        models: _,
+        embedder,
+        reranker,
+        expander,
+        llama_inited,
+        read_only: _,
+    } = move store
+    match move expander {
+        .Some(ex) => ex.close(),
+        .None => (),
+    }
+    match move reranker {
+        .Some(rr) => rr.close(),
+        .None => (),
+    }
+    match move embedder {
+        .Some(emb) => emb.close(),
+        .None => (),
+    }
+    if llama_inited {
+        llama_shutdown()
+    }
+    db.close()
+}
+
+priv fn ensure_llama_ready(mut store: QmdStore) needs { LlamaRaw } fails { QmdError } {
+    if !store.llama_inited {
+        let _ = llama_init("")?
+        store.llama_inited = true
+    }
+}
+
+/// Lazily loads the configured embedding GGUF model from `store.cache_dir` (read-only).
+pub fn QmdStore.ensure_embedder(mut store: QmdStore) needs { LlamaRaw, std.sys.Fs } fails { QmdError } {
+    if store.embedder is .Some(_) {
+        return
+    }
+    let .Some(path) = resolve_cached_model_path(store.models.embed, store.cache_dir) else {
+        fail QmdError.Llama {
+            message: "embedding model '${store.models.embed}' not found in ${store.cache_dir}",
+        }
+    }
+    ensure_llama_ready(mut store)?
+    let loaded = LlamaEmbedder.load(path, 2048, 999)?
+    let prev = std.mem.replace(mut store.embedder, .Some(move loaded))
+    match move prev {
+        .Some(old) => old.close(),
+        .None => (),
+    }
+}
+
+/// Lazily loads the configured reranker GGUF model from `store.cache_dir` (read-only).
+pub fn QmdStore.ensure_reranker(mut store: QmdStore) needs { LlamaRaw, std.sys.Fs } fails { QmdError } {
+    if store.reranker is .Some(_) {
+        return
+    }
+    let .Some(path) = resolve_cached_model_path(store.models.rerank, store.cache_dir) else {
+        fail QmdError.Llama {
+            message: "reranker model '${store.models.rerank}' not found in ${store.cache_dir}",
+        }
+    }
+    ensure_llama_ready(mut store)?
+    let loaded = LlamaReranker.load(path, 4096, 999)?
+    let prev = std.mem.replace(mut store.reranker, .Some(move loaded))
+    match move prev {
+        .Some(old) => old.close(),
+        .None => (),
+    }
+}
+
+/// Lazily loads the configured query-expansion GGUF model from `store.cache_dir` (read-only).
+pub fn QmdStore.ensure_expander(mut store: QmdStore) needs { LlamaRaw, std.sys.Fs } fails { QmdError } {
+    if store.expander is .Some(_) {
+        return
+    }
+    let .Some(path) = resolve_cached_model_path(store.models.generate, store.cache_dir) else {
+        fail QmdError.Llama {
+            message: "expansion model '${store.models.generate}' not found in ${store.cache_dir}",
+        }
+    }
+    ensure_llama_ready(mut store)?
+    let loaded = LlamaExpander.load(path, 2048, 999)?
+    let prev = std.mem.replace(mut store.expander, .Some(move loaded))
+    match move prev {
+        .Some(old) => old.close(),
+        .None => (),
+    }
+}
+
+/// Embeds a search query using the store's lazily loaded embedding model.
+pub fn QmdStore.embed_query(mut store: QmdStore, query: str) -> Vec<f32> needs { LlamaRaw, std.sys.Fs } fails { QmdError } {
+    store.ensure_embedder()?
+    match store.embedder {
+        .Some(emb) => emb.embed_query(query, store.models.embed)?,
+        .None => fail QmdError.Llama { message: "embedder unavailable after load" },
+    }
+}
+
+/// Embeds a document chunk using the store's lazily loaded embedding model.
+pub fn QmdStore.embed_document(mut store: QmdStore, text: str, title: str) -> Vec<f32> needs { LlamaRaw, std.sys.Fs } fails { QmdError } {
+    store.ensure_embedder()?
+    match store.embedder {
+        .Some(emb) => emb.embed_document(text, title, store.models.embed)?,
+        .None => fail QmdError.Llama { message: "embedder unavailable after load" },
+    }
+}
+
+/// Counts tokens for `text` with the store's embedding model tokenizer.
+pub fn QmdStore.count_embed_tokens(mut store: QmdStore, text: str) -> u64 needs { LlamaRaw, std.sys.Fs } fails { QmdError } {
+    store.ensure_embedder()?
+    match store.embedder {
+        .Some(emb) => emb.count_tokens(text),
+        .None => 0,
+    }
+}
+
+/// Returns the embedding dimension of the store's loaded embedding model.
+pub fn QmdStore.embed_dims(mut store: QmdStore) -> u64 needs { LlamaRaw, std.sys.Fs } fails { QmdError } {
+    store.ensure_embedder()?
+    match store.embedder {
+        .Some(emb) => emb.dims(),
+        .None => 0,
+    }
+}
+
+/// Chunks `content` using the store's embedding model tokenizer (`chunkDocumentByTokensWithLlm`).
+pub fn QmdStore.chunk_by_tokens(mut store: QmdStore, content: str) -> Vec<TextChunk> needs { LlamaRaw, std.sys.Fs } fails { QmdError } {
+    store.ensure_embedder()?
+    match store.embedder {
+        .Some(emb) => chunk_document_by_tokens(emb, content, CHUNK_SIZE_TOKENS, CHUNK_OVERLAP_TOKENS, CHUNK_WINDOW_TOKENS),
+        .None => chunk_document_markdown(content, CHUNK_SIZE_CHARS, CHUNK_OVERLAP_CHARS, CHUNK_WINDOW_CHARS),
+    }
+}
+
+/// Preloads the embedding model if cached on disk (matches `service.ts` `warm()`).
+/// Returns `true` if the embedder was loaded.
+pub fn QmdStore.warm_embedder(mut store: QmdStore) -> bool needs { LlamaRaw, std.sys.Fs } {
+    if !embedding_model_on_disk(store.cache_dir) {
+        return false
+    }
+    let res = try {
+        let _ = store.embed_query("warm up")?
+        true
+    }
+    match res {
+        .Ok(v) => v,
+        .Err(_) => false,
+    }
+}
+
+// =============================================================================
+// LLM cache helpers (shared schema with @tobilu/qmd `llm_cache`)
+// =============================================================================
+
+@derive(std.Json)
+priv struct ExpandCacheKeyBody {
+    query: str
+    model: str
+}
+
+@derive(std.Json)
+priv struct ExpandCacheEntry {
+    r#type: str
+    query: str
+}
+
+@derive(std.Json)
+priv struct RerankCacheKeyBody {
+    query: str
+    model: str
+    chunk: str
+}
+
+priv fn get_cached_llm(db: QmdDb, key: str) -> Option<str> needs { SqliteRaw } {
+    let prep = try db.prepare("SELECT result FROM llm_cache WHERE hash = ? LIMIT 1")
+    match move prep {
+        .Err(_) => .None,
+        .Ok(stmt) => {
+            defer stmt.finalize()
+            if (try stmt.bind_str(1, key)).is_err() {
+                return .None
+            }
+            let step_res = try stmt.step()
+            match step_res {
+                .Ok(has_row) => {
+                    if has_row { .Some(stmt.col_text(0)) } else { .None }
+                }
+                .Err(_) => .None,
+            }
+        }
+    }
+}
+
+priv fn set_cached_llm(db: QmdDb, read_only: bool, key: str, result: str) needs { SqliteRaw, std.sys.Clock } {
+    if read_only {
+        return
+    }
+    let now = now_rfc3339()
+    let prep = try db.prepare("INSERT OR REPLACE INTO llm_cache (hash, result, created_at) VALUES (?, ?, ?)")
+    match move prep {
+        .Err(_) => (),
+        .Ok(stmt) => {
+            defer stmt.finalize()
+            let wr = try {
+                stmt.bind_str(1, key)?
+                stmt.bind_str(2, result)?
+                stmt.bind_str(3, now)?
+                stmt.step()?
+            }
+            let _wrote = wr.is_ok()
+        }
+    }
+}
+
+priv fn delete_cached_llm(db: QmdDb, read_only: bool, key: str) needs { SqliteRaw } {
+    if read_only {
+        return
+    }
+    let prep = try db.prepare("DELETE FROM llm_cache WHERE hash = ?")
+    match move prep {
+        .Err(_) => (),
+        .Ok(stmt) => {
+            defer stmt.finalize()
+            let dr = try {
+                stmt.bind_str(1, key)?
+                stmt.step()?
+            }
+            let _deleted = dr.is_ok()
+        }
+    }
+}
+
+/// Expands `query` into typed `lex:`/`vec:`/`hyde:` variants using `llm_cache` + `LlamaExpander`,
+/// matching `@tobilu/qmd` `store.expandQuery`.
+pub fn QmdStore.expand_query(mut store: QmdStore, query: str) -> Vec<ExpandedQuery> needs { SqliteRaw, LlamaRaw, std.sys.Fs, std.sys.Clock } {
+    let key_json = std.json.encode(ExpandCacheKeyBody {
+        query: query.clone(),
+        model: store.models.generate.clone(),
+    })
+    let cache_key = llm_cache_key("expandQuery", key_json)
+
+    if get_cached_llm(store.db, cache_key) is .Some(cached_json) {
+        let decoded = try std.json.decode<Vec<ExpandCacheEntry>>(cached_json)
+        if decoded is .Ok(entries) {
+            let out: Vec<ExpandedQuery> = []
+            for idx in 0u64..entries.len() {
+                let e = entries[idx]
+                if e.r#type == "lex" || e.r#type == "vec" || e.r#type == "hyde" {
+                    out.push(ExpandedQuery {
+                        kind: e.r#type.clone(),
+                        query: e.query.clone(),
+                        line: idx + 1,
+                    })
+                }
+            }
+            return unique_expansions(out.view_of())
+        }
+    }
+
+    // Match @tobilu/qmd 2.9.0 `store.js:expandQuery`:
+    // - On expander error (e.g. missing GGUF), return `[]` without caching a fallback entry.
+    // - Filter out entries that duplicate the original query text (`e.query != query`) before caching.
+    let gen_res = try {
+        store.ensure_expander()?
+        let raw = match store.expander {
+            .Some(ex) => ex.expand_raw(query, 600, 42)?,
+            .None => fail QmdError.Llama { message: "expander unavailable after load" },
+        }
+        parse_expansion_lines(query, raw, true)
+    }
+    let raw_expanded = match move gen_res {
+        .Ok(items) => items,
+        .Err(_) => return [],
+    }
+
+    let filtered: Vec<ExpandedQuery> = []
+    for e in raw_expanded {
+        if e.query != query {
+            filtered.push(ExpandedQuery {
+                kind: e.kind.clone(),
+                query: e.query.clone(),
+                line: e.line,
+            })
+        }
+    }
+    let expanded = unique_expansions(filtered.view_of())
+
+    if !expanded.is_empty() {
+        let to_store: Vec<ExpandCacheEntry> = []
+        for e in expanded {
+            to_store.push(ExpandCacheEntry {
+                r#type: e.kind.clone(),
+                query: e.query.clone(),
+            })
+        }
+        set_cached_llm(store.db, store.read_only, cache_key, std.json.encode(to_store))
+    }
+    expanded
+}
+
+/// Scores `(query, chunk)` via `llm_cache` + `LlamaReranker`, matching `@tobilu/qmd` `store.rerank`.
+pub fn QmdStore.rerank_chunk(
+    mut store: QmdStore,
+    query: str,
+    chunk: str,
+    intent: Option<str>,
+) -> f64 needs { SqliteRaw, LlamaRaw, std.sys.Fs, std.sys.Clock } fails { QmdError } {
+    let rerank_query = match intent {
+        .Some(ref_i) => "$ref_i\n\n$query",
+        .None => query.clone(),
+    }
+    let key_json = std.json.encode(RerankCacheKeyBody {
+        query: rerank_query.clone(),
+        model: store.models.rerank.clone(),
+        chunk: chunk.clone(),
+    })
+    let cache_key = llm_cache_key("rerank", key_json)
+
+    if get_cached_llm(store.db, cache_key) is .Some(cached_str) {
+        if (try std.num.parse_f64(cached_str)).ok() is .Some(val) {
+            return val
+        }
+    }
+
+    store.ensure_reranker()?
+    let score = match store.reranker {
+        .Some(rr) => rr.score(rerank_query, chunk)?,
+        .None => fail QmdError.Llama { message: "reranker unavailable after load" },
+    }
+    set_cached_llm(store.db, store.read_only, cache_key, std.text.show(score))
+    score
+}
+
+// =============================================================================
+// Full candidate retrieval, RRF fusion, chunk selection, and rerank blending
+// =============================================================================
+
+priv struct RichCandidate {
+    path: str
+    filepath: str
+    title: str
+    body: str
+    score: f64
+}
+
+priv fn fetch_lex_candidates(
+    db: QmdDb,
+    collection: str,
+    query: str,
+    limit: u64,
+) -> Vec<RichCandidate> needs { SqliteRaw } fails { QmdError } {
+    let .Some(fts_query) = build_fts5_query(query) else {
+        return []
+    }
+    let sql = """
+WITH fts_matches AS MATERIALIZED (
+  SELECT rowid, bm25(documents_fts, 1.5, 4.0, 1.0) AS bm25_score
+  FROM documents_fts
+  WHERE documents_fts MATCH ?
+)
+SELECT
+  d.path AS path,
+  'qmd://' || d.collection || '/' || d.path AS filepath,
+  d.title AS title,
+  CASE WHEN length(CAST(content.doc AS BLOB)) <= 262144 THEN content.doc ELSE substr(content.doc, 1, 262144) END AS body,
+  fm.bm25_score AS bm25_score
+FROM fts_matches fm
+JOIN documents d ON d.id = fm.rowid
+JOIN content ON content.hash = d.hash
+WHERE d.active = 1 AND d.collection = ?
+ORDER BY fm.bm25_score ASC, filepath ASC
+LIMIT ?
+"""
+    let stmt = db.prepare(sql)?
+    defer stmt.finalize()
+    stmt.bind_str(1, fts_query)?
+    stmt.bind_str(2, collection)?
+    stmt.bind_i64(3, limit.to_i64())?
+
+    let out: Vec<RichCandidate> = []
+    while stmt.step()? {
+        out.push(RichCandidate {
+            path: stmt.col_text(0),
+            filepath: stmt.col_text(1),
+            title: stmt.col_text(2),
+            body: stmt.col_text(3),
+            score: bm25_to_score(stmt.col_f64(4)),
+        })
+    }
+    out
+}
+
+priv fn has_partitioned_vec_table(db: QmdDb) -> bool needs { SqliteRaw } {
+    if !db.has_vec() {
+        return false
+    }
+    let prep = try db.prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vectors_by_collection' LIMIT 1"
+    )
+    match move prep {
+        .Err(_) => false,
+        .Ok(stmt) => {
+            defer stmt.finalize()
+            let step_res = try stmt.step()
+            match step_res {
+                .Ok(v) => v,
+                .Err(_) => false,
+            }
+        }
+    }
+}
+
+priv fn fetch_vec_candidates(
+    db: QmdDb,
+    collection: str,
+    query_vec: [f32],
+    limit: u64,
+) -> Vec<RichCandidate> needs { SqliteRaw } fails { QmdError } {
+    if !has_partitioned_vec_table(db) {
+        return []
+    }
+    let vec_hits = search_vec_by_embedding(db, collection, "", query_vec, limit)?
+    if vec_hits.is_empty() {
+        return []
+    }
+    let body_stmt = db.prepare(
+        """
+SELECT
+  CASE WHEN length(CAST(c.doc AS BLOB)) <= 262144 THEN c.doc ELSE substr(c.doc, 1, 262144) END AS doc
+FROM documents d
+JOIN content c ON c.hash = d.hash
+WHERE d.collection = ? AND d.path = ? AND d.active = 1
+LIMIT 1
+"""
+    )?
+    defer body_stmt.finalize()
+
+    let out: Vec<RichCandidate> = []
+    for h in vec_hits {
+        body_stmt.reset()?
+        body_stmt.bind_str(1, collection)?
+        body_stmt.bind_str(2, h.path)?
+        let body = if body_stmt.step()? { body_stmt.col_text(0) } else { "" }
+        out.push(RichCandidate {
+            path: h.path.clone(),
+            filepath: "qmd://$collection/${h.path}",
+            title: h.title.clone(),
+            body,
+            score: h.raw_score,
+        })
+    }
+    out
+}
+
+priv struct BestChunkPick {
+    text: str
+    pos: u64
+}
+
+priv fn pick_best_chunk(body: str, primary_query: str, intent: Option<str>) -> BestChunkPick {
+    let chunks = chunk_document_markdown(body, CHUNK_SIZE_CHARS, CHUNK_OVERLAP_CHARS, CHUNK_WINDOW_CHARS)
+    if chunks.is_empty() {
+        return BestChunkPick { text: body.clone(), pos: 0 }
+    }
+    let q_lower = to_ascii_lower(primary_query)
+    let q_words = q_lower.split(" ")
+    let query_terms: Vec<str> = []
+    for w in q_words {
+        let t = w.trim()
+        if t.len() > 2 {
+            query_terms.push(move t)
+        }
+    }
+    let intent_terms: Vec<str> = match intent {
+        .Some(i_str) => extract_intent_terms(i_str),
+        .None => [],
+    }
+
+    let best_idx: u64 = 0
+    let best_score: f64 = -1.0
+    for i in 0u64..chunks.len() {
+        let cl = to_ascii_lower(chunks[i].text)
+        let sc: f64 = 0.0
+        for qt in query_terms {
+            if cl.contains(qt) {
+                sc += 1.0
+            }
+        }
+        for it in intent_terms {
+            if cl.contains(it) {
+                sc += INTENT_WEIGHT_CHUNK
+            }
+        }
+        if sc > best_score {
+            best_score = sc
+            best_idx = i
+        }
+    }
+    BestChunkPick {
+        text: chunks[best_idx].text.clone(),
+        pos: chunks[best_idx].pos,
+    }
+}
+
+priv fn rrf_position_weight(rrf_rank: u64) -> f64 {
+    if rrf_rank <= 3 {
+        0.75
+    } else if rrf_rank <= 10 {
+        0.60
+    } else {
+        0.40
+    }
+}
+
+priv struct BlendedResult {
+    path: str
+    title: str
+    body: str
+    best_chunk_pos: u64
+    score: f64
+}
+
+priv fn fuse_and_finalize(
+    mut store: QmdStore,
+    lists: [Vec<RichCandidate>],
+    weights: [f64],
+    primary_query: str,
+    snippet_query: str,
+    intent: Option<str>,
+    rerank_enabled: bool,
+    limit: u64,
+) -> Vec<SearchHit> needs { SqliteRaw, LlamaRaw, std.sys.Fs, std.sys.Clock } fails { QmdError } {
+    if lists.is_empty() || limit == 0 {
+        return []
+    }
+
+    // Build RRF input lists + lookup map from filepath -> RichCandidate metadata.
+    let meta_by_file: Map<str, u64> = Map.new()
+    let metas: Vec<RichCandidate> = []
+    let rrf_lists: Vec<Vec<RrfItem>> = []
+
+    for list in lists {
+        let items: Vec<RrfItem> = Vec.with_capacity(list.len())
+        for cand in list {
+            if !meta_by_file.contains(cand.filepath) {
+                let idx = metas.len()
+                meta_by_file.insert(cand.filepath.clone(), idx)
+                metas.push(RichCandidate {
+                    path: cand.path.clone(),
+                    filepath: cand.filepath.clone(),
+                    title: cand.title.clone(),
+                    body: cand.body.clone(),
+                    score: cand.score,
+                })
+            }
+            items.push(RrfItem {
+                file: cand.filepath.clone(),
+                title: cand.title.clone(),
+                score: cand.score,
+            })
+        }
+        rrf_lists.push(move items)
+    }
+
+    let fused = rrf_fuse(rrf_lists.view_of(), weights, 60.0)
+    let cand_count = if fused.len() < RERANK_CANDIDATE_LIMIT { fused.len() } else { RERANK_CANDIDATE_LIMIT }
+    if cand_count == 0 {
+        return []
+    }
+
+    let blended: Vec<BlendedResult> = Vec.with_capacity(cand_count)
+    for i in 0u64..cand_count {
+        let f = fused[i]
+        let .Some(m_idx) = meta_by_file.get_cloned(f.file) else {
+            continue
+        }
+        let m = metas[m_idx]
+        let pick = pick_best_chunk(m.body, primary_query, intent)
+        let rrf_rank = i + 1
+        let rrf_pos_score = 1.0 / rrf_rank.to_f64()
+
+        let final_score = if !rerank_enabled {
+            rrf_pos_score
+        } else {
+            let rr_score = store.rerank_chunk(primary_query, pick.text, intent)?
+            let w = rrf_position_weight(rrf_rank)
+            w * rrf_pos_score + (1.0 - w) * rr_score
+        }
+        blended.push(BlendedResult {
+            path: m.path.clone(),
+            title: m.title.clone(),
+            body: m.body.clone(),
+            best_chunk_pos: pick.pos,
+            score: final_score,
+        })
+    }
+
+    blended.sort_by({ a, b =>
+        if a.score > b.score {
+            std.Ordering.Less
+        } else if a.score < b.score {
+            std.Ordering.Greater
+        } else if a.path < b.path {
+            std.Ordering.Less
+        } else if a.path > b.path {
+            std.Ordering.Greater
+        } else {
+            std.Ordering.Equal
+        }
+    })
+
+    let seen: Set<str> = Set.new()
+    let hits: Vec<SearchHit> = []
+    for item in blended {
+        if hits.len() >= limit {
+            break
+        }
+        if !seen.insert(item.path.clone()) {
+            continue
+        }
+        let sn = extract_snippet_with_intent(
+            item.body,
+            snippet_query,
+            300,
+            .Some(item.best_chunk_pos),
+            intent,
+        )
+        hits.push(SearchHit {
+            path: item.path.clone(),
+            title: item.title.clone(),
+            score: round2(item.score),
+            raw_score: item.score,
+            line: sn.line,
+            chunk_pos: item.best_chunk_pos.to_i64(),
+            snippet: sn.snippet,
+        })
+    }
+    hits
+}
+
+priv fn run_structured_search(
+    mut store: QmdStore,
+    sq: StructuredQuery,
+    opts: SearchOptions,
+) -> Vec<SearchHit> needs { SqliteRaw, LlamaRaw, std.sys.Fs, std.sys.Clock } fails { QmdError } {
+    for q in sq.queries {
+        if q.kind == "lex" {
+            if validate_lex_query(q.query) is .Some(err) {
+                fail QmdError.InvalidInput { message: "Line ${q.line} (lex): $err" }
+            }
+        } else if validate_semantic_query(q.query) is .Some(err) {
+            fail QmdError.InvalidInput { message: "Line ${q.line} (${q.kind}): $err" }
+        }
+    }
+
+    let lists: Vec<Vec<RichCandidate>> = []
+    let snippet_parts: Vec<str> = []
+    let primary_lex = ""
+    let primary_vec = ""
+    let primary_any = ""
+
+    for q in sq.queries {
+        snippet_parts.push(q.query.clone())
+        if primary_any.is_empty() {
+            primary_any = q.query.clone()
+        }
+        if q.kind == "lex" {
+            if primary_lex.is_empty() {
+                primary_lex = q.query.clone()
+            }
+            let cands = fetch_lex_candidates(store.db, opts.collection, q.query, 20)?
+            if !cands.is_empty() {
+                lists.push(move cands)
+            }
+        } else if q.kind == "vec" && primary_vec.is_empty() {
+            primary_vec = q.query.clone()
+        }
+    }
+
+    let has_vecs = has_partitioned_vec_table(store.db)
+    if has_vecs {
+        for q in sq.queries {
+            if q.kind == "vec" || q.kind == "hyde" {
+                let qvec = store.embed_query(q.query)?
+                let cands = fetch_vec_candidates(store.db, opts.collection, qvec.view_of(), 20)?
+                if !cands.is_empty() {
+                    lists.push(move cands)
+                }
+            }
+        }
+    }
+
+    if lists.is_empty() {
+        return []
+    }
+
+    // First ranked list gets 2x weight, rest get 1x (matching @tobilu/qmd structuredSearch).
+    let weights: Vec<f64> = Vec.with_capacity(lists.len())
+    for i in 0u64..lists.len() {
+        weights.push(if i == 0 { 2.0 } else { 1.0 })
+    }
+
+    let primary_query = if !primary_lex.is_empty() {
+        primary_lex
+    } else if !primary_vec.is_empty() {
+        primary_vec
+    } else {
+        primary_any
+    }
+    let snippet_query = std.text.join(snippet_parts, " ")
+    fuse_and_finalize(
+        mut store,
+        lists.view_of(),
+        weights.view_of(),
+        primary_query,
+        snippet_query,
+        sq.intent,
+        opts.rerank,
+        opts.limit,
+    )?
+}
+
+priv fn run_hybrid_search(
+    mut store: QmdStore,
+    query: str,
+    opts: SearchOptions,
+) -> Vec<SearchHit> needs { SqliteRaw, LlamaRaw, std.sys.Fs, std.sys.Clock } fails { QmdError } {
+    let has_vecs = has_partitioned_vec_table(store.db)
+    let initial_fts = fetch_lex_candidates(store.db, opts.collection, query, 20)?
+    let top_score: f64 = if initial_fts.len() >= 1 { initial_fts[0].score } else { 0.0 }
+    let second_score: f64 = if initial_fts.len() >= 2 { initial_fts[1].score } else { 0.0 }
+    let strong_signal = !initial_fts.is_empty()
+        && top_score >= STRONG_SIGNAL_MIN_SCORE
+        && (top_score - second_score) >= STRONG_SIGNAL_MIN_GAP
+
+    let expanded: Vec<ExpandedQuery> = if strong_signal {
+        []
+    } else {
+        store.expand_query(query)
+    }
+
+    let lists: Vec<Vec<RichCandidate>> = []
+    let weights: Vec<f64> = []
+    let expansion_contributed = false
+
+    if !initial_fts.is_empty() {
+        lists.push(move initial_fts)
+        weights.push(2.0)
+    }
+
+    for q in expanded {
+        if q.kind == "lex" {
+            let cands = fetch_lex_candidates(store.db, opts.collection, q.query, 20)?
+            if !cands.is_empty() {
+                expansion_contributed = true
+                lists.push(move cands)
+                weights.push(1.0)
+            }
+        }
+    }
+
+    if has_vecs {
+        let orig_vec = store.embed_query(query)?
+        let orig_cands = fetch_vec_candidates(store.db, opts.collection, orig_vec.view_of(), 20)?
+        if !orig_cands.is_empty() {
+            lists.push(move orig_cands)
+            weights.push(2.0)
+        }
+        for q in expanded {
+            if q.kind == "vec" || q.kind == "hyde" {
+                let qvec = store.embed_query(q.query)?
+                let cands = fetch_vec_candidates(store.db, opts.collection, qvec.view_of(), 20)?
+                if !cands.is_empty() {
+                    expansion_contributed = true
+                    lists.push(move cands)
+                    weights.push(1.0)
+                }
+            }
+        }
+    }
+
+    // Invalidate a cached expansion if none of its runnable sub-queries matched anything.
+    if !expanded.is_empty() && !expansion_contributed {
+        let has_runnable = for q in expanded {
+            if q.kind == "lex" || has_vecs {
+                break true
+            }
+        } else {
+            false
+        }
+        if has_runnable {
+            let key_json = std.json.encode(ExpandCacheKeyBody {
+                query: query.clone(),
+                model: store.models.generate.clone(),
+            })
+            delete_cached_llm(store.db, store.read_only, llm_cache_key("expandQuery", key_json))
+        }
+    }
+
+    fuse_and_finalize(
+        mut store,
+        lists.view_of(),
+        weights.view_of(),
+        query,
+        query,
+        .None,
+        opts.rerank,
+        opts.limit,
+    )?
+}
+
+/// Runs full qmd search (`keyword`, `semantic`, `hybrid`, or structured `lex:`/`vec:`/`hyde:`/`intent:`),
+/// matching `cli/src/qmd.ts` `search(store, query, options)`.
+pub fn QmdStore.search(
+    mut store: QmdStore,
+    query: str,
+    opts: SearchOptions,
+) -> Vec<SearchHit> needs { SqliteRaw, LlamaRaw, std.sys.Fs, std.sys.Clock } fails { QmdError } {
+    if !has_collection(store.db, opts.collection)? {
+        fail QmdError.CollectionMissing { name: opts.collection.clone() }
+    }
+    if parse_structured_query(query)? is .Some(sq) {
+        return run_structured_search(mut store, sq, opts)?
+    }
+    match opts.mode {
+        .Keyword => search_lex(store.db, opts.collection, query, opts.limit)?,
+        .Semantic => {
+            if !has_partitioned_vec_table(store.db) {
+                return []
+            }
+            let qvec = store.embed_query(query)?
+            search_vec_by_embedding(store.db, opts.collection, query, qvec.view_of(), opts.limit)?
+        }
+        .Hybrid => run_hybrid_search(mut store, query, opts)?,
+    }
+}

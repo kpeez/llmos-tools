@@ -1160,13 +1160,15 @@ fn host_hermes_profiles() -> Vec<HermesProfileStatus> needs { std.sys.Env, std.s
     out
 }
 
-/// Live `DoctorHost` layer reading host env, filesystem, subprocesses, agent installs,
-/// heartbeats, and Hermes profiles. qmd/service/MCP probes plug in during PR-6 integration.
+/// Live `DoctorHost` layer reading host env, filesystem, qmd SQLite, service socket, and MCP probe.
 pub layer LiveDoctorHost: DoctorHost needs {
     std.sys.Env,
     std.sys.Fs,
     std.sys.Process,
     std.sys.Clock,
+    std.os.Libc,
+    llmos_qmd.SqliteRaw,
+    llmos_service.SvcSys,
 } {
     fn os_name() -> str {
         std.sys.Env.var("LLMOS_DOCTOR_OS") ?? "Darwin"
@@ -1205,22 +1207,105 @@ pub layer LiveDoctorHost: DoctorHost needs {
             std.Overflow { .. } => 30
         }
     }
-    fn check_qmd(_root: str, _sentinel: Option<str>) -> QmdCheck {
-        let db = std.sys.Env.var("INDEX_PATH") ?? ""
-        if db.is_empty() || !host_is_file(db) {
-            return .MissingIndex { db_path: db }
+    fn check_qmd(root: str, sentinel: Option<str>) -> QmdCheck {
+        let env = host_env_map()
+        let loc = llmos_qmd.qmd_location(env)
+        if loc.db_path.is_empty() || !host_is_file(loc.db_path) {
+            return .MissingIndex { db_path: loc.db_path }
         }
-        .Error { message: "qmd SQLite probe pending PR-6 integration" }
+        let open_r = try llmos_qmd.QmdDb.open(loc.db_path, llmos_qmd.OpenMode.ReadOnly)
+        let db = match move open_r {
+            .Ok(d) => move d
+            .Err(_) => return .Error { message: "could not open ${loc.db_path}" }
+        }
+        defer db.close()
+        let col_stmt_r = try db.prepare("SELECT path FROM store_collections WHERE name = 'llmos' LIMIT 1")
+        let col_path_opt: Option<str> = match move col_stmt_r {
+            .Ok(stmt) => {
+                defer stmt.finalize()
+                if (try stmt.step()).ok() ?? false {
+                    .Some(stmt.col_text(0))
+                } else {
+                    .None
+                }
+            }
+            .Err(_) => return .Error { message: "failed reading store_collections" }
+        }
+        let .Some(col_path) = col_path_opt else {
+            return .MissingCollection
+        }
+        let real_root = std.sys.Fs.resolve(root) catch { std.sys.IoError { .. } => root.clone() }
+        let real_col = std.sys.Fs.resolve(col_path) catch { std.sys.IoError { .. } => col_path.clone() }
+        if real_col != real_root {
+            return .WrongPath { actual: col_path }
+        }
+        let doc_stmt_r = try db.prepare(
+            "SELECT c.doc FROM documents d JOIN content c ON c.hash = d.hash WHERE d.collection = 'llmos' AND d.path = 'llmOS.md' AND d.active = 1 LIMIT 1",
+        )
+        let indexed = false
+        let retrieved = false
+        match move doc_stmt_r {
+            .Ok(dstmt) => {
+                defer dstmt.finalize()
+                if (try dstmt.step()).ok() ?? false {
+                    indexed = true
+                    let doc_text = dstmt.col_text(0)
+                    retrieved = match sentinel {
+                        .Some(s) => doc_text == s
+                        .None => false
+                    }
+                }
+            }
+            .Err(_) => ()
+        }
+        .Ok { path: col_path, indexed, retrieved }
     }
     fn check_service() -> ServiceCheck {
-        if (std.sys.Env.var("LLMOS_SERVICE") ?? "") == "off" {
+        let env = host_env_map()
+        if llmos_service.service_disabled(env) {
             return .Disabled
         }
-        let state = env_non_empty("XDG_STATE_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? "", ".local/state")
-        .NotRunning { socket: std.path.join(state, "llmos/service.sock") }
+        let socket = llmos_service.service_paths(env).socket
+        match llmos_service.service_status(env) {
+            .None => .NotRunning { socket }
+            .Some(st) => {
+                let loaded: Vec<str> = []
+                if st.models.embed { loaded.push("embed") }
+                if st.models.rerank { loaded.push("rerank") }
+                if st.models.generate { loaded.push("generate") }
+                .Running {
+                    pid: st.pid.to_u64()
+                    socket
+                    models_loaded: loaded
+                }
+            }
+        }
     }
-    fn check_mcp(_timeout_secs: u64) -> McpCheckResult {
-        McpCheckResult { ok: false, detail: "mcp probe pending PR-6 integration" }
+    fn check_mcp(timeout_secs: u64) -> McpCheckResult {
+        let exe = llmos_service.current_exe_path()
+        if exe.is_empty() {
+            return McpCheckResult { ok: false, detail: "cannot locate llmos binary for MCP probe" }
+        }
+        let cmd = std.sys.Command {
+            program: exe.clone()
+            args: ["mcp"]
+            cwd: ""
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: timeout_secs * 1_000_000_000
+        }
+        let child = std.sys.spawn_stdin(cmd) catch {
+            std.sys.IoError { .. } => return McpCheckResult { ok: false, detail: "failed to spawn $exe mcp" }
+        }
+        let reqs = "${llmos_mcp.build_doctor_initialize_request(1)}\n${llmos_mcp.build_doctor_initialized_notification()}\n${llmos_mcp.build_doctor_tools_list_request(2)}\n"
+        let _wrote = (try child.write_all(std.bytes.of_str(reqs).view_of())).is_ok()
+        child.close_stdin()
+        let out = child.close() catch {
+            std.sys.IoError { .. } => return McpCheckResult { ok: false, detail: "MCP server probe failed" }
+        }
+        let raw_lines = out.stdout.split("\n")
+        let res = llmos_mcp.evaluate_doctor_output(exe, raw_lines.view_of(), out.stderr)
+        McpCheckResult { ok: res.ok, detail: res.detail }
     }
     fn agent_install(agent_key: str) -> AgentInstall {
         host_agent_install(agent_key)

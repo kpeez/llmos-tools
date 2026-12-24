@@ -1,0 +1,322 @@
+namespace llmos_service
+
+priv fn make_service_test_env(dir: std.r#test.TempDir) -> Map<str, str> needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let state = dir.join("st")?
+    let cache = dir.join("ca")?
+    let cfg = dir.join("cf")?
+    let idx = dir.join("index.sqlite")?
+    std.sys.Fs.make_dir_all(state)?
+    std.sys.Fs.make_dir_all(cache)?
+    std.sys.Fs.make_dir_all(cfg)?
+    let env: Map<str, str> = Map.new()
+    env.insert("HOME", std.sys.Env.var("HOME") ?? "/")
+    env.insert("XDG_STATE_HOME", move state)
+    env.insert("XDG_CACHE_HOME", move cache)
+    env.insert("QMD_CONFIG_DIR", move cfg)
+    env.insert("INDEX_PATH", move idx)
+    env.insert("LLMOS_SERVICE", "on")
+    env.insert("LLMOS_SERVICE_IDLE_MS", "60000")
+    env
+}
+
+test "paths, disabled flag, idle limit, and strict protocol validator match cli/src/service.ts" {
+    let env: Map<str, str> = Map.new()
+    env.insert("HOME", "/Users/tester")
+    assert state_dir(env) == "/Users/tester/.local/state/llmos"
+    assert !service_disabled(env)
+    assert idle_limit_ms(env) == DEFAULT_IDLE_MS
+
+    env.insert("XDG_STATE_HOME", "/tmp/custom-state")
+    env.insert("LLMOS_SERVICE", "off")
+    env.insert("LLMOS_SERVICE_IDLE_MS", "45000")
+    assert state_dir(env) == "/tmp/custom-state/llmos"
+    assert service_paths(env).socket == "/tmp/custom-state/llmos/service.sock"
+    assert service_disabled(env)
+    assert idle_limit_ms(env) == 45000
+
+    let r_status = parse_request_line("{\"id\":1,\"method\":\"status\"}")?
+    assert r_status is .Status { .. }
+    let r_search = parse_request_line("{\"id\":7,\"method\":\"search\",\"params\":{\"query\":\"zebrafish\",\"collection\":\"llmos\",\"limit\":5,\"mode\":\"keyword\"}}")?
+    assert r_search is .Search { .. }
+    let r_struct = parse_request_line("{\"id\":8,\"method\":\"search\",\"params\":{\"query\":\"lex: zebrafish\",\"collection\":\"llmos\",\"limit\":5,\"mode\":\"keyword\",\"rerank\":false}}")?
+    assert r_struct is .Search { .. }
+    let r_embed = parse_request_line("{\"id\":\"abc\",\"method\":\"embed\",\"params\":{\"collection\":\"llmos\",\"update\":true}}")?
+    assert r_embed is .Embed { .. }
+    let r_unk = parse_request_line("{\"id\":1,\"method\":\"read\",\"params\":{\"note\":\"x\"}}")?
+    assert r_unk is .Unknown { .. }
+
+    let bad_lines: [str; 10] = [
+        "not json",
+        "{\"params\":{}}",
+        "{\"id\":7,\"method\":\"search\",\"params\":{\"query\":\"zebrafish\",\"collection\":\"xbrain\",\"limit\":5,\"mode\":\"keyword\"}}",
+        "{\"id\":7,\"method\":\"search\",\"params\":{\"query\":\"zebrafish\",\"collection\":\"llmos\",\"limit\":5,\"mode\":\"keyword\",\"path\":\"/etc/passwd\"}}",
+        "{\"id\":7,\"method\":\"search\",\"params\":{\"query\":\"zebrafish\",\"collection\":\"llmos\",\"limit\":0,\"mode\":\"keyword\"}}",
+        "{\"id\":7,\"method\":\"search\",\"params\":{\"query\":\"zebrafish\",\"collection\":\"llmos\",\"limit\":201,\"mode\":\"keyword\"}}",
+        "{\"id\":7,\"method\":\"search\",\"params\":{\"query\":\"zebrafish\",\"collection\":\"llmos\",\"limit\":5,\"mode\":\"deep\"}}",
+        "{\"id\":7,\"method\":\"search\",\"params\":{\"query\":\"plain\\nmultiline\",\"collection\":\"llmos\",\"limit\":5,\"mode\":\"keyword\"}}",
+        "{\"id\":7,\"method\":\"embed\",\"params\":{\"collection\":\"xbrain\"}}",
+        "{\"id\":7,\"method\":\"status\",\"extra\":true}",
+    ]
+    for bl in bad_lines {
+        let res = try parse_request_line(bl)
+        match res {
+            .Err(f) => assert f.code == "bad_request",
+            .Ok(_) => assert false,
+        }
+    }
+
+    let huge = std.bytes.Bytes.with_capacity(20000)
+    huge.push_str("{\"id\":2,\"method\":\"search\",\"params\":{\"query\":\"")
+    for _ in 0u64..17000 {
+        huge.push_byte('x')
+    }
+    huge.push_str("\"}}")
+    let huge_res = try parse_request_line(std.text.from_utf8_lossy(huge.view_of()))
+    assert huge_res.is_err()
+}
+
+test "StartLock refuses symlink lock path (O_NOFOLLOW)" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("llmos_sym_")?
+        defer std.r#test.TempDir.close(move dir)?
+        let target = dir.join("real.txt")?
+        let link = dir.join("service.lock")?
+        std.sys.write_text(target, "target")?
+        std.sys.Fs.symlink(target, link)?
+
+        let res = try StartLock.try_acquire(link)
+        match move res {
+            .Err(LockError.Refused { .. }) => assert true,
+            .Err(_) => assert false,
+            .Ok(.Some(l)) => {
+                l.release()
+                assert false
+            }
+            .Ok(.None) => assert false,
+        }
+    }
+}
+
+test "bind_service_socket sets 0700/0600 perms, rejects duplicate live bind, and replaces stale socket" {
+    provide { std.sys.Host, std.os.Libc, SvcSys } {
+        // Use `/tmp` so Unix socket path fits macOS `sockaddr_un` (MAX_SOCKET_PATH = 100).
+        let dir = std.r#test.TempDir.new_in("/tmp", "lb-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let env = make_service_test_env(dir)?
+        let paths = service_paths(env)
+        assert paths.socket.len() <= MAX_SOCKET_PATH
+
+        {
+            let bound = bind_service_socket(paths, 20)?
+            defer bound.close()
+            let dir_st = std.sys.Fs.stat(paths.dir)?
+            let sock_st = std.sys.Fs.stat(paths.socket)?
+            assert (dir_st.mode & 511u16) == 448u16 // 0o700
+            assert (sock_st.mode & 511u16) == 384u16 // 0o600
+            assert socket_live(paths.socket)
+
+            let dup = try bind_service_socket(paths, 20)
+            match move dup {
+                .Err(ServiceError.InUse { .. }) => assert true,
+                .Err(_) => assert false,
+                .Ok(b2) => {
+                    b2.close()
+                    assert false
+                }
+            }
+        }
+        assert !std.sys.Fs.exists(paths.socket)?
+
+        // Stale socket file left on disk with no listener is replaced cleanly under StartLock.
+        let stale_fd = std.os.unix_listen(paths.socket, 4)?
+        let closed = try std.os.close(move stale_fd)
+        assert closed.is_ok()
+        assert std.sys.Fs.exists(paths.socket)?
+        assert !socket_live(paths.socket)
+
+        {
+            let bound2 = bind_service_socket(paths, 20)?
+            defer bound2.close()
+            assert socket_live(paths.socket)
+        }
+        assert !std.sys.Fs.exists(paths.socket)?
+    }
+}
+
+priv struct MockBackendState {
+    busy_left: std.sync.Atomic<u64>
+    updates: std.sync.Atomic<u64>
+    embeds_done: std.sync.Atomic<u64>
+    fail_missing: std.sync.Atomic<u64>
+}
+
+priv layer MockBackend(state: MockBackendState): ServiceBackend {
+    fn search(
+        collection: str,
+        query: str,
+        _limit: u64,
+        _mode: llmos_qmd.SearchMode,
+        _rerank: bool,
+    ) -> Vec<llmos_qmd.SearchHit> fails { ServiceError } {
+        if state.fail_missing.load(std.sync.Ordering.SeqCst) != 0 {
+            fail ServiceError.Refused {
+                code: "collection_missing",
+                message: "qmd collection '$collection' not found",
+            }
+        }
+        [llmos_qmd.SearchHit {
+            path: "notes/alpha.md",
+            title: query.clone(),
+            score: 0.95,
+            raw_score: 0.95,
+            line: 1,
+            chunk_pos: -1,
+            snippet: "match",
+        }]
+    }
+    fn update(_collection: str) fails { ServiceError } {
+        let _prev = state.updates.fetch_add(1, std.sync.Ordering.SeqCst)
+    }
+    fn embed_step(_collection: str) -> EmbedAttempt fails { ServiceError } {
+        let rem = state.busy_left.load(std.sync.Ordering.SeqCst)
+        if rem > 0 {
+            let _prev = state.busy_left.fetch_sub(1, std.sync.Ordering.SeqCst)
+            return EmbedAttempt.Busy
+        }
+        let _prev = state.embeds_done.fetch_add(1, std.sync.Ordering.SeqCst)
+        EmbedAttempt.Done
+    }
+    fn loaded_models() -> llmos_qmd.LoadedModels {
+        llmos_qmd.LoadedModels { embed: true, rerank: false, generate: false }
+    }
+    fn warm() {}
+}
+
+priv fn run_mock_dispatch_checks(
+    mock: MockBackendState,
+    idx: str,
+    mut st: ServiceState,
+) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    provide { MockBackend(mock) } {
+        // 1. Missing index file -> no_index error on search & embed, status still succeeds.
+        let r_no_idx = dispatch_request(
+            mut st,
+            "{\"id\":1,\"method\":\"search\",\"params\":{\"query\":\"zebrafish\",\"collection\":\"llmos\",\"limit\":5,\"mode\":\"keyword\"}}",
+        )
+        match parse_reply_line(r_no_idx) {
+            .Error { code, .. } => assert code == "no_index",
+            .Ok { .. } => assert false,
+            .Down => assert false,
+            .Failed { .. } => assert false,
+        }
+
+        // Create index file on disk.
+        std.sys.write_text(idx, "placeholder")?
+
+        // 2. index_mismatch rejected before touching backend.
+        let r_mis = dispatch_request(
+            mut st,
+            "{\"id\":2,\"method\":\"status\",\"params\":{\"index\":\"/other/index.sqlite\"}}",
+        )
+        match parse_reply_line(r_mis) {
+            .Error { code, .. } => assert code == "index_mismatch",
+            .Ok { .. } => assert false,
+            .Down => assert false,
+            .Failed { .. } => assert false,
+        }
+
+        // 3. collection_missing propagated cleanly as error code.
+        mock.fail_missing.store(1, std.sync.Ordering.SeqCst)
+        let r_cm = dispatch_request(
+            mut st,
+            "{\"id\":3,\"method\":\"search\",\"params\":{\"query\":\"zebrafish\",\"collection\":\"llmos\",\"limit\":5,\"mode\":\"keyword\"}}",
+        )
+        match parse_reply_line(r_cm) {
+            .Error { code, .. } => assert code == "collection_missing",
+            .Ok { .. } => assert false,
+            .Down => assert false,
+            .Failed { .. } => assert false,
+        }
+        mock.fail_missing.store(0, std.sync.Ordering.SeqCst)
+
+        // 4. embed with update: true queues job; service_busy stays true across 2 Busy retries,
+        //    update runs ONCE before first embed, and 3rd attempt finishes cleanly!
+        let r_emb = dispatch_request(
+            mut st,
+            "{\"id\":4,\"method\":\"embed\",\"params\":{\"collection\":\"llmos\",\"update\":true,\"index\":\"$idx\"}}",
+        )
+        assert parse_reply_line(r_emb) is .Ok { .. }
+        assert service_busy(st)
+
+        step_background_embed(mut st, 1000)
+        assert service_busy(st)
+        assert mock.updates.load(std.sync.Ordering.SeqCst) == 1
+        assert mock.embeds_done.load(std.sync.Ordering.SeqCst) == 0
+
+        // Before retry deadline (1030), no extra call happens.
+        step_background_embed(mut st, 1015)
+        assert service_busy(st)
+        assert mock.busy_left.load(std.sync.Ordering.SeqCst) == 1
+
+        // Attempt 2 at t=1030 -> still Busy, update not repeated.
+        step_background_embed(mut st, 1030)
+        assert service_busy(st)
+        assert mock.updates.load(std.sync.Ordering.SeqCst) == 1
+        assert mock.embeds_done.load(std.sync.Ordering.SeqCst) == 0
+
+        // Attempt 3 at t=1060 -> Done! service_busy becomes false so idle timer may resume.
+        step_background_embed(mut st, 1060)
+        assert !service_busy(st)
+        assert mock.updates.load(std.sync.Ordering.SeqCst) == 1
+        assert mock.embeds_done.load(std.sync.Ordering.SeqCst) == 1
+    }
+}
+
+test "in-process dispatch_request and background embed retry handle EmbedLockBusy, update:true, collection_missing, and no_index" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("ld-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let idx = dir.join("index.sqlite")?
+
+        let st = ServiceState {
+            index_path: idx.clone(),
+            started_at: "2026-12-24T00:00:00Z",
+            idle_ms: 60000,
+            embed_retry_ms: 30,
+            max_embed_attempts: 24,
+            requests: 0,
+            pending_embeds: Map.new(),
+            active_embed: .None,
+        }
+
+        let mock = MockBackendState {
+            busy_left: std.sync.Atomic.new(2u64),
+            updates: std.sync.Atomic.new(0u64),
+            embeds_done: std.sync.Atomic.new(0u64),
+            fail_missing: std.sync.Atomic.new(0u64),
+        }
+        run_mock_dispatch_checks(mock, idx, mut st)?
+    }
+}
+
+test "request_vault_embed returns Disabled when LLMOS_SERVICE=off and NoIndex when index is absent" {
+    provide { std.sys.Host, std.os.Libc, SvcSys } {
+        let dir = std.r#test.TempDir.with_prefix("le-")?
+        defer std.r#test.TempDir.close(move dir)?
+        let env = make_service_test_env(dir)?
+
+        let off_env = env.clone()
+        off_env.insert("LLMOS_SERVICE", "off")
+        assert request_vault_embed(off_env, "llmos", VaultEmbedOptions {
+            start: true,
+            update: false,
+            cli_path: .None,
+        }) == EmbedTriggerOutcome.Disabled
+
+        assert request_vault_embed(env, "llmos", VaultEmbedOptions {
+            start: false,
+            update: false,
+            cli_path: .None,
+        }) == EmbedTriggerOutcome.NoIndex
+    }
+}

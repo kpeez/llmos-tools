@@ -1,0 +1,820 @@
+namespace llmos_mcp
+
+/// Argument validation error reported inside a tool error result (`isError: true`).
+@derive(std.Eq, std.Show)
+pub struct ValidationError {
+    pub message: str,
+}
+
+/// Search mode matching `cli/src/qmd.ts` (`SearchMode`).
+@derive(Copy, std.Eq, std.Show)
+pub enum SearchMode {
+    Keyword,
+    Semantic,
+    Hybrid,
+}
+
+/// Canonical string form of `SearchMode`.
+pub fn SearchMode.as_str(mode: SearchMode) -> str {
+    match mode {
+        .Keyword => "keyword",
+        .Semantic => "semantic",
+        .Hybrid => "hybrid",
+    }
+}
+
+/// Search mode from `hybrid` and `semantic`: hybrid includes vector retrieval, so it wins.
+pub fn search_mode(hybrid: bool, semantic: bool) -> SearchMode {
+    if hybrid {
+        .Hybrid
+    } else if semantic {
+        .Semantic
+    } else {
+        .Keyword
+    }
+}
+
+/// One typed line of a structured qmd query document.
+@derive(Copy, std.Eq, std.Show)
+pub enum QueryLineKind {
+    Lex,
+    Vec,
+    Hyde,
+}
+
+/// Parsed typed query line from `parse_structured_query`.
+@derive(std.Eq, std.Show)
+pub struct QueryLine {
+    pub kind: QueryLineKind,
+    pub query: str,
+    pub line: u64,
+}
+
+/// Parsed structured qmd query document (`lex:`/`vec:`/`hyde:` + optional `intent:`).
+@derive(std.Eq, std.Show)
+pub struct StructuredQuery {
+    pub queries: Vec<QueryLine>,
+    pub intent: Option<str>,
+}
+
+/// Validated arguments for `read`.
+@derive(std.Eq, std.Show)
+pub struct ReadArgs {
+    pub note: str,
+    pub section: Option<str>,
+    pub properties_only: bool,
+}
+
+/// Validated arguments for `list`.
+@derive(std.Eq, std.Show)
+pub struct ListArgs {
+    pub folder: str,
+    pub properties_only: bool,
+}
+
+/// Validated arguments for `neighbors`.
+@derive(std.Eq, std.Show)
+pub struct NoteArgs {
+    pub note: str,
+}
+
+/// Validated arguments for `subgraph`.
+@derive(std.Eq, std.Show)
+pub struct SubgraphArgs {
+    pub note: str,
+    pub depth: u64,
+}
+
+/// Validated arguments for `check`.
+@derive(std.Eq, std.Show)
+pub struct CheckArgs {
+    pub note: Option<str>,
+}
+
+/// Validated arguments for `search`.
+@derive(std.Eq, std.Show)
+pub struct SearchArgs {
+    pub query: str,
+    pub semantic: bool,
+    pub hybrid: bool,
+    pub mode: SearchMode,
+    pub rerank: Option<bool>,
+    pub limit: u64,
+}
+
+/// Validated arguments for `daily_append_thought`.
+@derive(std.Eq, std.Show)
+pub struct ThoughtArgs {
+    pub text: str,
+}
+
+/// Validated arguments for `file_inbox`.
+@derive(std.Eq, std.Show)
+pub struct FileInboxArgs {
+    pub note: str,
+    pub destination: str,
+}
+
+/// Validated arguments for `set_property`.
+@derive(std.Eq, std.Show)
+pub struct SetPropertyArgs {
+    pub note: str,
+    pub key: str,
+    pub value: str,
+}
+
+/// Machine-owned daily digest marker prefixes (`cli/src/daily.ts`).
+pub const MARKER_START: str = "<!-- llmos-activity:start"
+pub const MARKER_END: str = "<!-- llmos-activity:end -->"
+pub const DAILY_DIR: str = "daily"
+
+/// Maximum argument lengths matching `cli/src/mcp.ts` Zod schemas.
+pub const MAX_NOTE_LEN: u64 = 1024
+pub const MAX_FOLDER_LEN: u64 = 1024
+pub const MAX_DESTINATION_LEN: u64 = 1024
+pub const MAX_SECTION_LEN: u64 = 500
+pub const MAX_QUERY_LEN: u64 = 2000
+pub const MAX_THOUGHT_LEN: u64 = 20000
+pub const MAX_KEY_LEN: u64 = 200
+pub const MAX_VALUE_LEN: u64 = 2000
+pub const MAX_SUBGRAPH_DEPTH: u64 = 10
+pub const DEFAULT_SUBGRAPH_DEPTH: u64 = 1
+pub const MIN_SEARCH_LIMIT: u64 = 1
+pub const MAX_SEARCH_LIMIT: u64 = 50
+pub const DEFAULT_SEARCH_LIMIT: u64 = 10
+
+/// Whether `b` is a C0 control byte (`0x00..=0x1F`) or DEL (`0x7F`).
+pub fn is_control_byte(b: u8) -> bool {
+    b < 0x20u8 || b == 0x7Fu8
+}
+
+/// Whether `s` contains any C0 control character or DEL (`controlCharacters()`).
+pub fn has_any_control(s: str) -> bool {
+    for i in 0u64..s.len() {
+        if is_control_byte(s.byte(i)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether `s` contains any control character other than those allowed.
+priv fn has_control_except(s: str, allow_tab: bool, allow_nl: bool) -> bool {
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if is_control_byte(b) {
+            if allow_tab && b == '\t' {
+                continue
+            }
+            if allow_nl && b == '\n' {
+                continue
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// Length in UTF-16 code units, matching JavaScript `String.prototype.length` for Zod bounds.
+pub fn utf16_len(s: str) -> u64 {
+    let units: u64 = 0
+    for c in s.chars() {
+        if c > 0xFFFFu32 {
+            units += 2
+        } else {
+            units += 1
+        }
+    }
+    units
+}
+
+/// Refuses `llmos-activity` marker syntax inside daily thought prose.
+pub fn refuse_marker_syntax(thought: str) fails { ValidationError } {
+    if thought.contains(MARKER_START) || thought.contains(MARKER_END) {
+        fail ValidationError {
+            message: "refusing to write llmos-activity marker syntax into ## Thoughts -- that block is machine-owned",
+        }
+    }
+}
+
+/// Case-insensitive ASCII prefix match, returning the byte length matched.
+priv fn match_ci_prefix(s: str, prefix: str) -> Option<u64> {
+    if s.len() < prefix.len() {
+        return .None
+    }
+    for i in 0u64..prefix.len() {
+        let a: u8 = s.byte(i)
+        let b: u8 = prefix.byte(i)
+        let la: u8 = if a >= 'A' && a <= 'Z' { a + 32u8 } else { a }
+        let lb: u8 = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        if la != lb {
+            return .None
+        }
+    }
+    .Some(prefix.len())
+}
+
+/// Whether `trimmed` starts with `lex:`, `vec:`, or `hyde:` (case-insensitive).
+priv fn match_typed_prefix(trimmed: str) -> Option<(QueryLineKind, u64)> {
+    if match_ci_prefix(trimmed, "lex:") is .Some(n) {
+        return .Some((.Lex, n))
+    }
+    if match_ci_prefix(trimmed, "vec:") is .Some(n) {
+        return .Some((.Vec, n))
+    }
+    if match_ci_prefix(trimmed, "hyde:") is .Some(n) {
+        return .Some((.Hyde, n))
+    }
+    .None
+}
+
+/// Exact port of `parseStructuredQuery` from `cli/src/qmd.ts`.
+///
+/// Returns `.None` for a plain single-line query (or valid single-line `expand:`),
+/// `.Some(sq)` for a structured `lex:`/`vec:`/`hyde:` (+ optional `intent:`) query.
+pub fn parse_structured_query(query: str) -> Option<StructuredQuery> fails { ValidationError } {
+    let lines: Vec<str> = query.split("\n")
+    let raw_trimmed: Vec<str> = []
+    let raw_numbers: Vec<u64> = []
+    for i in 0u64..lines.len() {
+        let t: str = lines[i].trim()
+        if !t.is_empty() {
+            raw_trimmed.push(t)
+            raw_numbers.push(i + 1)
+        }
+    }
+    if raw_trimmed.is_empty() {
+        return .None
+    }
+    let queries: Vec<QueryLine> = []
+    let intent: Option<str> = .None
+    for i in 0u64..raw_trimmed.len() {
+        let trimmed: str = raw_trimmed[i]
+        let line_num: u64 = raw_numbers[i]
+        if match_ci_prefix(trimmed, "expand:") is .Some(n) {
+            if raw_trimmed.len() > 1 {
+                fail ValidationError {
+                    message: "line ${line_num} starts with expand:, which cannot be mixed with typed lines",
+                }
+            }
+            let rest: view str = trimmed[n..]
+            if rest.trim().is_empty() {
+                fail ValidationError {
+                    message: "expand: query must include text",
+                }
+            }
+            return .None
+        }
+        if match_ci_prefix(trimmed, "intent:") is .Some(n) {
+            if intent is .Some(_) {
+                fail ValidationError {
+                    message: "line ${line_num}: only one intent: line is allowed per query",
+                }
+            }
+            let rest: view str = trimmed[n..]
+            let text: str = rest.trim()
+            if text.is_empty() {
+                fail ValidationError {
+                    message: "line ${line_num}: intent: must include text",
+                }
+            }
+            intent = .Some(text)
+            continue
+        }
+        if match_typed_prefix(trimmed) is .Some((kind, n)) {
+            let rest: view str = trimmed[n..]
+            let text: str = rest.trim()
+            if text.is_empty() {
+                let label: str = match kind {
+                    .Lex => "lex",
+                    .Vec => "vec",
+                    .Hyde => "hyde",
+                }
+                fail ValidationError {
+                    message: "line ${line_num} (${label}:) must include text",
+                }
+            }
+            queries.push(QueryLine { kind, query: text, line: line_num })
+            continue
+        }
+        if raw_trimmed.len() == 1 {
+            return .None
+        }
+        fail ValidationError {
+            message: "line ${line_num} is missing a lex:/vec:/hyde:/intent: prefix",
+        }
+    }
+    if intent is .Some(_) && queries.is_empty() {
+        fail ValidationError {
+            message: "intent: cannot appear alone; add at least one lex:, vec:, or hyde: line",
+        }
+    }
+    if !queries.is_empty() {
+        .Some(StructuredQuery { queries, intent })
+    } else {
+        .None
+    }
+}
+
+/// Exact port of `validateSearchQuery` from `cli/src/qmd.ts`.
+///
+/// Returns `.None` when valid, or `.Some(error_message)` when rejected.
+pub fn validate_search_query(query: str) -> Option<str> {
+    if query.trim().is_empty() {
+        return .Some("query must not be empty")
+    }
+    if has_control_except(query, false, true) {
+        return .Some("query must not contain control characters")
+    }
+    let parsed: Result<Option<StructuredQuery>, ValidationError> = try {
+        .Ok(parse_structured_query(query)?)
+    } catch {
+        ValidationError { message } => .Err(ValidationError { message }),
+    }
+    match parsed {
+        .Err(err) => .Some(err.message),
+        .Ok(sq) => {
+            if sq is .None && query.contains("\n") {
+                .Some("multi-line queries must use lex:, vec:, hyde:, or intent: prefixes")
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+/// Validates a folder argument matching `folderPrefix` in `cli/src/commands.ts`.
+/// Returns the normalized prefix ending in `/`.
+pub fn validate_folder_prefix(folder: str) -> str fails { ValidationError } {
+    let end: u64 = folder.len()
+    while end > 0 && folder.byte(end - 1) == '/' {
+        end -= 1
+    }
+    let trimmed: str = folder[0u64..end].clone()
+    if trimmed.is_empty() || trimmed.starts_with("/") || has_control_except(trimmed, true, false) {
+        fail ValidationError { message: "invalid folder \"${folder}\"" }
+    }
+    let parts: Vec<str> = trimmed.split("/")
+    for p in parts {
+        if p == ".." {
+            fail ValidationError { message: "invalid folder \"${folder}\"" }
+        }
+    }
+    let out: str = trimmed.clone()
+    out.push("/")
+    out
+}
+
+/// Validates a frontmatter property key matching `propertyKey` in `cli/src/commands.ts`.
+pub fn validate_property_key(key: str) fails { ValidationError } {
+    if key.is_empty() || key.trim() != key || has_any_control(key) {
+        fail ValidationError { message: "invalid property name \"${key}\"" }
+    }
+}
+
+/// Validates a frontmatter property value matching `propertyValue` in `cli/src/commands.ts`.
+pub fn validate_property_value(value: str) fails { ValidationError } {
+    if has_control_except(value, true, false) {
+        fail ValidationError {
+            message: "a property value must be one line without control characters",
+        }
+    }
+}
+
+/// Helper to build a Zod-style `invalid arguments: ...` error message.
+priv fn invalid_arg(field: str, msg: str) -> ValidationError {
+    ValidationError { message: "invalid arguments: ${field}: ${msg}" }
+}
+
+/// Formats a `std.json.Bad` failure as a field validation error.
+priv fn bad_json(field: str, msg: str) -> ValidationError {
+    invalid_arg(field, msg)
+}
+
+/// Strict UTF-8 string check rejecting lone surrogates and decoding escapes via `std.json.Pull`.
+priv fn read_strict_str(raw: [u8], field: str) -> str fails { ValidationError } {
+    let p: std.json.Pull = std.json.Pull.with_surrogates(raw, .Reject)
+    let kind: std.json.Kind = try {
+        p.peek_kind()?
+    } catch {
+        std.json.Bad { .. } => fail invalid_arg(field, "expected string"),
+    }
+    if !(kind is .Str) {
+        fail invalid_arg(field, "expected string")
+    }
+    let s: str = try {
+        p.read_str()?
+    } catch {
+        std.json.Bad { .. } => fail invalid_arg(field, "invalid string"),
+    }
+    if !p.at_end() {
+        fail invalid_arg(field, "trailing bytes in value")
+    }
+    s
+}
+
+/// Strict boolean check rejecting strings like `"yes"`, numbers like `1`, and `null`.
+priv fn read_strict_bool(raw: [u8], field: str) -> bool fails { ValidationError } {
+    let p: std.json.Pull = std.json.Pull.with_surrogates(raw, .Reject)
+    let kind: std.json.Kind = try {
+        p.peek_kind()?
+    } catch {
+        std.json.Bad { .. } => fail invalid_arg(field, "expected boolean"),
+    }
+    if !(kind is .Bool) {
+        fail invalid_arg(field, "expected boolean")
+    }
+    let v: bool = try {
+        p.read_bool()?
+    } catch {
+        std.json.Bad { .. } => fail invalid_arg(field, "expected boolean"),
+    }
+    if !p.at_end() {
+        fail invalid_arg(field, "trailing bytes in value")
+    }
+    v
+}
+
+/// Strict JSON integer check in `[min_val, max_val]`.
+/// Rejects floats (`1.5`, `1.0`), exponents (`1e2`), strings, booleans, and nulls.
+priv fn read_strict_int(raw: [u8], field: str, min_val: u64, max_val: u64) -> u64 fails { ValidationError } {
+    let p: std.json.Pull = std.json.Pull.with_surrogates(raw, .Reject)
+    let kind: std.json.Kind = try {
+        p.peek_kind()?
+    } catch {
+        std.json.Bad { .. } => fail invalid_arg(field, "expected integer"),
+    }
+    if !(kind is .Number) {
+        fail invalid_arg(field, "expected integer")
+    }
+    let start: u64 = p.offset()
+    let end: u64 = start
+    while end < raw.len() {
+        let b: u8 = raw[end]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            break
+        }
+        end += 1
+    }
+    let token: [u8] = raw[start..end]
+    for b in token {
+        if b == '.' || b == 'e' || b == 'E' {
+            fail invalid_arg(field, "expected integer")
+        }
+    }
+    let n: u64 = try {
+        p.read_u64()?
+    } catch {
+        std.json.Bad { .. } => fail invalid_arg(field, "must be an integer between ${min_val} and ${max_val}"),
+    }
+    if !p.at_end() {
+        fail invalid_arg(field, "trailing bytes in value")
+    }
+    if n < min_val || n > max_val {
+        fail invalid_arg(field, "must be between ${min_val} and ${max_val}")
+    }
+    n
+}
+
+/// Validates a single-line non-empty string without any control characters.
+priv fn validate_line(s: str, field: str, max_len: u64) -> str fails { ValidationError } {
+    let n: u64 = utf16_len(s)
+    if n < 1 {
+        fail invalid_arg(field, "must not be empty")
+    }
+    if n > max_len {
+        fail invalid_arg(field, "must be at most ${max_len} characters")
+    }
+    if has_any_control(s) {
+        fail invalid_arg(field, "must be one line without control characters")
+    }
+    s.clone()
+}
+
+/// Validates prose: non-empty, at most `max_len` chars, tabs/newlines allowed, no other controls.
+priv fn validate_prose(s: str, field: str, max_len: u64) -> str fails { ValidationError } {
+    let n: u64 = utf16_len(s)
+    if n < 1 {
+        fail invalid_arg(field, "must not be empty")
+    }
+    if n > max_len {
+        fail invalid_arg(field, "must be at most ${max_len} characters")
+    }
+    if has_control_except(s, true, true) {
+        fail invalid_arg(field, "must not contain control characters")
+    }
+    s.clone()
+}
+
+/// Validates a search query string (plain single-line or structured `lex:`/`vec:`/`hyde:`/`intent:`).
+priv fn validate_query_str(s: str, field: str, max_len: u64) -> str fails { ValidationError } {
+    let n: u64 = utf16_len(s)
+    if n < 1 {
+        fail invalid_arg(field, "must not be empty")
+    }
+    if n > max_len {
+        fail invalid_arg(field, "must be at most ${max_len} characters")
+    }
+    if validate_search_query(s) is .Some(msg) {
+        fail invalid_arg(field, msg)
+    }
+    s.clone()
+}
+
+/// Validates a bounded string (may be empty) matching `z.string().max(max_len)`.
+priv fn validate_bounded_str(s: str, field: str, max_len: u64) -> str fails { ValidationError } {
+    let n: u64 = utf16_len(s)
+    if n > max_len {
+        fail invalid_arg(field, "must be at most ${max_len} characters")
+    }
+    s.clone()
+}
+
+/// Parses a strict JSON object into `(key, raw_value)` entries, rejecting non-objects,
+/// invalid JSON, lone surrogates, and duplicate keys.
+priv fn parse_strict_object(args_raw: [u8]) -> Vec<(str, str)> fails { ValidationError } {
+    let p: std.json.Pull = std.json.Pull.with_surrogates(args_raw, .Reject)
+    let kind: std.json.Kind = try {
+        p.peek_kind()?
+    } catch {
+        std.json.Bad { .. } => fail invalid_arg("(arguments)", "expected object"),
+    }
+    if !(kind is .Object) {
+        fail invalid_arg("(arguments)", "expected object")
+    }
+    try {
+        p.enter_object()?
+    } catch {
+        std.json.Bad { .. } => fail invalid_arg("(arguments)", "expected object"),
+    }
+    let out: Vec<(str, str)> = []
+    loop {
+        let key_opt: Option<[u8]> = try {
+            p.next_field_key()?
+        } catch {
+            std.json.Bad { .. } => fail invalid_arg("(arguments)", "malformed object key"),
+        }
+        let .Some(key_raw) = key_opt else { break }
+        let key: str = try {
+            std.json.key_str(key_raw)?
+        } catch {
+            std.json.Bad { .. } => fail invalid_arg("(arguments)", "invalid object key"),
+        }
+        for j in 0u64..out.len() {
+            if out[j].0 == key {
+                fail invalid_arg(key, "duplicate key")
+            }
+        }
+        let val_raw: [u8] = try {
+            p.read_raw()?
+        } catch {
+            std.json.Bad { .. } => fail bad_json(key, "invalid value"),
+        }
+        let val_str: str = try {
+            std.bytes.to_str(val_raw)?
+        } catch {
+            std.Malformed { .. } => fail bad_json(key, "invalid UTF-8 value"),
+        }
+        out.push((key, val_str))
+    }
+    if !p.at_end() {
+        fail invalid_arg("(arguments)", "trailing data after object")
+    }
+    out
+}
+
+/// Parses and validates `read` arguments (`{ note, section?, properties_only? }`).
+pub fn parse_read_args(args_raw: [u8]) -> ReadArgs fails { ValidationError } {
+    let fields: Vec<(str, str)> = parse_strict_object(args_raw)?
+    let note: Option<str> = .None
+    let section: Option<str> = .None
+    let properties_only: bool = false
+    for i in 0u64..fields.len() {
+        let k: str = fields[i].0
+        let v: str = fields[i].1
+        match k {
+            "note" => {
+                let s: str = read_strict_str(v, "note")?
+                note = .Some(validate_line(s, "note", MAX_NOTE_LEN)?)
+            },
+            "section" => {
+                let s: str = read_strict_str(v, "section")?
+                section = .Some(validate_line(s, "section", MAX_SECTION_LEN)?)
+            },
+            "properties_only" => {
+                properties_only = read_strict_bool(v, "properties_only")?
+            },
+            other => fail invalid_arg(other, "unrecognized key"),
+        }
+    }
+    let .Some(n) = note else { fail invalid_arg("note", "required") }
+    ReadArgs { note: n, section, properties_only }
+}
+
+/// Parses and validates `list` arguments (`{ folder, properties_only? }`, default `true`).
+pub fn parse_list_args(args_raw: [u8]) -> ListArgs fails { ValidationError } {
+    let fields: Vec<(str, str)> = parse_strict_object(args_raw)?
+    let folder: Option<str> = .None
+    let properties_only: bool = true
+    for i in 0u64..fields.len() {
+        let k: str = fields[i].0
+        let v: str = fields[i].1
+        match k {
+            "folder" => {
+                let s: str = read_strict_str(v, "folder")?
+                folder = .Some(validate_line(s, "folder", MAX_FOLDER_LEN)?)
+            },
+            "properties_only" => {
+                properties_only = read_strict_bool(v, "properties_only")?
+            },
+            other => fail invalid_arg(other, "unrecognized key"),
+        }
+    }
+    let .Some(f) = folder else { fail invalid_arg("folder", "required") }
+    ListArgs { folder: f, properties_only }
+}
+
+/// Parses and validates `neighbors` arguments (`{ note }`).
+pub fn parse_note_args(args_raw: [u8]) -> NoteArgs fails { ValidationError } {
+    let fields: Vec<(str, str)> = parse_strict_object(args_raw)?
+    let note: Option<str> = .None
+    for i in 0u64..fields.len() {
+        let k: str = fields[i].0
+        let v: str = fields[i].1
+        match k {
+            "note" => {
+                let s: str = read_strict_str(v, "note")?
+                note = .Some(validate_line(s, "note", MAX_NOTE_LEN)?)
+            },
+            other => fail invalid_arg(other, "unrecognized key"),
+        }
+    }
+    let .Some(n) = note else { fail invalid_arg("note", "required") }
+    NoteArgs { note: n }
+}
+
+/// Parses and validates `subgraph` arguments (`{ note, depth? }`, default `1`, range `0..=10`).
+pub fn parse_subgraph_args(args_raw: [u8]) -> SubgraphArgs fails { ValidationError } {
+    let fields: Vec<(str, str)> = parse_strict_object(args_raw)?
+    let note: Option<str> = .None
+    let depth: u64 = DEFAULT_SUBGRAPH_DEPTH
+    for i in 0u64..fields.len() {
+        let k: str = fields[i].0
+        let v: str = fields[i].1
+        match k {
+            "note" => {
+                let s: str = read_strict_str(v, "note")?
+                note = .Some(validate_line(s, "note", MAX_NOTE_LEN)?)
+            },
+            "depth" => {
+                depth = read_strict_int(v, "depth", 0, MAX_SUBGRAPH_DEPTH)?
+            },
+            other => fail invalid_arg(other, "unrecognized key"),
+        }
+    }
+    let .Some(n) = note else { fail invalid_arg("note", "required") }
+    SubgraphArgs { note: n, depth }
+}
+
+/// Parses and validates `check` arguments (`{ note? }`).
+pub fn parse_check_args(args_raw: [u8]) -> CheckArgs fails { ValidationError } {
+    let fields: Vec<(str, str)> = parse_strict_object(args_raw)?
+    let note: Option<str> = .None
+    for i in 0u64..fields.len() {
+        let k: str = fields[i].0
+        let v: str = fields[i].1
+        match k {
+            "note" => {
+                let s: str = read_strict_str(v, "note")?
+                note = .Some(validate_line(s, "note", MAX_NOTE_LEN)?)
+            },
+            other => fail invalid_arg(other, "unrecognized key"),
+        }
+    }
+    CheckArgs { note }
+}
+
+/// Parses and validates `health` arguments (`{}` — rejects any key).
+pub fn parse_health_args(args_raw: [u8]) fails { ValidationError } {
+    let fields: Vec<(str, str)> = parse_strict_object(args_raw)?
+    if !fields.is_empty() {
+        fail invalid_arg(fields[0].0, "unrecognized key")
+    }
+}
+
+/// Parses and validates `search` arguments (`{ query, semantic?, hybrid?, rerank?, limit? }`).
+pub fn parse_search_args(args_raw: [u8]) -> SearchArgs fails { ValidationError } {
+    let fields: Vec<(str, str)> = parse_strict_object(args_raw)?
+    let query: Option<str> = .None
+    let semantic: bool = false
+    let hybrid: bool = false
+    let rerank: Option<bool> = .None
+    let limit: u64 = DEFAULT_SEARCH_LIMIT
+    for i in 0u64..fields.len() {
+        let k: str = fields[i].0
+        let v: str = fields[i].1
+        match k {
+            "query" => {
+                let s: str = read_strict_str(v, "query")?
+                query = .Some(validate_query_str(s, "query", MAX_QUERY_LEN)?)
+            },
+            "semantic" => {
+                semantic = read_strict_bool(v, "semantic")?
+            },
+            "hybrid" => {
+                hybrid = read_strict_bool(v, "hybrid")?
+            },
+            "rerank" => {
+                rerank = .Some(read_strict_bool(v, "rerank")?)
+            },
+            "limit" => {
+                limit = read_strict_int(v, "limit", MIN_SEARCH_LIMIT, MAX_SEARCH_LIMIT)?
+            },
+            other => fail invalid_arg(other, "unrecognized key"),
+        }
+    }
+    let .Some(q) = query else { fail invalid_arg("query", "required") }
+    SearchArgs {
+        query: q,
+        semantic,
+        hybrid,
+        mode: search_mode(hybrid, semantic),
+        rerank,
+        limit,
+    }
+}
+
+/// Parses and validates `daily_append_thought` arguments (`{ text }`).
+pub fn parse_thought_args(args_raw: [u8]) -> ThoughtArgs fails { ValidationError } {
+    let fields: Vec<(str, str)> = parse_strict_object(args_raw)?
+    let text: Option<str> = .None
+    for i in 0u64..fields.len() {
+        let k: str = fields[i].0
+        let v: str = fields[i].1
+        match k {
+            "text" => {
+                let s: str = read_strict_str(v, "text")?
+                text = .Some(validate_prose(s, "text", MAX_THOUGHT_LEN)?)
+            },
+            other => fail invalid_arg(other, "unrecognized key"),
+        }
+    }
+    let .Some(t) = text else { fail invalid_arg("text", "required") }
+    ThoughtArgs { text: t }
+}
+
+/// Parses and validates `file_inbox` arguments (`{ note, destination }`).
+pub fn parse_file_inbox_args(args_raw: [u8]) -> FileInboxArgs fails { ValidationError } {
+    let fields: Vec<(str, str)> = parse_strict_object(args_raw)?
+    let note: Option<str> = .None
+    let destination: Option<str> = .None
+    for i in 0u64..fields.len() {
+        let k: str = fields[i].0
+        let v: str = fields[i].1
+        match k {
+            "note" => {
+                let s: str = read_strict_str(v, "note")?
+                note = .Some(validate_line(s, "note", MAX_NOTE_LEN)?)
+            },
+            "destination" => {
+                let s: str = read_strict_str(v, "destination")?
+                destination = .Some(validate_line(s, "destination", MAX_DESTINATION_LEN)?)
+            },
+            other => fail invalid_arg(other, "unrecognized key"),
+        }
+    }
+    let .Some(n) = note else { fail invalid_arg("note", "required") }
+    let .Some(d) = destination else { fail invalid_arg("destination", "required") }
+    FileInboxArgs { note: n, destination: d }
+}
+
+/// Parses and validates `set_property` arguments (`{ note, key, value }`).
+pub fn parse_set_property_args(args_raw: [u8]) -> SetPropertyArgs fails { ValidationError } {
+    let fields: Vec<(str, str)> = parse_strict_object(args_raw)?
+    let note: Option<str> = .None
+    let key: Option<str> = .None
+    let value: Option<str> = .None
+    for i in 0u64..fields.len() {
+        let k: str = fields[i].0
+        let v: str = fields[i].1
+        match k {
+            "note" => {
+                let s: str = read_strict_str(v, "note")?
+                note = .Some(validate_line(s, "note", MAX_NOTE_LEN)?)
+            },
+            "key" => {
+                let s: str = read_strict_str(v, "key")?
+                key = .Some(validate_line(s, "key", MAX_KEY_LEN)?)
+            },
+            "value" => {
+                let s: str = read_strict_str(v, "value")?
+                value = .Some(validate_bounded_str(s, "value", MAX_VALUE_LEN)?)
+            },
+            other => fail invalid_arg(other, "unrecognized key"),
+        }
+    }
+    let .Some(n) = note else { fail invalid_arg("note", "required") }
+    let .Some(kk) = key else { fail invalid_arg("key", "required") }
+    let .Some(vv) = value else { fail invalid_arg("value", "required") }
+    SetPropertyArgs { note: n, key: kk, value: vv }
+}

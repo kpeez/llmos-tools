@@ -237,6 +237,85 @@ priv layer RealFrontmatterStamper: llmos_hooks.FrontmatterStamper needs { std.sy
     }
 }
 
+priv layer LiveServiceEmbed: llmos_hooks.ServiceEmbed needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.os.Libc,
+    llmos_qmd.SqliteRaw,
+    llmos_qmd.LlamaRaw,
+    llmos_service.SvcSys,
+} {
+    fn reindex_no_embed() -> Option<str> {
+        let env = host_env_map()
+        let loc = llmos_qmd.qmd_location(env)
+        // Never create a missing qmd index just because the Stop hook ran.
+        let exists = try { std.sys.Fs.exists(loc.db_path)? } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !exists {
+            return .None
+        }
+        let cache_dir = llmos_qmd.model_cache_dir(env)
+        let open_r = try llmos_qmd.QmdStore.open(loc, cache_dir, env, true)
+        let store = match move open_r {
+            .Ok(s) => move s
+            .Err(_) => return .Some("llmos reindex --no-embed failed: could not open qmd index")
+        }
+        defer store.close()
+        let upd_llmos = try llmos_qmd.update_collection(store.db, "llmos")
+        if upd_llmos.is_err() {
+            return .Some("llmos reindex --no-embed failed: collection 'llmos' not found")
+        }
+        let has_mem = (try llmos_qmd.has_collection(store.db, "memory")).ok() ?? false
+        if has_mem {
+            let _mem_ok = (try llmos_qmd.update_collection(store.db, "memory")).is_ok()
+        }
+        .None
+    }
+
+    fn qmd_update() -> Option<str> {
+        let cmd = std.sys.Command {
+            program: "qmd"
+            args: ["update", "-c", "llmos"]
+            cwd: ""
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 10_000_000_000
+        }
+        let res = std.sys.Process.run_status(cmd) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == std.sys.IoKind.TimedOut {
+                    return .Some("qmd update timed out")
+                }
+                return .Some("qmd update failed: command not found")
+            }
+        }
+        if res.timed_out {
+            return .Some("qmd update timed out")
+        }
+        match res.status {
+            .Code { code: 0 } => .None
+            .Code { code } => .Some("qmd update exited $code")
+            _ => .Some("qmd update failed")
+        }
+    }
+
+    fn trigger_embed() {
+        let env = host_env_map()
+        let _ = llmos_service.request_vault_embed(
+            env,
+            "llmos",
+            llmos_service.VaultEmbedOptions {
+                start: true
+                update: false
+                cli_path: .None
+            },
+        )
+    }
+}
+
 priv fn canonical_hook_lock_path(lock_path: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if !lock_path.ends_with(".note.lock") {
         return lock_path.clone()
@@ -475,13 +554,17 @@ pub fn is_hook_event(arg: str) -> bool {
 }
 
 /// Execute one hook event using real `llmos_shell`, `llmos_frontmatter`, `llmos_vault`,
-/// `llmos_core.lock`, and `llmos_core.git` (`ServiceEmbed` wired in PR-6).
+/// `llmos_core.lock`, `llmos_core.git`, `llmos_qmd`, and `llmos_service`.
 pub fn run_hook_event(event: str) -> u8 needs {
     std.sys.Env,
     std.sys.Fs,
     std.sys.Process,
     std.sys.Stdio,
     std.sys.Clock,
+    std.os.Libc,
+    llmos_qmd.SqliteRaw,
+    llmos_qmd.LlamaRaw,
+    llmos_service.SvcSys,
 } {
     let dl = llmos_hooks.arm_hook_deadline(event)
     let _ = llmos_hooks.has_time_for(dl, llmos_hooks.MIN_START_MS)
@@ -505,7 +588,7 @@ pub fn run_hook_event(event: str) -> u8 needs {
         RealFrontmatterStamper
         RealVaultGit
         RealVaultLock
-        llmos_hooks.ServiceEmbed.Noop
+        LiveServiceEmbed
     } {
         let res_opt: Option<llmos_hooks.HookResult> = if event == "session-start" {
             .Some(llmos_hooks.handle_session_start(data_obj, process_cwd, date_str))

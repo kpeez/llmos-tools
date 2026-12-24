@@ -1,0 +1,329 @@
+namespace llmos_service
+
+/// Outcome of `request_vault_embed`, matching `cli/src/service-rpc.ts` `EmbedTriggerOutcome`.
+@derive(Copy, Eq)
+pub enum EmbedTriggerOutcome {
+    Disabled,
+    NoIndex,
+    Queued,
+    Started,
+    Skipped,
+}
+
+/// Formats `EmbedTriggerOutcome` as its string name.
+pub fn EmbedTriggerOutcome.as_str(o: EmbedTriggerOutcome) -> str {
+    match o {
+        .Disabled => "disabled",
+        .NoIndex => "no-index",
+        .Queued => "queued",
+        .Started => "started",
+        .Skipped => "skipped",
+    }
+}
+
+/// Sends one raw NDJSON line to `socket_path` and reads one NDJSON reply line within `timeout_ms`.
+pub fn exchange_raw(socket_path: str, line: str, timeout_ms: u64) -> ClientReply needs { std.os.Libc, std.sys.Clock } {
+    let conn = try std.os.unix_connect(socket_path)
+    let fd = match move conn {
+        .Ok(f) => move f,
+        .Err(_) => return ClientReply.Down,
+    }
+    let raw_fd = std.os.into_raw(move fd)
+    defer {
+        let f_end = std.os.from_raw(raw_fd)
+        let closed = try std.os.close(move f_end)
+        let _ok = closed.is_ok()
+    }
+
+    let wr = try std.os.write_raw_all(raw_fd, std.bytes.of_str(line))
+    if wr is .Err(e) {
+        return ClientReply.Failed { message: e.message() }
+    }
+
+    let deadline_ms = (std.sys.Clock.now() / 1000000) + timeout_ms
+    let acc = std.bytes.Bytes.new()
+    let tmp = std.bytes.Bytes.zeroed(4096)
+
+    while true {
+        let now_m = std.sys.Clock.now() / 1000000
+        if now_m >= deadline_ms {
+            return ClientReply.Failed { message: "no answer in time" }
+        }
+        let rem = deadline_ms - now_m
+        let poll_ms: i32 = if rem > 200 { 200 } else { rem.to_i32() }
+        let pr = std.os.term_poll(raw_fd, std.os.POLLIN, poll_ms)
+        if pr < 0 {
+            return ClientReply.Failed { message: "poll failed" }
+        }
+        if pr == 0 {
+            continue
+        }
+        let rfd = std.os.from_raw(raw_fd)
+        let rd = try std.os.read(rfd, mut tmp.slice_mut(0, 4096))
+        let _keep = std.os.into_raw(move rfd)
+        match rd {
+            .Ok(n) => {
+                if n == 0 {
+                    return ClientReply.Failed { message: "the service closed the socket" }
+                }
+                acc.push_bytes(tmp.view_of()[0..n])
+                let v = acc.view_of()
+                let nl_opt: Option<u64> = for i in 0u64..v.len() {
+                    if v[i] == '\n' {
+                        break .Some(i)
+                    }
+                } else {
+                    .None
+                }
+                if nl_opt is .Some(nl) {
+                    let reply_str = std.text.from_utf8_lossy(v[0..nl])
+                    return parse_reply_line(reply_str)
+                }
+            }
+            .Err(e) => return ClientReply.Failed { message: e.message() },
+        }
+    }
+    ClientReply.Failed { message: "no answer in time" }
+}
+
+/// Sends `lines` (already newline-terminated) on one connection and reads `count` reply lines.
+priv fn exchange_raw_batch(socket_path: str, lines: [str], count: u64, timeout_ms: u64) -> Vec<str> needs { std.os.Libc, std.sys.Clock } fails { ServiceError } {
+    let conn = try std.os.unix_connect(socket_path)
+    let fd = match move conn {
+        .Ok(f) => move f,
+        .Err(e) => fail ServiceError.Internal { message: "connect failed: ${e.message()}" },
+    }
+    let raw_fd = std.os.into_raw(move fd)
+    defer {
+        let f_end = std.os.from_raw(raw_fd)
+        let closed = try std.os.close(move f_end)
+        let _ok = closed.is_ok()
+    }
+
+    let payload = std.bytes.Bytes.new()
+    for l in lines {
+        payload.push_str(l)
+    }
+    let wr = try std.os.write_raw_all(raw_fd, payload.view_of())
+    if wr is .Err(e) {
+        fail ServiceError.Internal { message: "write failed: ${e.message()}" }
+    }
+
+    let deadline_ms = (std.sys.Clock.now() / 1000000) + timeout_ms
+    let acc = std.bytes.Bytes.new()
+    let tmp = std.bytes.Bytes.zeroed(4096)
+    let replies: Vec<str> = []
+
+    while replies.len() < count {
+        let now_m = std.sys.Clock.now() / 1000000
+        if now_m >= deadline_ms {
+            break
+        }
+        let rem = deadline_ms - now_m
+        let poll_ms: i32 = if rem > 200 { 200 } else { rem.to_i32() }
+        let pr = std.os.term_poll(raw_fd, std.os.POLLIN, poll_ms)
+        if pr <= 0 {
+            continue
+        }
+        let rfd = std.os.from_raw(raw_fd)
+        let rd = try std.os.read(rfd, mut tmp.slice_mut(0, 4096))
+        let _keep = std.os.into_raw(move rfd)
+        match rd {
+            .Ok(n) => {
+                if n == 0 {
+                    break
+                }
+                acc.push_bytes(tmp.view_of()[0..n])
+                while replies.len() < count {
+                    let v = acc.view_of()
+                    let nl_opt: Option<u64> = for i in 0u64..v.len() {
+                        if v[i] == '\n' {
+                            break .Some(i)
+                        }
+                    } else {
+                        .None
+                    }
+                    let .Some(nl) = nl_opt else {
+                        break
+                    }
+                    replies.push(std.text.from_utf8_lossy(v[0..nl]))
+                    let rem_len = acc.len() - (nl + 1)
+                    let tail = std.bytes.Bytes.with_capacity(rem_len)
+                    if rem_len > 0 {
+                        tail.push_bytes(v[nl + 1..acc.len()])
+                    }
+                    acc = move tail
+                }
+            }
+            .Err(_) => break,
+        }
+    }
+    replies
+}
+
+/// Calls `method` with raw JSON object string `params_json` on this host's service. Never fails.
+pub fn call_service(
+    env: Map<str, str>,
+    method: str,
+    params_json: str,
+    timeout_ms: u64,
+) -> ClientReply needs { std.os.Libc, std.sys.Clock } {
+    if service_disabled(env) {
+        return ClientReply.Down
+    }
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_i64("id", 1)
+    w.field_str("method", method)
+    let raw_p = try w.field_raw("params", params_json)
+    if raw_p.is_err() {
+        w.key("params")
+        w.begin_object()
+        w.end_object()
+    }
+    w.end_object()
+    w.newline()
+    let line = w.finish()
+    exchange_raw(service_paths(env).socket, line, timeout_ms)
+}
+
+/// Fetches the running service's status, or `.None` when no service runs. Starts nothing.
+pub fn service_status(env: Map<str, str>) -> Option<ServiceStatus> needs { std.os.Libc, std.sys.Clock } {
+    match call_service(env, "status", "{}", 5000) {
+        .Ok { result_json } => (try std.json.decode<ServiceStatus>(result_json)).ok(),
+        .Error { .. } => .None,
+        .Down => .None,
+        .Failed { .. } => .None,
+    }
+}
+
+/// Launches `llmos-service serve` detached (sets `GGML_METAL_NO_RESIDENCY=1`), returning immediately.
+pub fn start_service(env: Map<str, str>, embed: Option<str>, cli_path: Option<str>) needs { SvcSys } {
+    if service_disabled(env) {
+        return
+    }
+    if service_paths(env).socket.len() > MAX_SOCKET_PATH {
+        return
+    }
+    let exe = match cli_path {
+        .Some(p) => p.clone(),
+        .None => current_exe_path(),
+    }
+    if exe.is_empty() {
+        return
+    }
+    let args: Vec<str> = ["serve"]
+    if embed is .Some(col) {
+        args.push("--embed")
+        args.push(col.clone())
+    }
+    let _launched = spawn_detached(exe, args.view_of(), env)
+}
+
+/// Options for `request_vault_embed`, matching `cli/src/service-rpc.ts`.
+pub struct VaultEmbedOptions {
+    pub start: bool
+    pub update: bool
+    pub cli_path: Option<str>
+}
+
+/// Asks the warm llmOS service to embed `collection` in the background, optionally starting it
+/// when down (`opts.start == true`). Never creates a missing qmd index and never throws.
+pub fn request_vault_embed(
+    env: Map<str, str>,
+    collection: str,
+    opts: VaultEmbedOptions,
+) -> EmbedTriggerOutcome needs { std.sys.Fs, std.os.Libc, std.sys.Clock, SvcSys } {
+    if service_disabled(env) {
+        return EmbedTriggerOutcome.Disabled
+    }
+    let loc = llmos_qmd.qmd_location(env)
+    let exists = try { std.sys.Fs.exists(loc.db_path)? } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists {
+        return EmbedTriggerOutcome.NoIndex
+    }
+
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("collection", collection)
+    w.field_str("index", loc.db_path)
+    if opts.update {
+        w.field_bool("update", true)
+    }
+    w.end_object()
+    let params_json = w.finish()
+
+    match call_service(env, "embed", params_json, 2000) {
+        .Ok { .. } => EmbedTriggerOutcome.Queued,
+        .Down => {
+            if opts.start {
+                start_service(env, .Some(collection.clone()), opts.cli_path)
+                EmbedTriggerOutcome.Started
+            } else {
+                EmbedTriggerOutcome.Skipped
+            }
+        }
+        .Error { .. } => EmbedTriggerOutcome.Skipped,
+        .Failed { .. } => EmbedTriggerOutcome.Skipped,
+    }
+}
+
+/// Outcome of trying to answer a search through the warm service before falling back locally.
+pub enum ViaServiceOutcome {
+    Answered { hits: Vec<llmos_qmd.SearchHit> },
+    Fallback,
+}
+
+/// Asks the warm llmOS service to execute `query` in `opts`.
+/// - Returns `.Answered { hits }` when the service answers cleanly.
+/// - Fails `llmos_qmd.QmdError.CollectionMissing` when the service reports `collection_missing`
+///   (caller must NOT fall back and re-run locally).
+/// - Starts the service detached when `Down && start == true`, then returns `.Fallback` so the
+///   caller answers this request locally right away (matching `cli/src/service-client.ts` `viaService`).
+pub fn try_via_service_search(
+    env: Map<str, str>,
+    query: str,
+    opts: llmos_qmd.SearchOptions,
+    start: bool,
+    cli_path: Option<str>,
+) -> ViaServiceOutcome needs { std.sys.Fs, std.os.Libc, std.sys.Clock, SvcSys } fails { llmos_qmd.QmdError } {
+    if !is_allowed_collection(opts.collection) {
+        return ViaServiceOutcome.Fallback
+    }
+    let loc = llmos_qmd.qmd_location(env)
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("query", query)
+    w.field_str("collection", opts.collection)
+    w.field_u64("limit", opts.limit)
+    w.field_str("mode", opts.mode.as_str())
+    w.field_bool("rerank", opts.rerank)
+    w.field_str("index", loc.db_path)
+    w.end_object()
+    let params_json = w.finish()
+
+    match call_service(env, "search", params_json, 120000) {
+        .Ok { result_json } => {
+            let dec = try std.json.decode<Vec<llmos_qmd.SearchHit>>(result_json)
+            match move dec {
+                .Ok(hits) => ViaServiceOutcome.Answered { hits: move hits },
+                .Err(_) => ViaServiceOutcome.Fallback,
+            }
+        }
+        .Down => {
+            if start {
+                start_service(env, .None, cli_path)
+            }
+            ViaServiceOutcome.Fallback
+        }
+        .Error { code, message } => {
+            if code == "collection_missing" {
+                fail llmos_qmd.QmdError.CollectionMissing { name: message }
+            }
+            ViaServiceOutcome.Fallback
+        }
+        .Failed { .. } => ViaServiceOutcome.Fallback,
+    }
+}

@@ -147,12 +147,48 @@ pub layer CoreDirtyMarker: llmos_workflows.DirtyMarker needs { std.sys.Env, std.
     }
 }
 
-/// Placeholder `llmos_vault.DocumentVectors` until `llmos-qmd` is wired in PR-6.
-pub layer NoopDocumentVectors: llmos_vault.DocumentVectors {
-    fn load_similar(_collection: str, _paths: [str]) -> llmos_vault.VectorResult {
-        llmos_vault.VectorResult {
-            pairs: []
-            notice: .Some("qmd similarity skipped: qmd not wired yet")
+/// Real `llmos_vault.DocumentVectors` loading stored embeddings directly from qmd SQLite (no model loads).
+pub layer QmdDocumentVectors: llmos_vault.DocumentVectors needs { std.sys.Env, std.sys.Fs, llmos_qmd.SqliteRaw } {
+    fn load_similar(collection: str, paths: [str]) -> llmos_vault.VectorResult {
+        let env = host_env_map()
+        let loc = llmos_qmd.qmd_location(env)
+        let db_exists = try { std.sys.Fs.exists(loc.db_path)? } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !db_exists {
+            return llmos_vault.VectorResult {
+                pairs: []
+                notice: .Some("qmd similarity skipped: no qmd index at ${loc.db_path}")
+            }
+        }
+        let open_r = try llmos_qmd.QmdDb.open(loc.db_path, llmos_qmd.OpenMode.ReadOnly)
+        let db = match move open_r {
+            .Ok(d) => move d
+            .Err(_) => return llmos_vault.VectorResult {
+                pairs: []
+                notice: .Some("qmd similarity skipped: could not open qmd index at ${loc.db_path}")
+            }
+        }
+        defer db.close()
+        let _vec_ok = (try db.load_vec("")).is_ok()
+        let vecs_res = try llmos_qmd.document_vectors(db, collection)
+        match move vecs_res {
+            .Ok(.None) => llmos_vault.VectorResult {
+                pairs: []
+                notice: .Some("qmd similarity skipped: qmd collection '$collection' not found")
+            }
+            .Ok(.Some(doc_vecs)) => {
+                let map: Map<str, Vec<f32>> = Map.new()
+                for dv in move doc_vecs {
+                    map.insert(dv.path, dv.vector)
+                }
+                let pairs = llmos_vault.similar_pairs(map, paths, llmos_vault.SIMILAR_NEIGHBORS)
+                llmos_vault.VectorResult { pairs, notice: .None }
+            }
+            .Err(_) => llmos_vault.VectorResult {
+                pairs: []
+                notice: .Some("qmd similarity skipped: qmd index has no vector table (run llmos reindex to embed)")
+            }
         }
     }
 }
