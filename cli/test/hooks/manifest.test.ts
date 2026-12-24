@@ -1,74 +1,103 @@
 /**
- * Every `hooks.json` command runs the POSIX `sh` wrapper (`hooks/run-hook.sh`)
- * with an event that routes to a committed bundle the entry point knows. A
- * misspelled event would exit 0 and do nothing, and no harness would report
- * it. The MCP declaration starts the committed launcher in both harnesses and
- * sets Codex approvals per tool. The plugin root holds no `package.json`, so
- * Claude Code installs no dependencies into the plugin cache.
+ * Manifest and native wrapper invariants for the zero-Bun llmOS plugin:
+ * - `hooks/run-hook.sh` and `hooks/run-mcp.sh` are valid POSIX sh, invoke the
+ *   native Blood binary (`llmos hook <event>` / `llmos mcp`), and never call
+ *   `bun` or `dist/*.js`.
+ * - `.mcp.json`, `.codex-mcp.json`, and `mcp_config.json` all route through
+ *   `hooks/run-mcp.sh` (Codex approvals match Blood `llmos-mcp/mcp_names.blood`).
+ * - `hooks/hooks.json`, `hooks.json`, and Hermes timeouts match Blood
+ *   `llmos-hooks/src/hook_limits.blood`, with `HOOK_RESERVE_MS < 1000`.
+ * - The plugin root holds no `package.json`.
  */
 
 import { expect, test } from "bun:test";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
-import { HOOK_RESERVE_MS, HOOK_TIMEOUT_MS } from "../../src/hook-limits.ts";
-import { MCP_WRITE_TOOL, READ_TOOLS, SERVER_NAME, WRITE_TOOLS } from "../../src/mcp-names.ts";
-import { TOOLS } from "./helpers.ts";
+import { join, resolve } from "node:path";
 
+const TOOLS = resolve(import.meta.dir, "../../..");
 const COMMAND = /^sh "\$CLAUDE_PLUGIN_ROOT"\/hooks\/run-hook\.sh ([a-z-]+)$/;
 const AGY_COMMAND = /^sh \.\/hooks\/run-hook\.sh ([a-z-]+)$/;
 
-/** The bundle that serves each event: the hot events have their own. */
-const BUNDLE_OF: Record<string, string> = {
-  "session-start": "hooks.js",
-  "pre-tool-use": "pre-tool-use.js",
-  "post-tool-use": "hooks.js",
-  "pre-invocation": "pre-tool-use.js",
-  stop: "hooks.js",
-};
-
-/** `bundle event` of a wrapper command, or the command itself when unrecognized. */
-function bundleEvent(command: string, pattern: RegExp): string {
-  const match = pattern.exec(command);
-  const event = match?.[1];
-  const bundle = event ? BUNDLE_OF[event] : undefined;
-  return event && bundle ? `${bundle} ${event}` : command;
-}
+const EVENTS = new Set([
+  "session-start",
+  "pre-tool-use",
+  "guard-bash",
+  "post-tool-use",
+  "pre-invocation",
+  "stop",
+]);
 
 function json(path: string): Record<string, unknown> {
   return JSON.parse(readFileSync(join(TOOLS, path), "utf8"));
 }
 
+function readBloodHookLimits(): { timeouts: Record<string, number>; reserveMs: number } {
+  const src = readFileSync(join(TOOLS, "blood/crates/llmos-hooks/src/hook_limits.blood"), "utf8");
+  const reserveMatch = /pub const HOOK_RESERVE_MS:\s*u64\s*=\s*(\d+)/.exec(src);
+  if (!reserveMatch) throw new Error("HOOK_RESERVE_MS not found in hook_limits.blood");
+  const reserveMs = Number(reserveMatch[1]);
+  const timeouts: Record<string, number> = {};
+  const pattern = /event == "([a-z-]+)"\s*\{\s*\.Some\((\d+)\)/g;
+  for (const m of src.matchAll(pattern)) {
+    timeouts[m[1] as string] = Number(m[2]);
+  }
+  return { timeouts, reserveMs };
+}
+
+function readBloodMcpNames(): { serverName: string; readTools: string[]; writeTools: string[] } {
+  const src = readFileSync(join(TOOLS, "blood/crates/llmos-mcp/mcp_names.blood"), "utf8");
+  const serverMatch = /pub const SERVER_NAME:\s*str\s*=\s*"([^"]+)"/.exec(src);
+  if (!serverMatch) throw new Error("SERVER_NAME not found in mcp_names.blood");
+  const listOf = (fn: string): string[] => {
+    const block = new RegExp(`pub fn ${fn}\\(\\) -> Vec<str> \\{\\s*\\[([\\s\\S]*?)\\]`).exec(src);
+    if (!block) throw new Error(`${fn} not found in mcp_names.blood`);
+    return [...(block[1] ?? "").matchAll(/"([^"]+)"/g)].map((m) => m[1] as string);
+  };
+  return {
+    serverName: serverMatch[1] as string,
+    readTools: listOf("read_tools"),
+    writeTools: listOf("write_tools"),
+  };
+}
+
 type Groups = { matcher?: string; hooks: { command: string; timeout: number }[] }[];
 
-test("hooks/run-hook.sh is valid POSIX sh and routes events to their bundles", () => {
-  const gatePath = join(TOOLS, "hooks/run-hook.sh");
-  expect(existsSync(gatePath)).toBe(true);
-  const syntax = Bun.spawnSync({ cmd: ["sh", "-n", gatePath], stdout: "pipe", stderr: "pipe" });
-  expect(syntax.exitCode).toBe(0);
-  expect(syntax.stderr.toString()).toBe("");
-  const script = readFileSync(gatePath, "utf8");
-  expect(script).toContain(
-    'pre-tool-use|guard-bash|pre-invocation) bundle="$root/dist/pre-tool-use.js"',
+test("hooks/run-hook.sh and hooks/run-mcp.sh are valid POSIX sh with zero Bun/JS runtime refs", () => {
+  for (const rel of ["hooks/run-hook.sh", "hooks/run-mcp.sh"]) {
+    const path = join(TOOLS, rel);
+    expect(existsSync(path)).toBe(true);
+    const syntax = Bun.spawnSync({ cmd: ["sh", "-n", path], stdout: "pipe", stderr: "pipe" });
+    expect(syntax.exitCode).toBe(0);
+    expect(syntax.stderr.toString()).toBe("");
+    const script = readFileSync(path, "utf8");
+    expect(script).not.toMatch(/\bbun\b/);
+    expect(script).not.toContain("dist/hooks.js");
+    expect(script).not.toContain("dist/pre-tool-use.js");
+    expect(script).not.toContain("dist/mcp.js");
+  }
+  expect(readFileSync(join(TOOLS, "hooks/run-hook.sh"), "utf8")).toContain(
+    'exec "$native_bin" hook "$event"',
   );
-  expect(script).toContain('bundle="$root/dist/hooks.js"');
-  expect(script).toContain("--no-env-file --config=/dev/null");
+  expect(readFileSync(join(TOOLS, "hooks/run-mcp.sh"), "utf8")).toContain('exec "$native_bin" mcp');
 });
 
-test("each hook command runs the bundle with a known event", () => {
+test("each hook command runs run-hook.sh with a known event", () => {
   const hooks = json("hooks/hooks.json").hooks as Record<string, Groups>;
   const events: Record<string, string[]> = {};
   for (const [name, groups] of Object.entries(hooks)) {
     events[name] = groups.flatMap((group) =>
-      group.hooks.map((hook) => bundleEvent(hook.command, COMMAND)),
+      group.hooks.map((hook) => {
+        const event = COMMAND.exec(hook.command)?.[1];
+        expect(event && EVENTS.has(event)).toBe(true);
+        return event as string;
+      }),
     );
   }
-  const of = (event: string) => `${BUNDLE_OF[event]} ${event}`;
-  // One process answers a Bash call: the context hook runs the guard as well.
   expect(events).toEqual({
-    SessionStart: [of("session-start")],
-    PreToolUse: [of("pre-tool-use"), of("pre-tool-use")],
-    PostToolUse: [of("post-tool-use")],
-    Stop: [of("stop")],
+    SessionStart: ["session-start"],
+    PreToolUse: ["pre-tool-use", "pre-tool-use"],
+    PostToolUse: ["post-tool-use"],
+    Stop: ["stop"],
   });
 });
 
@@ -88,51 +117,60 @@ test("the tool matchers cover every file and shell tool of both harnesses", () =
   expect(matched("PreToolUse", "TaskCreate")).toBe(false);
 });
 
-test("the Codex manifest has no hooks key, which Codex rejects (it finds hooks/hooks.json)", () => {
+test("the Codex manifest has no hooks key (it reads hooks/hooks.json)", () => {
   expect(json(".codex-plugin/plugin.json")).not.toHaveProperty("hooks");
 });
 
 test("the MCP PreToolUse matcher fires for the write tools under both harness names", () => {
+  const { serverName, readTools, writeTools } = readBloodMcpNames();
   const groups = (json("hooks/hooks.json").hooks as Record<string, Groups>).PreToolUse ?? [];
   const matcher = groups[1]?.matcher as string;
-  expect(matcher).toBe(MCP_WRITE_TOOL.source);
-  // Both harnesses treat a matcher with regex characters as an unanchored regex.
   const regex = new RegExp(matcher);
-  for (const tool of WRITE_TOOLS) {
-    expect(regex.test(`mcp__plugin_llmos_${SERVER_NAME}__${tool}`)).toBe(true);
-    expect(regex.test(`mcp__${SERVER_NAME}__${tool}`)).toBe(true);
+  for (const tool of writeTools) {
+    expect(regex.test(`mcp__plugin_llmos_${serverName}__${tool}`)).toBe(true);
+    expect(regex.test(`mcp__${serverName}__${tool}`)).toBe(true);
   }
   for (const name of [
-    ...READ_TOOLS.map((tool) => `mcp__plugin_llmos_${SERVER_NAME}__${tool}`),
-    `mcp__other__set_property`,
-    `mcp__plugin_llmos_${SERVER_NAME}__set_property_extra`,
+    ...readTools.map((tool) => `mcp__plugin_llmos_${serverName}__${tool}`),
+    "mcp__other__set_property",
+    `mcp__plugin_llmos_${serverName}__set_property_extra`,
     "Write",
   ]) {
     expect(regex.test(name)).toBe(false);
   }
 });
 
-test("each manifest declares one llmos server in its own file", () => {
-  // Claude Code expands ${CLAUDE_PLUGIN_ROOT} and agy expands ${PLUGIN_ROOT}
-  // in args; Codex does not, and joins a relative cwd to the plugin root.
-  // With an `mcpServers` path, Codex reads only that file, never `.mcp.json`.
+test("each manifest declares one native llmos MCP server via hooks/run-mcp.sh", () => {
+  const { serverName } = readBloodMcpNames();
   expect(json(".claude-plugin/plugin.json").mcpServers).toBe("./.mcp.json");
   expect(json(".codex-plugin/plugin.json").mcpServers).toBe("./.codex-mcp.json");
   expect(json(".antigravity-plugin/plugin.json")).not.toHaveProperty("mcpServers");
   const claudePlugin = json(".claude-plugin/plugin.json");
   const codexPlugin = json(".codex-plugin/plugin.json");
   const agyPlugin = json(".antigravity-plugin/plugin.json");
-  expect(agyPlugin.name).toBe(SERVER_NAME);
+  expect(agyPlugin.name).toBe(serverName);
   expect(agyPlugin.version).toBe(claudePlugin.version);
   expect(codexPlugin.version).toBe(claudePlugin.version);
-  for (const file of [".mcp.json", ".codex-mcp.json", "mcp_config.json"]) {
-    expect(Object.keys(json(file).mcpServers as object)).toEqual([SERVER_NAME]);
+
+  const expectedArgs: Record<string, string[]> = {
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: literal env var in .mcp.json
+    ".mcp.json": ["${CLAUDE_PLUGIN_ROOT}/hooks/run-mcp.sh"],
+    ".codex-mcp.json": ["./hooks/run-mcp.sh"],
+    // biome-ignore lint/suspicious/noTemplateCurlyInString: literal env var in mcp_config.json
+    "mcp_config.json": ["${PLUGIN_ROOT}/hooks/run-mcp.sh"],
+  };
+  for (const [file, args] of Object.entries(expectedArgs)) {
+    const servers = json(file).mcpServers as Record<string, { command: string; args: string[] }>;
+    expect(Object.keys(servers)).toEqual([serverName]);
+    expect(servers[serverName]?.command).toBe("sh");
+    expect(servers[serverName]?.args).toEqual(args);
   }
 });
 
 test("Codex approves the read tools and prompts for the write tools", () => {
+  const { serverName, readTools, writeTools } = readBloodMcpNames();
   const server = (json(".codex-mcp.json").mcpServers as Record<string, Record<string, unknown>>)[
-    SERVER_NAME
+    serverName
   ] as Record<string, unknown>;
   expect(server.default_tools_approval_mode).toBe("prompt");
   const modes = Object.fromEntries(
@@ -141,19 +179,25 @@ test("Codex approves the read tools and prompts for the write tools", () => {
     ),
   );
   expect(modes).toEqual({
-    ...Object.fromEntries(READ_TOOLS.map((tool) => [tool, "approve"])),
+    ...Object.fromEntries(readTools.map((tool) => [tool, "approve"])),
     setup: "approve",
-    ...Object.fromEntries(WRITE_TOOLS.map((tool) => [tool, "prompt"])),
+    ...Object.fromEntries(writeTools.map((tool) => [tool, "prompt"])),
   });
 });
 
-test("the plugin root holds no package.json for Claude Code to install", () => {
+test("the plugin root holds no package.json and dist/ holds no JS bundles", () => {
   expect(readdirSync(TOOLS)).not.toContain("package.json");
+  for (const bundle of ["hooks.js", "pre-tool-use.js", "shell-grammar.js", "mcp.js"]) {
+    expect(existsSync(join(TOOLS, "dist", bundle))).toBe(false);
+  }
 });
 
-test("Antigravity root hooks.json runs the bundle with valid events and matchers", () => {
-  const of = (event: string) => `${BUNDLE_OF[event]} ${event}`;
-  const run = (command: string) => bundleEvent(command, AGY_COMMAND);
+test("Antigravity root hooks.json runs run-hook.sh with valid events and matchers", () => {
+  const run = (command: string) => {
+    const ev = AGY_COMMAND.exec(command)?.[1];
+    expect(ev && EVENTS.has(ev)).toBe(true);
+    return ev as string;
+  };
   const hooks = json("hooks.json").llmos as Record<string, unknown>;
   const sessionStart = hooks.SessionStart as { command: string }[];
   const preToolUse = hooks.PreToolUse as Groups;
@@ -161,14 +205,14 @@ test("Antigravity root hooks.json runs the bundle with valid events and matchers
   const preInvocation = hooks.PreInvocation as { command: string }[];
   const stop = hooks.Stop as { command: string }[];
 
-  expect(sessionStart.map((h) => run(h.command))).toEqual([of("session-start")]);
-  expect(preInvocation.map((h) => run(h.command))).toEqual([of("pre-invocation")]);
-  expect(stop.map((h) => run(h.command))).toEqual([of("stop")]);
+  expect(sessionStart.map((h) => run(h.command))).toEqual(["session-start"]);
+  expect(preInvocation.map((h) => run(h.command))).toEqual(["pre-invocation"]);
+  expect(stop.map((h) => run(h.command))).toEqual(["stop"]);
   expect(preToolUse.flatMap((group) => group.hooks.map((h) => run(h.command)))).toEqual([
-    of("pre-tool-use"),
+    "pre-tool-use",
   ]);
   expect(postToolUse.flatMap((group) => group.hooks.map((h) => run(h.command)))).toEqual([
-    of("post-tool-use"),
+    "post-tool-use",
   ]);
 
   const preMatcher = new RegExp(`^(?:${preToolUse[0]?.matcher})$`);
@@ -197,7 +241,8 @@ test("the Hermes hook timeout stays under Hermes's 30 s plugin-callback limit", 
   expect(seconds).toBeLessThan(HERMES_CALLBACK_LIMIT_SECONDS);
 });
 
-test("the hook timeouts in hook-limits.ts match hooks.json, and guard-bash matches Hermes", () => {
+test("Blood hook_limits.blood timeouts match hooks.json, hooks.json (agy), and Hermes", () => {
+  const { timeouts, reserveMs } = readBloodHookLimits();
   const hooks = json("hooks/hooks.json").hooks as Record<string, Groups>;
   const found: Record<string, number> = {};
   for (const groups of Object.values(hooks)) {
@@ -216,9 +261,8 @@ test("the hook timeouts in hook-limits.ts match hooks.json, and guard-bash match
       }
     }
   }
-  // No hooks.json entry runs guard-bash any more; Hermes still does.
   const hermes = readFileSync(join(TOOLS, "hermes/__init__.py"), "utf8");
   const hermesSeconds = Number(/^TIMEOUT_SECONDS = (\d+)$/m.exec(hermes)?.[1]);
-  expect(HOOK_TIMEOUT_MS).toEqual({ ...found, "guard-bash": hermesSeconds * 1000 });
-  expect(HOOK_RESERVE_MS).toBeLessThan(1_000);
+  expect(timeouts).toEqual({ ...found, "guard-bash": hermesSeconds * 1000 });
+  expect(reserveMs).toBeLessThan(1_000);
 });

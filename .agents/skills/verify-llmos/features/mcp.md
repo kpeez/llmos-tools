@@ -13,7 +13,7 @@
 ## How to get to it (user POV)
 
 - Claude Code starts the server from `.mcp.json`. Codex uses `.codex-mcp.json`.
-- By hand: `bun --no-env-file --config=/dev/null cli/bin/llmos.ts mcp`.
+- By hand: `llmos mcp`.
 
 ## Driving it with scripts/verify.ts
 
@@ -34,4 +34,4 @@ Preconditions: launch and doctor passed. `drive read-search` ran first, so the q
 - `drive mcp` alone works only if the qmd index exists. Run `drive read-search` first or run all features.
 - The MCP `search` needs the `llmos` qmd collection. The server reads `INDEX_PATH` from its environment, so the child env must keep the isolation.
 - The server stamps notes itself. The PostToolUse hook does not see MCP calls.
-- The plugin starts the server through the launcher `dist/mcp.js`. The harness starts `llmos mcp` directly. The launcher is not driven.
+- The plugin starts the server through `hooks/run-mcp.sh`, which runs `llmos mcp`. The harness starts `llmos mcp` directly.

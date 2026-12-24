@@ -1,61 +1,35 @@
 # MCP server
 
-This page is for people who use or change the `llmos` MCP server.
-
 The plugin declares an MCP server named `llmos`, which starts in every Claude
-Code, Codex, and Antigravity (`agy`) session where the plugin is enabled. Its
-tools are typed, so multi-line text needs no shell quoting, and it keeps one
-vault model loaded between calls. Its qmd search work goes to the llmOS
-service, which keeps the search models loaded for every session on the host
-(see [the service](service.md)).
+Code, Codex, and Antigravity (`agy`) session where the plugin is enabled. The
+server is implemented in native Blood (`blood/crates/llmos-mcp/`, wired into
+`llmos_cli.main` as `llmos mcp`) and requires zero Bun/Node/Python at runtime.
 
 | Tools | Kind |
 | --- | --- |
 | `read`, `list`, `neighbors`, `subgraph`, `check`, `health`, `search` | Read |
-| `daily_append_thought`, `file_inbox`, `set_property` | Write; each stamps `updated` on the notes it changes |
+| `daily_append_thought`, `file_inbox`, `set_property` | Write; each stamps `updated` and triggers background embed (`start: false, update: true`) |
 
-Each tool runs the handler of the matching `llmos` command, and its
-description comes from that command's help. The server serves only the llmOS
-vault and its `llmos` qmd collection. Arguments come from a model, so each
-handler checks them again, every note must resolve to a real path inside the
-real vault root (symbolic links resolved), and there is no shell, move, create,
-or arbitrary-file tool. The vault model is read again when a note file
-changes on disk, so an edit made with `Write` is visible to the next `read`.
+Every tool argument is strictly validated before dispatch (`additionalProperties: false`,
+UTF-16 lengths, C0/DEL control-character checks, integer bounds, duplicate-key
+and lone-surrogate rejection, structured `lex:`/`vec:`/`hyde:`/`intent:` query
+validation). Every note path resolves inside the real vault root with symbolic
+links resolved. All JSON-RPC frames emit exclusively through the `McpWriter`
+service.
 
-The read tools exist to save tokens, so they can return less than a whole
-note. `read` takes `section` (the text under one heading) and
-`properties_only` (the frontmatter alone). `list` takes a required `folder`
-and returns only the properties of the notes under it unless
-`properties_only` is false. The session-start hook tells agents to use these
-tools before `Grep` and `Read`.
+Claude Code reads `.mcp.json` (`sh ${CLAUDE_PLUGIN_ROOT}/hooks/run-mcp.sh`).
+Codex reads `.codex-mcp.json` (`sh ./hooks/run-mcp.sh`, `cwd: "."`, with
+per-tool approval modes: read tools `approve`, write tools `prompt`).
+Antigravity reads `mcp_config.json` (`sh ${PLUGIN_ROOT}/hooks/run-mcp.sh`).
 
-The `search` tool asks the service first. When no service
-runs, the call starts one in the background and answers from the server's own
-qmd store, as the server did before the service existed. When the service
-cannot start or fails, the server keeps using its own store, so `llmos mcp`
-works the same without the service. `LLMOS_SERVICE=off` turns the service off.
+`hooks/run-mcp.sh` resolves the native `llmos` binary from `$LLMOS_BIN`,
+`dist/bin/llmos`, `~/.local/bin/llmos`, or `PATH` (rejecting `.ts`/`.js`/`.mjs`
+scripts) and runs `exec "$native_bin" mcp`. When no native binary is installed,
+it serves a minimal POSIX `sh` JSON-RPC 2.0 `setup` tool explaining how to run
+`scripts/install-native.sh`.
 
-Claude Code reads `.mcp.json`, which runs the committed launcher
-`${CLAUDE_PLUGIN_ROOT}/dist/mcp.js`. Codex reads `.codex-mcp.json` (named in
-`.codex-plugin/plugin.json`): Codex does not expand plugin-root variables, so
-it uses `cwd: "."`, which Codex joins to the plugin root, and it sets the
-approvals: read tools run without a prompt, write tools prompt. Antigravity
-(`agy`) reads `mcp_config.json`, which expands `${PLUGIN_ROOT}/dist/mcp.js`.
-Every manifest runs `bun --no-install --no-env-file --config=/dev/null`, so a
-session's project can never load its `.env`, `bunfig.toml` preload, or packages
-into the server.
+Hermes Agent lists `llmos mcp` under `mcp_servers` in each profile's
+`config.yaml`.
 
-The launcher (`cli/src/mcp-launcher.ts`) runs `llmos mcp` from the install
-that `~/.local/bin/llmos` links to, with `GGML_METAL_NO_RESIDENCY=1` (on
-macOS a process that loaded a qmd model aborts at exit without it). When the
-CLI is missing or predates the server, it serves one tool, `setup`, that says
-to run `setup-llmos`, so a session never shows a failed server. `llmos doctor`
-starts the same server and fails when it does not list every tool.
-
-Hermes Agent has no plugin manifest for the server: each Hermes profile lists
-`llmos mcp` under `mcp_servers` in its `config.yaml` (setup-llmos).
-
-Claude Code names the tools `mcp__plugin_llmos_llmos__<tool>`, and Codex and
-Hermes Agent `mcp__llmos__<tool>`. The PreToolUse matcher in `hooks.json`
-covers both names. Hermes does not read `hooks.json`, so its MCP write tools
-get no hook context; the tools stamp `updated` themselves.
+Claude Code names the tools `mcp__plugin_llmos_llmos__<tool>`, Codex and Hermes
+`mcp__llmos__<tool>`, and Antigravity `mcp_llmos_llmos_<tool>`.

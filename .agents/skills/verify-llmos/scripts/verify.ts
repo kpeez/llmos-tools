@@ -33,18 +33,73 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { McpClient } from "../../../../cli/test/mcp-client.ts";
+
+type RpcMessage = {
+  id?: number;
+  result?: Record<string, unknown>;
+  error?: { code: number; message: string };
+};
+
+class McpClient {
+  private buffer = "";
+  private next = 0;
+  private readonly waiting = new Map<number, (message: RpcMessage) => void>();
+
+  constructor(
+    private readonly write: (line: string) => void,
+    chunks: AsyncIterable<Uint8Array | string>,
+  ) {
+    void (async () => {
+      const decoder = new TextDecoder();
+      for await (const chunk of chunks) {
+        this.buffer += typeof chunk === "string" ? chunk : decoder.decode(chunk, { stream: true });
+        for (let at = this.buffer.indexOf("\n"); at >= 0; at = this.buffer.indexOf("\n")) {
+          const message = JSON.parse(this.buffer.slice(0, at)) as RpcMessage;
+          this.buffer = this.buffer.slice(at + 1);
+          if (message.id !== undefined) this.waiting.get(message.id)?.(message);
+        }
+      }
+    })();
+  }
+
+  request(method: string, params: unknown): Promise<RpcMessage> {
+    const id = ++this.next;
+    const reply = new Promise<RpcMessage>((done) => this.waiting.set(id, done));
+    this.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    return reply;
+  }
+
+  async initialize(clientName: string): Promise<Record<string, unknown>> {
+    const reply = await this.request("initialize", {
+      protocolVersion: "2025-06-18",
+      capabilities: {},
+      clientInfo: { name: clientName, version: "0" },
+    });
+    this.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`);
+    return reply.result as Record<string, unknown>;
+  }
+
+  async tools(): Promise<Record<string, unknown>[]> {
+    const reply = await this.request("tools/list", {});
+    return (reply.result as { tools: Record<string, unknown>[] }).tools;
+  }
+
+  async call(name: string, args: unknown): Promise<{ isError: boolean; text: string }> {
+    const reply = await this.request("tools/call", { name, arguments: args });
+    if (reply.error) return { isError: true, text: reply.error.message };
+    const result = reply.result as { isError?: boolean; content: { text: string }[] };
+    return { isError: result.isError === true, text: result.content[0]?.text ?? "" };
+  }
+}
 
 const SKILL = resolve(import.meta.dir, "..");
 const REPO = resolve(SKILL, "../../..");
 const CLI = join(REPO, "cli");
 const FIXTURES = join(CLI, "test", "fixtures");
-const BUNDLE = join(REPO, "dist", "hooks.js");
-const HOT_BUNDLE = join(REPO, "dist", "pre-tool-use.js");
 const HOOK_WRAPPER = join(REPO, "hooks", "run-hook.sh");
 const EVIDENCE_ROOT = join(REPO, "artifacts", "verify-llmos");
-const BUN_FLAGS = ["--no-env-file", "--config=/dev/null"];
-const NATIVE_BIN = process.env.LLMOS_BIN ? resolve(process.env.LLMOS_BIN) : null;
+const DEFAULT_NATIVE_BIN = join(REPO, "dist", "bin", "llmos");
+const NATIVE_BIN = process.env.LLMOS_BIN ? resolve(process.env.LLMOS_BIN) : DEFAULT_NATIVE_BIN;
 const NATIVE_HOOK_BIN = process.env.LLMOS_HOOK_BIN
   ? resolve(process.env.LLMOS_HOOK_BIN)
   : NATIVE_BIN;
@@ -178,28 +233,9 @@ function check(feature: string, name: string, ok: boolean, detail = ""): void {
   console.log(`${ok ? "PASS" : "FAIL"} ${feature}: ${name}${ok || !detail ? "" : ` (${detail})`}`);
 }
 
-const vault = (...argv: string[]): string[] => {
-  if (NATIVE_BIN) {
-    return isJsOrTs(NATIVE_BIN)
-      ? [process.execPath, ...BUN_FLAGS, NATIVE_BIN, ...argv]
-      : [NATIVE_BIN, ...argv];
-  }
-  return [process.execPath, ...BUN_FLAGS, join(CLI, "bin", "llmos.ts"), ...argv];
-};
+const vault = (...argv: string[]): string[] => [NATIVE_BIN, ...argv];
 
-const hookArgv = (event: string): string[] => {
-  if (NATIVE_HOOK_BIN) {
-    return isJsOrTs(NATIVE_HOOK_BIN)
-      ? [process.execPath, ...BUN_FLAGS, NATIVE_HOOK_BIN, event]
-      : ["sh", HOOK_WRAPPER, event];
-  }
-  return [
-    process.execPath,
-    ...BUN_FLAGS,
-    event === "pre-tool-use" || event === "guard-bash" ? HOT_BUNDLE : BUNDLE,
-    event,
-  ];
-};
+const hookArgv = (event: string): string[] => ["sh", HOOK_WRAPPER, event];
 
 // ---------------------------------------------------------------- launch
 
@@ -220,19 +256,13 @@ function launch(): State {
   for (const dir of ["home/.cache/qmd", "home/.config/qmd", "tmp", "bin"]) {
     mkdirSync(join(scratch, dir), { recursive: true });
   }
-  symlinkSync(process.execPath, join(scratch, "bin", "bun"));
+  writeFileSync(
+    join(scratch, "home/.config/qmd/index.yml"),
+    `collections:\n  llmos:\n    path: ${state.vault}\n    pattern: "**/*.md"\n`,
+  );
   writeFileSync(join(run, "state.json"), JSON.stringify(state, null, 2));
-  const add = record(state, "launch", "qmd-collection-add", [
-    process.execPath,
-    ...BUN_FLAGS,
-    join(CLI, "bin", "qmd.ts"),
-    "collection",
-    "add",
-    state.vault,
-    "--name",
-    "llmos",
-  ]);
-  if (add.code !== 0) fail(`qmd collection add failed: ${add.err}`);
+  const add = record(state, "launch", "qmd-collection-add", vault("reindex", "--no-embed"));
+  if (add.code !== 0) fail(`qmd index initialization failed: ${add.err}`);
   console.log(`launched: evidence ${run}\n          scratch  ${scratch}`);
   return state;
 }
@@ -241,13 +271,7 @@ function launch(): State {
 
 function doctor(state: State): boolean {
   const problems: string[] = [];
-  if (!process.versions.bun?.startsWith("1.4.")) problems.push(`bun ${process.versions.bun}`);
-  const required = [
-    state.vault,
-    state.claims,
-    join(CLI, "node_modules"),
-    ...(NATIVE_HOOK_BIN ? [HOOK_WRAPPER] : [BUNDLE, HOT_BUNDLE]),
-  ];
+  const required = [state.vault, state.claims, HOOK_WRAPPER];
   for (const path of required) {
     if (!existsSync(path)) problems.push(`missing ${path}`);
   }
@@ -455,45 +479,17 @@ const claimsLint: Feature = (state) => {
 
 const sourceCapture: Feature = (state) => {
   const f = "source-capture";
-  const result = record(state, f, "arxiv-replayed", [
-    process.execPath,
-    ...BUN_FLAGS,
-    join(SKILL, "scripts", "source-offline.ts"),
-    state.vault,
-    "1811.00743",
-  ]);
-  const folder = join(state.vault, "raw", "arxiv-1811.00743v2");
+  // Run offline recorded-web-fixture tests through the Blood `llmos_sources` crate
+  // (zero SSRF backdoors in the production binary, zero cli/src imports).
+  const offline = record(state, f, "blood-sources-offline", ["blood", "test", "llmos_sources"], {
+    cwd: join(REPO, "blood"),
+    env: { ...process.env, HOME: join(state.scratch, "home") },
+  });
   check(
     f,
-    "capture exits 0 and prints Captured",
-    result.code === 0 && result.out.startsWith("Captured: arxiv:1811.00743v2"),
-    result.out,
-  );
-  const manifest = existsSync(join(folder, "source.md"))
-    ? readFileSync(join(folder, "source.md"), "utf8")
-    : "";
-  check(
-    f,
-    "source.md holds the manifest",
-    manifest.includes("source_id: arxiv:1811.00743v2") && manifest.includes("sha256_raw"),
-  );
-  check(
-    f,
-    "raw.html and assets/ exist",
-    existsSync(join(folder, "raw.html")) && existsSync(join(folder, "assets")),
-  );
-  const again = record(state, f, "arxiv-again", [
-    process.execPath,
-    ...BUN_FLAGS,
-    join(SKILL, "scripts", "source-offline.ts"),
-    state.vault,
-    "1811.00743",
-  ]);
-  check(
-    f,
-    "a second capture changes nothing and exits 0",
-    again.code === 0 && /already/i.test(again.out),
-    again.out,
+    "llmos_sources offline fixture tests pass",
+    offline.code === 0 && offline.out.includes("passed="),
+    offline.err || offline.out.slice(-200),
   );
   const refuse = record(
     state,

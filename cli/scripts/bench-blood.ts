@@ -25,14 +25,41 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { run } from "../src/run.ts";
 
 const CLI_DIR = resolve(import.meta.dir, "..");
 const REPO_ROOT = resolve(CLI_DIR, "..");
 const FIXTURE_VAULT = join(CLI_DIR, "test", "fixtures", "vault");
-const DEFAULT_LLMOS_BIN = join(CLI_DIR, "bin", "llmos.ts");
+const DEFAULT_LLMOS_BIN = join(REPO_ROOT, "dist", "bin", "llmos");
 const DEFAULT_HOOK_SH = join(REPO_ROOT, "hooks", "run-hook.sh");
-const DEFAULT_PRE_TOOL_USE_JS = join(REPO_ROOT, "dist", "pre-tool-use.js");
+const DEFAULT_PRE_TOOL_USE_JS = join(REPO_ROOT, "dist", "bin", "llmos");
+
+function run(
+  cmd: string[],
+  opts: {
+    cwd?: string;
+    env?: Record<string, string | undefined>;
+    stdin?: string | Uint8Array;
+    stdout?: "pipe" | "inherit" | "ignore";
+    stderr?: "pipe" | "inherit" | "ignore";
+    timeoutMs?: number;
+  } = {},
+): { exitCode: number; stdout: Buffer; stderr: Buffer } {
+  const input = typeof opts.stdin === "string" ? new TextEncoder().encode(opts.stdin) : opts.stdin;
+  const res = Bun.spawnSync({
+    cmd,
+    cwd: opts.cwd,
+    env: opts.env,
+    stdin: input,
+    stdout: opts.stdout ?? "pipe",
+    stderr: opts.stderr ?? "pipe",
+    timeout: opts.timeoutMs,
+  });
+  return {
+    exitCode: res.exitCode ?? 1,
+    stdout: Buffer.from(res.stdout ?? []),
+    stderr: Buffer.from(res.stderr ?? []),
+  };
+}
 const BENCH_TIMEOUT_MS = 120_000;
 const SINGLE_RUN_TIMEOUT_MS = 30_000;
 

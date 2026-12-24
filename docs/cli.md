@@ -8,32 +8,29 @@ On a new host, `cli/scripts/bootstrap.sh <vault root>` from a checkout installs
 the CLI, sets the vault root (any path, such as the root of the vault's own Git
 repository), installs the plugin for each agent on `PATH`, and runs
 `llmos doctor`. The `setup-llmos` skill also
-installs the CLI. By hand, from a checkout or the plugin root, with `bun` on
-`PATH`:
+installs the CLI. By hand, install a release archive with `scripts/install-native.sh`:
 
 ```sh
-bun <checkout>/cli/scripts/install.ts
+sh <checkout>/scripts/install-native.sh
 ```
 
-This copies the plugin root to `~/.local/share/llmos/<version>/`, installs the
-dependencies of its `cli/` folder there, links `llmos` and `qmd` into
-`~/.local/bin/`, and, as its last step, points `~/.local/share/llmos/current`
-at the new version. Hermes Agent runs its plugin through `current`. The `qmd`
-is the version the CLI imports (`@tobilu/qmd`, pinned in `cli/package.json`);
-keep it the only `qmd` on `PATH`.
+This verifies the release archive's SHA-256 against `SHA256SUMS.txt`, stages
+`~/.local/share/llmos/<version>/bin/llmos` and its bundled native libraries,
+links `~/.local/bin/llmos`, and points `~/.local/share/llmos/current` at the
+new version. Hermes Agent runs its plugin through `current`. To build from a
+checkout instead, run `just -f cli/justfile blood-build`.
 
 ## `llmos`
 
 Every `llmos` command resolves the vault root, runs a handler that
 returns a result, and prints JSON, so agents get predictable, parseable
 output for reads, listings, moves, links, daily notes, inbox filing, graph
-neighbors, search, and vault health checks. The command registry
-(`cli/src/commands.ts`) is the one source of each command's help and of
-`skills/vault-cli/references/commands.md`, the routing table skills use to
-pick the right verb (`bun bin/llmos.ts docs`, run from `cli/`, renders it).
+neighbors, search, and vault health checks. The command registry lives in the Blood workspace (`blood/crates/llmos-cli/`).
+`skills/vault-cli/references/commands.md` is the routing table skills use to
+pick the right verb.
 
-Vault-root resolution lives in `cli/src/root.ts`, which the CLI, the digest, the
-hooks, and the MCP server share, so they agree on where the vault is.
+Vault-root resolution lives in `blood/crates/llmos-core/`, which the CLI, the
+digest, the hooks, and the MCP server share, so they agree on where the vault is.
 
 ## Subcommands and scripts
 
@@ -46,25 +43,21 @@ hooks, and the MCP server share, so they agree on where the vault is.
   not running, or running with its loaded models), and each Hermes profile
   (`hermes-profile-<name>`: wired to llmOS or not).
 - **`llmos audit`** — audits frontmatter contracts across the vault; read-only.
-- **`llmos fmt [paths...] [--check]`** — formats notes with the rules of the
-  [Obsidian Linter](https://github.com/platers/obsidian-linter) plugin and the
-  vault's own Linter settings (`.obsidian/plugins/obsidian-linter/data.json`),
-  so the result matches Obsidian's lint-on-save. It runs the rules again until
-  a pass changes nothing (at most 5 passes; else the note is `failed`). It skips `raw/`, dot folders,
+- **`llmos fmt [paths...] [--check]`** — formats notes with native rules
+  implemented in `blood/crates/llmos-fmt/` matching the vault's
+  [Obsidian Linter](https://github.com/platers/obsidian-linter) settings
+  (`.obsidian/plugins/obsidian-linter/data.json`), so the result matches
+  Obsidian's lint-on-save. It runs the rules again until a pass changes nothing
+  (at most 5 passes; else the note is `failed`). It skips `raw/`, dot folders,
   and the Linter's ignored folders and files, and it fails when the vault has
-  no Linter settings. It also fails, before it reads a note, when the vault's
-  `.obsidian/plugins/obsidian-linter/manifest.json` is missing or names another
-  Linter version than the dependency. `--check` writes nothing and exits 1 when a note would
-  change. The plugin is the `obsidian-linter` GitHub dependency, pinned to the
-  commit of one release in `cli/package.json`, the release the vault's Obsidian
-  has installed. `cli/src/fmt.ts` loads its rules at run time
-  behind a stub of the `obsidian` module, so no committed bundle holds it.
-  Bump the pin with `bun add github:platers/obsidian-linter#<full commit ID>`
-  (the commit of the release tag, not the tag name), then run `bun test test/fmt.test.ts`.
+  no Linter settings. `--check` writes nothing and exits 1 when a note would
+  change.
 - **`llmos daily activity`** — writes the machine-owned `## Projects` block of
   daily notes from GitHub activity. Deterministic: fetch → hash → one model
   call → verify → write. It runs the model as an opencode agent with every
   tool denied.
-- **`cli/scripts/`** — `install.ts`, the CLI install, `bootstrap.sh`, and `gen-marketplaces.ts`,
-  which writes the marketplace catalogs at the repository root (`just gen`;
-  `just check` fails when a catalog is stale).
+- **`cli/scripts/`** — `bootstrap.sh`, `release.ts`, `gen-marketplaces.ts`
+  (writes the marketplace catalogs at the repository root; `just gen`, and
+  `just check` fails when a catalog is stale), `parity-oracle.ts`, and
+  `bench-blood.ts`.
+- **`scripts/`** — `build-release.sh` and `install-native.sh`.

@@ -13,35 +13,30 @@ sessions may retain their previous plugin definitions.
 
 ## How they run
 
-`hooks/hooks.json` wires four lifecycle events through `hooks/run-hook.sh` to
-two files that `bun build` bundles from `cli/src/hooks/`. The wrapper runs from
-the plugin cache with no install step, resolves `bun` across `$PATH`,
-`~/.bun/bin`, and `mise` installs (fixing GUI hosts whose `$PATH` omits user
-tool directories), and fast-exits in POSIX `sh` on non-vault `PreToolUse` and
-`PostToolUse` calls. The same command form serves Claude and Codex: each entry
-names its event on the command line, and the JSON payload arrives on stdin. The
-`hooks.json` at the repository root is the Antigravity copy: it runs the same
-wrapper under Antigravity's tool names and adds `PreInvocation` to drain any
-vault guidance or authoring findings queued by `PreToolUse` or `PostToolUse`
-into an `injectSteps` `systemMessage`.
+`hooks/hooks.json` wires lifecycle events through `hooks/run-hook.sh` to the
+native `llmos` binary (`llmos hook <event>`). The wrapper runs from the plugin
+cache with no install step, resolves `llmos` from `$LLMOS_BIN`,
+`$root/dist/bin/llmos`, `~/.local/bin/llmos`, or `$PATH`, and refuses `.ts`,
+`.js`, or `.mjs` targets. When no native binary is installed, it fails open so
+tool calls are never blocked (and returns valid JSON for Antigravity). The same
+command form serves Claude and Codex: each entry names its event on the command
+line, and the JSON payload arrives on stdin. The `hooks.json` at the repository
+root is the Antigravity copy: it runs the same wrapper under Antigravity's tool
+names and adds `PreInvocation` to drain any vault guidance or authoring findings
+queued by `PreToolUse` or `PostToolUse` into an `injectSteps` `systemMessage`.
 
-- `dist/pre-tool-use.js` (from `pre-tool-use.ts`) serves `pre-tool-use`,
-  `guard-bash`, and Antigravity `pre-invocation`. Because it sits on the
-  per-call path, the bundle holds only the path resolution, the guard, and the
-  pending-context drain: no YAML, memory, or vault-model code.
-  Bun loads a bundle before it runs, so a small bundle starts faster.
-  `dist/shell-grammar.js` holds the shell parser (`unbash`) and its check. The
-  guard loads it only when a command names `mv`, `rm`, `find`, or
-  `obsidian-cli`. When that
-  bundle fails to load, the guard falls back to its older token check. The
-  grammar check reads at most 20,000 entries of a folder; a larger folder counts
-  as holding a note, so the guard denies the call (it fails closed). It skips
-  dot folders (`.trash`) and `node_modules`, and it approves a plain `rm`, `mv`, or
-  `git rm` of a symbolic link to the vault when the path has no trailing slash,
-  because that removes only the link. `find` and a command that lists paths for
-  `xargs` follow the link, so the guard denies them.
-- `dist/hooks.js` (from `main.ts`) serves `session-start`, `post-tool-use`,
-  and `stop`.
+- `llmos hook pre-tool-use`, `llmos hook guard-bash`, and Antigravity
+  `llmos hook pre-invocation` run the path resolution, shell guard, and
+  pending-context drain. The shell guard parses commands in `llmos-hooks`
+  (`blood/crates/llmos-hooks/`) and checks `mv`, `rm`, `find`, and
+  `obsidian-cli`. It reads at most 20,000 entries of a folder; a larger folder
+  counts as holding a note, so the guard denies the call (fails closed). It
+  skips dot folders (`.trash`) and `node_modules`, and approves a plain `rm`,
+  `mv`, or `git rm` of a symbolic link to the vault when the path has no
+  trailing slash, because that removes only the link. `find` and a command that
+  lists paths for `xargs` follow the link, so the guard denies them.
+- `llmos hook session-start`, `llmos hook post-tool-use`, and `llmos hook stop`
+  handle session setup, frontmatter stamping, and post-turn reindexing.
 
 ```sh
 sh "$CLAUDE_PLUGIN_ROOT"/hooks/run-hook.sh pre-tool-use
@@ -55,28 +50,28 @@ decision). The context goes to stdout as before. A failure of one part never
 hides the other. The `guard-bash` event stays for a caller that sends only
 shell commands (the Hermes adapter).
 
-The two flags stop Bun from loading the session's project `.env` and
-`bunfig.toml` (whose `preload` scripts would otherwise run in every hook).
-
 | Event                    | Hook event      | Source        | Purpose                                                                                                     |
 | ------------------------ | --------------- | ------------- | ----------------------------------------------------------------------------------------------------------- |
-| SessionStart             | `session-start` | `session-context.ts`, `cloud.ts`, `links.ts` | Links a vault project's agent folders, then supplies vault context inside the vault and repositories with linked vault docs; in a cloud session, first fast-forwards the vault checkout to `origin/main` and links each attached repository; in a local session, first fetches and fast-forwards the vault's shared memory (`sync.ts`) |
-| PreToolUse (reads/edits) | `pre-tool-use`  | `context.ts`  | Resolves target paths, supplies retrieval context on reads and the authoring contract before writes          |
-| PreToolUse (MCP writes)  | `pre-tool-use`  | `context.ts`  | Supplies the schema and authoring contract before `daily_append_thought`, `file_inbox`, and `set_property` |
-| PreToolUse (Bash)        | `pre-tool-use` (the guard part) | `guard.ts`    | Denies `obsidian-cli` note verbs without `file=`/`path=` and raw `mv`/`rm`/`find -delete` of vault notes, also inside wrappers, `bash -c`, and `$( )` (exit 2, reason on stderr) |
-| PostToolUse (Write/Edit) | `post-tool-use` | `stamp.ts`    | Normalizes and stamps frontmatter, reports authoring findings, and sets the dirty flag for every vault note the tool wrote, stamped or not; gives a shared memory topic note `metadata.node_type: memory` when it lacks it, and leaves memory notes otherwise unstamped and unchecked, except that every vault note, memory notes included, gets a finding when its frontmatter is not valid YAML |
-| Stop                     | `stop`          | `stop.ts`, `sync.ts` | Updates the keyword index **iff** the dirty flag is set, by this turn or by any other process: `llmos reindex --no-embed` (the `llmos` collection, and `memory` when it exists), else `qmd update -c llmos` (qmd scans every collection); then triggers background embedding for `llmos` through the warm llmOS service (starting `llmos service serve --embed llmos` detached when down, or `qmd embed -c llmos` when `llmos` is absent). Then commits changed shared project memory and pushes it |
+| SessionStart             | `session-start` | `llmos-hooks` | Links a vault project's agent folders, then supplies vault context inside the vault and repositories with linked vault docs; in a cloud session, first fast-forwards the vault checkout to `origin/main` and links each attached repository |
+| PreToolUse (reads/edits) | `pre-tool-use`  | `llmos-hooks` | Resolves target paths, supplies retrieval context on reads and the authoring contract before writes          |
+| PreToolUse (MCP writes)  | `pre-tool-use`  | `llmos-hooks` | Supplies the schema and authoring contract before `daily_append_thought`, `file_inbox`, and `set_property` |
+| PreToolUse (Bash)        | `pre-tool-use` (the guard part) | `llmos-hooks` | Denies `obsidian-cli` note verbs without `file=`/`path=` and raw `mv`/`rm`/`find -delete` of vault notes, also inside wrappers, `bash -c`, and `$( )` (exit 2, reason on stderr) |
+| PostToolUse (Write/Edit) | `post-tool-use` | `llmos-hooks` | Normalizes and stamps frontmatter, reports authoring findings, and sets the dirty flag for every vault note the tool wrote, stamped or not; gives a shared memory topic note `metadata.node_type: memory` when it lacks it, and leaves memory notes otherwise unstamped and unchecked, except that every vault note, memory notes included, gets a finding when its frontmatter is not valid YAML |
+| Stop                     | `stop`          | `llmos-hooks` | Updates the keyword index **iff** the dirty flag is set, by this turn or by any other process: `llmos reindex --no-embed` (the `llmos` collection, and `memory` when it exists), else `qmd update -c llmos` (qmd scans every collection); then triggers background embedding for `llmos` through the warm llmOS service (starting `llmos service serve --embed llmos` detached when down, or `qmd embed -c llmos` when `llmos` is absent) |
 
 ## OpenCode
 
 OpenCode 2 does not read `hooks/hooks.json`. The adapter plugin in
-`opencode/llmos.ts` (TypeScript, installed as a real file in
-`~/.config/opencode/plugins/`) runs the same bundles from the installed plugin
-(`~/.local/share/llmos/current/dist/`, or `$LLMOS_PLUGIN_ROOT`). It sends the
-payload the bundles read for Claude Code (OpenCode tools `shell`, `read`,
-`grep`, `glob`, `write`, and `edit` mapped to `Bash`, `Read`, `Grep`, `Glob`,
-`Write`, and `Edit`) and sets `PLUGIN_ROOT=~/.config/opencode/plugins/llmos`,
-so the heartbeat names `opencode`. Setup is in `setup-llmos` ("OpenCode").
+`opencode/llmos.ts` (installed as a real file in
+`~/.config/opencode/plugins/`) runs the native `llmos` binary
+(`llmos hook <event>`), resolved from `$LLMOS_BIN`,
+`$LLMOS_PLUGIN_ROOT/dist/bin/llmos`, `~/.local/share/llmos/current/bin/llmos`,
+`~/.local/bin/llmos`, or `$PATH`. It sends the payload the hooks read for Claude
+Code (OpenCode tools `shell`, `read`, `grep`, `glob`, `write`, and `edit`
+mapped to `Bash`, `Read`, `Grep`, `Glob`, `Write`, and `Edit`) and sets
+`PLUGIN_ROOT=~/.config/opencode/plugins/llmos`, so the heartbeat names
+`opencode`. When no native binary is found, it fails open. Setup is in
+`setup-llmos` ("OpenCode").
 
 | OpenCode hook | Hook event | When |
 | --- | --- | --- |
@@ -96,14 +91,15 @@ has no `workdir`.
 ## Hermes Agent
 
 Hermes Agent does not read `hooks/hooks.json`. The adapter plugin in
-`hermes/` (Python, standard library only) runs the same bundles: `dist/pre-tool-use.js`
-or `dist/hooks.js` for each Hermes hook, sends the payload the bundle reads for Claude Code
-(Hermes tool names mapped to `Bash`, `Read`, `Grep`, `Write`, `Edit`, or
-`apply_patch`), and sets `PLUGIN_ROOT=~/.hermes/plugins/llmos` so the
+`hermes/` (Python, standard library only) runs the native `llmos` binary
+(`llmos hook <event>`) for each Hermes hook, sends the payload the hooks read
+for Claude Code (Hermes tool names mapped to `Bash`, `Read`, `Grep`, `Write`,
+`Edit`, or `apply_patch`), and sets `PLUGIN_ROOT=~/.hermes/plugins/llmos` so the
 heartbeat names `hermes`. Each Hermes profile links
 `~/.local/share/llmos/current/hermes` into its own `plugins/` folder and
-enables it (setup-llmos, "Hermes Agent"). `install.ts` moves `current` to each
-new install, so Hermes runs an installed copy, never a checkout.
+enables it (setup-llmos, "Hermes Agent"). `scripts/install-native.sh` moves
+`current` to each new install, so Hermes runs an installed copy, never a
+checkout. When no native binary is found, the adapter fails open.
 
 | Hermes hook | Hook event | When |
 | --- | --- | --- |
@@ -134,7 +130,8 @@ scope comes from the session's folder (`cwd`, then `TERMINAL_CWD`, else
 `personal`). Subagent, cron, and flush sessions read memory but never write
 it. `llmos doctor` fails a profile without `memory.provider: llmos`.
 
-The stamp writes through the frontmatter serializer in `cli/src/frontmatter.ts`,
+The stamp writes through the frontmatter serializer in
+`blood/crates/llmos-core/src/frontmatter.blood`,
 so block scalars, comments, and nested maps keep their data. A note without a
 frontmatter block, with a block the serializer refuses, or with invalid UTF-8
 is left unchanged. When a vault note's frontmatter block is not valid YAML, in
@@ -149,8 +146,8 @@ list item, gets no finding.
 
 Every vault write sets the vault's dirty flag, `dirty/<vault hash>` in the
 llmOS state folder (`$XDG_STATE_HOME/llmos`, else `~/.local/state/llmos`;
-`cli/src/dirty.ts`): the headless writes of the CLI and the MCP write tools
-(`cli/src/write.ts`), a `llmos source add` capture, an obsidian-cli move or
+`blood/crates/llmos-core/src/dirty.blood`): the headless writes of the CLI and the MCP write tools
+(`llmos-vault`), a `llmos source add` capture, an obsidian-cli move or
 create, and the stamp hook for a harness's own Write or Edit. The flag is not
 per session, because an MCP server or CLI process does not know the session
 and every session shares the index. So the next Stop of any session
@@ -253,7 +250,7 @@ add a line to the plain-text context. With `LLMOS_ROOT` unset, the hook stays si
 
 Shared agent memory lives in `repisodic` rather than vault `projects/<project>/memory/`
 files, so the session-start and Stop hooks do not pull, inject, provision, or push
-Markdown memory notes. Each hook still runs under a deadline (`src/hook-limits.ts`):
+Markdown memory notes. Each hook still runs under a deadline (`blood/crates/llmos-hooks/src/hook_limits.blood`):
 its `hooks.json` timeout less half a second. The Stop timeout is 30 seconds, and each
 reindex call gets 10 seconds (`llmos reindex --no-embed`, then `qmd update` when the
 first call fails without a timeout). A timed-out reindex keeps the dirty flag for the
@@ -262,13 +259,13 @@ did not link.
 
 Because a hook that cannot start fails silently, the session-start hook
 records a heartbeat per agent in `${XDG_STATE_HOME:-~/.local/state}/llmos/hooks.json`
-(time, Bun version, bundle SHA-256, plugin root), and `llmos doctor` fails
+(time, binary version, SHA-256, plugin root), and `llmos doctor` fails
 for an agent whose installed hooks have not run. See the `setup-llmos`
 skill.
 
-After changing `cli/src/hooks/` or `cli/src/mcp-launcher.ts`, rebuild both bundles
-with `just hooks` (from `cli/`) and commit them; `just check` fails when one is stale. `bun test/hooks/bench.ts
-<vault-copy>` times every event.
+After changing `blood/crates/llmos-hooks/`, rebuild the native binary with
+`just blood-build` (from `cli/`). `just check` runs Blood checks, tests, and
+`parity-oracle`.
 
 Hooks observe supported tool calls, not all filesystem access. Direct file
 tools and patch edits have explicit targets; simple shell reads can be
