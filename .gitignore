@@ -8,16 +8,11 @@ __pycache__/
 .ty_cache/
 *.egg-info/
 build/
-# Only the committed hook and MCP launcher bundles belong in dist/.
-dist/*
-!dist/hooks.js
-!dist/pre-tool-use.js
-!dist/shell-grammar.js
-!dist/mcp.js
+# Local build output (shipped plugins carry no JS bundles).
+dist/
 .DS_Store
 artifacts
 node_modules/
-.tear-failures/
 # Blood compiler store, build output, and compiled native binaries.
 blood/.blood/
 blood/target/

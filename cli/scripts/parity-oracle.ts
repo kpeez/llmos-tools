@@ -3,10 +3,10 @@
 /**
  * Cross-runtime differential parity oracle for the llmOS CLI and hooks.
  *
- * Replays the contract CLI commands in `cli/test/contract/snapshots/` against
- * `LLMOS_BIN` (defaults to `cli/bin/llmos.ts`) and hook parity cases from
- * `cli/test/hooks/` against `LLMOS_HOOK_BIN` (defaults to `dist/pre-tool-use.js`
- * and `dist/hooks.js`). All runs use isolated fixture copies in `mktemp -d`.
+ * Replays the contract CLI commands in `cli/test/contract/snapshots/` and hook
+ * parity cases against `LLMOS_BIN` (defaults to the built native binary at
+ * `artifacts/bin/llmos` and `LLMOS_HOOK_BIN`, which defaults to `LLMOS_BIN`).
+ * All runs use isolated fixture copies in `mktemp -d`.
  *
  * Usage:
  *   bun scripts/parity-oracle.ts [--out FILE] [--suite all|contract|hooks]

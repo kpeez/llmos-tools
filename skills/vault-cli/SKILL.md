@@ -29,19 +29,19 @@ in its place means the CLI is not installed; run `setup-llmos`.
 
 ## The CLI
 
-`llmos` is a TypeScript CLI run by Bun. Its command registry
-(`cli/src/commands.ts`) is the single source of truth for every verb's
-parameters, behavior, and output shape. Discovery is two hops: this table
-tells you which verb to run, `llmos <cmd> --help` tells you everything
-else.
+`llmos` is a native Blood binary. Its command registry
+(`blood/crates/llmos-cli/registry.blood`) is the single source of truth for
+every verb's parameters, behavior, and output shape. Discovery is two hops:
+this table tells you which verb to run, `llmos <cmd> --help` tells you
+everything else.
 
 Reads, deletes, and content or property writes work with Obsidian closed:
 writes are atomic file writes in the canonical frontmatter form, and `delete`
 moves a note into `.trash/` by an exclusive rename that never overwrites.
 Only `move` and `file-inbox` need the running app; they confirm
 `alwaysUpdateLinks` is enabled, verify the destination on disk afterwards,
-and exit 3 when the app is not running. `search` and `reindex` use qmd's
-index through its SDK.
+and exit 3 when the app is not running. `search` and `reindex` read and update
+the qmd SQLite/sqlite-vec index natively through `llmos-qmd`.
 
 Search stays current after writes. After each turn that changed the vault,
 the plugin's Stop hook runs `llmos reindex --no-embed` to refresh keyword
@@ -132,7 +132,7 @@ registry -- never hand-edit either. After changing a command's help text or
 adding a command, run from `cli/`:
 
 ```sh
-bun bin/llmos.ts docs
+just blood-build && ../artifacts/bin/llmos docs
 ```
 
-`bun test` fails while either file is stale.
+`just blood-test` fails while either file is stale.

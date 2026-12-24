@@ -24,7 +24,7 @@ Before calling a change complete, run each matching recipe from `cli/`:
 
 - `just check` runs `blood-version`, `blood-check`, `blood-test`, `drift`, `types`, `lint`, `test`, `packaging-test`, `parity-oracle`, `release-check`, and `attribution`.
 - `just verify-llmos` builds the release native `llmos` binary and drives CLI, MCP server, hooks, and service on a scratch fixture copy, writing evidence to `artifacts/verify-llmos/<timestamp>/`.
-- Model checks (`verify-daily-digest`, `verify-memory-sync`, `verify-llmos-service`, and `llmos_core.lock`) run directly inside `blood test` via `pkg/verify` and `std.sys.SimFs`.
+- Model checks (daily-digest, memory-sync, `llmos-service`, and `llmos_core.lock`) run directly inside `blood test` via `pkg/verify` and `std.sys.SimFs`.
 
 ## Contract and invariants
 
