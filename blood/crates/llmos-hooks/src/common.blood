@@ -1,0 +1,814 @@
+namespace llmos_hooks
+
+// Layout constants matching cli/src/layout.ts and cli/src/mcp-names.ts.
+pub const COLLECTION: str = "llmos"
+pub const SERVER_NAME: str = "llmos"
+pub const DAILY_DIR: str = "daily"
+pub const RAW_DIR: str = "raw"
+pub const SCHEMA_NOTE: str = "schema.md"
+pub const AUTHORING_NOTE: str = "authoring.md"
+pub const MAX_SYMLINKS: u64 = 40
+
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+pub fn to_ascii_lower(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for i in 0..bs.len {
+        let c = bs[i]
+        if c >= 65 && c <= 90 {
+            out.push_byte(c + 32)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn has_prefix(s: str, prefix: str) -> bool {
+    s.starts_with(prefix)
+}
+
+pub fn has_suffix(s: str, suf: str) -> bool {
+    s.ends_with(suf)
+}
+
+pub fn trim_trailing_slashes(s: str) -> str {
+    let bs: [u8] = s
+    let end = bs.len
+    while end > 0 && bs[end - 1] == 47 {
+        end -= 1
+    }
+    let v: view str = s[0..end]
+    v.to_owned()
+}
+
+pub fn path_basename(s: str) -> str {
+    let bs: [u8] = s
+    let cut: u64 = 0
+    for i in 0..bs.len {
+        if bs[i] == 47 {
+            cut = i + 1
+        }
+    }
+    let v: view str = s[cut..bs.len]
+    v.to_owned()
+}
+
+pub fn path_dirname(s: str) -> str {
+    let bs: [u8] = s
+    let last: Option<u64> = .None
+    for i in 0..bs.len {
+        if bs[i] == 47 {
+            last = .Some(i)
+        }
+    }
+    match last {
+        .None => ".",
+        .Some(0) => "/",
+        .Some(idx) => {
+            let v: view str = s[0..idx]
+            v.to_owned()
+        },
+    }
+}
+
+pub fn suffix(path: str) -> str {
+    let base = path_basename(path)
+    let bs: [u8] = base
+    let dot: Option<u64> = .None
+    for i in 0..bs.len {
+        if bs[i] == 46 {
+            dot = .Some(i)
+        }
+    }
+    match dot {
+        .Some(idx) if idx > 0 => {
+            let v: view str = base[idx..bs.len]
+            to_ascii_lower(v.to_owned())
+        },
+        _ => "",
+    }
+}
+
+// Matches `^projects/[^/]+/memory/.+\.md$`.
+pub fn is_memory_note(rel: str) -> bool {
+    is_shared_memory_path(rel) && rel.ends_with(".md")
+}
+
+// Matches `^projects/[^/]+/memory/.+`.
+pub fn is_shared_memory_path(rel: str) -> bool {
+    if !rel.starts_with("projects/") {
+        return false
+    }
+    let rest_v: view str = rel[9..rel.len()]
+    let rest = rest_v.to_owned()
+    let bs: [u8] = rest
+    let slash: Option<u64> = .None
+    for i in 0..bs.len {
+        if bs[i] == 47 {
+            slash = .Some(i)
+            break
+        }
+    }
+    let .Some(sidx) = slash else { return false }
+    if sidx == 0 {
+        return false
+    }
+    let after_v: view str = rest[(sidx + 1)..bs.len]
+    let after = after_v.to_owned()
+    after.starts_with("memory/") && after.len() > 7
+}
+
+pub fn is_write_tool_name(name: str) -> bool {
+    name == "daily_append_thought" || name == "file_inbox" || name == "set_property"
+}
+
+pub fn is_mcp_write_tool(tool_name: str, tool_input_json: str) -> bool {
+    if tool_name == "mcp__llmos__daily_append_thought"
+        || tool_name == "mcp__llmos__file_inbox"
+        || tool_name == "mcp__llmos__set_property"
+        || tool_name == "mcp__plugin_llmos_llmos__daily_append_thought"
+        || tool_name == "mcp__plugin_llmos_llmos__file_inbox"
+        || tool_name == "mcp__plugin_llmos_llmos__set_property"
+        || tool_name == "mcp_llmos_daily_append_thought"
+        || tool_name == "mcp_llmos_file_inbox"
+        || tool_name == "mcp_llmos_set_property"
+        || tool_name == "mcp_llmos_llmos_daily_append_thought"
+        || tool_name == "mcp_llmos_llmos_file_inbox"
+        || tool_name == "mcp_llmos_llmos_set_property"
+    {
+        return true
+    }
+    if tool_name != "call_mcp_tool" {
+        return false
+    }
+    let bs: [u8] = tool_input_json
+    let cur = std.json.Cursor.new(bs)
+    let sn = cur.opt_str("ServerName") catch { std.json.Bad { .. } => return false }
+    let tn = cur.opt_str("ToolName") catch { std.json.Bad { .. } => return false }
+    match (sn, tn) {
+        (.Some(s), .Some(t)) => (s == SERVER_NAME || s == "llmos_llmos") && is_write_tool_name(t),
+        _ => false,
+    }
+}
+
+pub fn join_path(base: str, name: str) -> str {
+    if name.starts_with("/") {
+        return name.clone()
+    }
+    if base.ends_with("/") {
+        "$base$name"
+    } else {
+        "$base/$name"
+    }
+}
+
+pub fn is_under(path: str, root: str) -> bool {
+    if path == root {
+        return true
+    }
+    let pref = if root.ends_with("/") { root.clone() } else { "$root/" }
+    path.starts_with(pref)
+}
+
+pub fn expand_user(path: str) -> str needs { std.sys.Env } {
+    let raw_home = std.sys.Env.var("HOME") ?? ""
+    let home = trim_trailing_slashes(raw_home)
+    if path == "~" {
+        return if home.is_empty() { "/" } else { home }
+    }
+    if path.starts_with("~/") {
+        let rest_v: view str = path[1..path.len()]
+        return "$home${rest_v.to_owned()}"
+    }
+    path.clone()
+}
+
+pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind == .Dir
+}
+
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind == .File
+}
+
+pub fn is_symlink(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    st.kind == .Symlink
+}
+
+pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.stat(path)).is_ok()
+}
+
+// Resolve symlinks and `..` one component at a time without calling realpath(3),
+// keeping non-existent leaf components as written.
+pub fn realpath_nofollow(path: str) -> Option<str> needs { std.sys.Fs } {
+    if !path.starts_with("/") {
+        return .None
+    }
+    let pending: Vec<str> = []
+    for seg in path.split("/") {
+        pending.push(seg.clone())
+    }
+    let resolved = ""
+    let links: u64 = 0
+    while !pending.is_empty() {
+        let name = pending[0].clone()
+        let next_pending: Vec<str> = []
+        for i in 1..pending.len() {
+            next_pending.push(pending[i].clone())
+        }
+        pending = next_pending
+        if name.is_empty() || name == "." {
+            continue
+        }
+        if name == ".." {
+            let bs: [u8] = resolved
+            let cut: u64 = 0
+            for i in 0..bs.len {
+                if bs[i] == 47 {
+                    cut = i
+                }
+            }
+            let rv: view str = resolved[0..cut]
+            resolved = rv.to_owned()
+            continue
+        }
+        let next = "$resolved/$name"
+        let link_target: Option<str> = .None
+        if links < MAX_SYMLINKS {
+            if (try std.sys.Fs.lstat(next)) is .Ok(st) {
+                if st.kind == .Symlink {
+                    if (try std.sys.Fs.read_link(next)) is .Ok(t) {
+                        link_target = .Some(t)
+                    }
+                }
+            }
+        }
+        match link_target {
+            .None => {
+                resolved = next
+            },
+            .Some(target) => {
+                links += 1
+                if target.starts_with("/") {
+                    resolved = ""
+                }
+                let prep: Vec<str> = []
+                for seg in target.split("/") {
+                    prep.push(seg.clone())
+                }
+                for rem in pending {
+                    prep.push(rem.clone())
+                }
+                pending = prep
+            },
+        }
+    }
+    if resolved.is_empty() {
+        .Some("/")
+    } else {
+        .Some(resolved)
+    }
+}
+
+pub fn path_from(val: str, cwd: Option<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let trimmed = val.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let exp = expand_user(val)
+    let abs = if exp.starts_with("/") {
+        exp
+    } else {
+        match cwd {
+            .Some(c) if !c.is_empty() => join_path(expand_user(c), exp),
+            _ => return .None,
+        }
+    }
+    realpath_nofollow(abs)
+}
+
+pub fn resolved_root() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let raw = std.sys.Env.var("LLMOS_ROOT") ?? ""
+    if raw.trim().is_empty() {
+        return .None
+    }
+    let exp = expand_user(raw)
+    if !exp.starts_with("/") {
+        return .None
+    }
+    let .Some(rp) = realpath_nofollow(exp) else { return .None }
+    if !is_dir(rp) || !is_dir(join_path(rp, ".obsidian")) || !is_file(join_path(rp, "AGENTS.md")) {
+        return .None
+    }
+    .Some(rp)
+}
+
+pub fn json_quote(s: str) -> str {
+    let w = std.json.Writer.new()
+    w.str(s)
+    w.finish()
+}
+
+pub fn broken_root_warning() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let raw = std.sys.Env.var("LLMOS_ROOT") ?? ""
+    if raw.is_empty() || resolved_root().is_some() {
+        return .None
+    }
+    let p = expand_user(raw)
+    let named = "LLMOS_ROOT is ${json_quote(raw)}"
+    let problem = if !path_exists(p) {
+        "a path that does not exist"
+    } else if !is_dir(p) {
+        "not a folder"
+    } else {
+        let lacks: Vec<str> = []
+        if !is_dir(join_path(p, ".obsidian")) {
+            lacks.push(".obsidian/")
+        }
+        if !is_file(join_path(p, "AGENTS.md")) {
+            lacks.push("AGENTS.md")
+        }
+        "a folder that lacks ${std.text.join(lacks, " and ")}"
+    }
+    .Some("$named, $problem, so no vault context is loaded. Point LLMOS_ROOT at the vault folder, or run /setup-llmos.")
+}
+
+// ---------- JSON payload accessors (safe on malformed JSON) ----------
+
+pub fn parse_json_object_or_empty(raw: str) -> str {
+    let bs: [u8] = raw
+    let cur = std.json.Cursor.new(bs)
+    let kind = cur.kind() catch { std.json.Bad { .. } => return "{}" }
+    match kind {
+        .Object => raw.clone(),
+        _ => "{}",
+    }
+}
+
+pub fn json_field_raw(obj: str, key: str) -> Option<str> {
+    let bs: [u8] = obj
+    let cur = std.json.Cursor.new(bs)
+    let field = cur.opt_field(key) catch { std.json.Bad { .. } => return .None }
+    match field {
+        .Some(c) => {
+            let r = c.raw() catch { std.json.Bad { .. } => return .None }
+            .Some(std.text.from_utf8_lossy(r))
+        },
+        .None => .None,
+    }
+}
+
+pub fn json_has_field(obj: str, key: str) -> bool {
+    json_field_raw(obj, key).is_some()
+}
+
+pub fn json_str_field(obj: str, key: str) -> Option<str> {
+    let bs: [u8] = obj
+    let cur = std.json.Cursor.new(bs)
+    cur.opt_str(key) catch { std.json.Bad { .. } => .None }
+}
+
+pub fn is_truthy_json_raw(raw_opt: Option<str>) -> bool {
+    let .Some(r) = raw_opt else { return false }
+    let t = r.trim()
+    if t.is_empty() || t == "null" || t == "false" || t == "0" || t == "\"\"" || t == "[]" || t == "{}" {
+        return false
+    }
+    true
+}
+
+pub fn is_antigravity_payload(obj: str) -> bool needs { std.sys.Env } {
+    let cli = std.sys.Env.var("ANTIGRAVITY_CLI") ?? ""
+    if !cli.is_empty() {
+        return true
+    }
+    if json_str_field(obj, "hookEventName").is_none() {
+        return false
+    }
+    json_has_field(obj, "conversationId")
+        || json_has_field(obj, "workspacePaths")
+        || json_has_field(obj, "toolCall")
+}
+
+pub fn workspace_path(obj: str) -> Option<str> {
+    let .Some(wp_raw) = json_field_raw(obj, "workspacePaths") else { return .None }
+    let bs: [u8] = wp_raw
+    let cur = std.json.Cursor.new(bs)
+    let first = cur.index(0) catch { std.json.Bad { .. } => return .None }
+    let s = first.as_str() catch { std.json.Bad { .. } => return .None }
+    .Some(s)
+}
+
+pub fn payload_cwd(obj: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if (json_str_field(obj, "cwd")) is .Some(c) {
+        if (path_from(c, .None)) is .Some(p) {
+            return .Some(p)
+        }
+    }
+    if (workspace_path(obj)) is .Some(wp) {
+        return path_from(wp, .None)
+    }
+    .None
+}
+
+pub fn tool_name_of(obj: str) -> str {
+    if (json_str_field(obj, "tool_name")) is .Some(t) {
+        if !t.is_empty() { return t }
+    }
+    if (json_str_field(obj, "name")) is .Some(t) {
+        if !t.is_empty() { return t }
+    }
+    if (json_field_raw(obj, "toolCall")) is .Some(tc) {
+        if (json_str_field(tc, "name")) is .Some(t) {
+            if !t.is_empty() { return t }
+        }
+    }
+    ""
+}
+
+pub fn tool_input_of(obj: str) -> Option<str> {
+    let cand1 = json_field_raw(obj, "tool_input")
+    if is_truthy_json_raw(cand1) {
+        let .Some(r) = cand1 else { return .None }
+        return if is_json_object(r) { .Some(r) } else { .None }
+    }
+    let cand2 = json_field_raw(obj, "input")
+    if is_truthy_json_raw(cand2) {
+        let .Some(r) = cand2 else { return .None }
+        return if is_json_object(r) { .Some(r) } else { .None }
+    }
+    if (json_field_raw(obj, "toolCall")) is .Some(tc) {
+        let cand3 = json_field_raw(tc, "args")
+        if is_truthy_json_raw(cand3) {
+            let .Some(r) = cand3 else { return .None }
+            return if is_json_object(r) { .Some(r) } else { .None }
+        }
+    }
+    .Some("{}")
+}
+
+priv fn is_json_object(raw: str) -> bool {
+    let bs: [u8] = raw
+    let cur = std.json.Cursor.new(bs)
+    let k = cur.kind() catch { std.json.Bad { .. } => return false }
+    match k {
+        .Object => true,
+        _ => false,
+    }
+}
+
+pub fn json_set_str_field(obj: str, key: str, value: str) -> str {
+    let bs: [u8] = obj
+    let cur = std.json.Cursor.new(bs)
+    let w = std.json.Writer.new()
+    w.object({ w =>
+        let wrote = false
+        while (try cur.next_field()) is .Ok(.Some(f)) {
+            let quoted_k = std.bytes.Bytes.with_capacity(f.key_raw.len + 2)
+            quoted_k.push_byte(34)
+            quoted_k.push_bytes(f.key_raw)
+            quoted_k.push_byte(34)
+            let fk_res = try std.json.Cursor.new(quoted_k.view_of()).as_str()
+            let fk = match fk_res {
+                .Ok(s) => s,
+                .Err(_) => std.text.from_utf8_lossy(f.key_raw),
+            }
+            let null_b: [u8] = "null"
+            let fv = f.value.raw() catch { std.json.Bad { .. } => null_b }
+            if fk == key {
+                w.field_str(key, value)
+                wrote = true
+            } else {
+                w.key(fk)
+                let _ = (try w.raw(std.text.from_utf8_lossy(fv))).is_ok()
+            }
+        }
+        if !wrote {
+            w.field_str(key, value)
+        }
+    })
+    w.finish()
+}
+
+pub fn civil_date_from_unix_secs(unix_secs: i64) -> str {
+    // Howard Hinnant's civil_from_days algorithm (exact proleptic Gregorian calendar).
+    let z = if unix_secs >= 0 {
+        unix_secs / 86400i64
+    } else {
+        (unix_secs - 86399i64) / 86400i64
+    } + 719468i64
+    let era = (if z >= 0 { z } else { z - 146096i64 }) / 146097i64
+    let doe = z - era * 146097i64
+    let yoe = (doe - doe / 1460i64 + doe / 36524i64 - doe / 146096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year = if m <= 2i64 { y + 1i64 } else { y }
+    let ys = pad_u64(year.to_u64(), 4)
+    let ms = pad_u64(m.to_u64(), 2)
+    let ds = pad_u64(d.to_u64(), 2)
+    "$ys-$ms-$ds"
+}
+
+priv fn pad_u64(v: u64, width: u64) -> str {
+    let s = "$v"
+    if s.len() >= width {
+        return s
+    }
+    let out = std.bytes.Bytes.with_capacity(width)
+    for _ in 0..(width - s.len()) {
+        out.push_byte(48)
+    }
+    out.push_str(s)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+pub fn local_date_today() -> str needs { std.sys.Clock } {
+    let now = std.sys.Clock.wall()
+    let off = std.sys.Clock.zone_offset(now) catch { std.sys.IoError { .. } => 0i64 }
+    let secs = (now.ns / 1000000000i64) + off
+    civil_date_from_unix_secs(secs)
+}
+
+pub fn local_date_from_env_or_default(today_override: Option<str>) -> str {
+    match today_override {
+        .Some(d) if !d.is_empty() => d.clone(),
+        _ => "1970-01-01",
+    }
+}
+
+// ---------- Compact SHA-256 (FIPS 180-4) ----------
+
+priv fn sha256_k(idx: u64) -> u32 {
+    let ks: [u32; 64] = [
+        0x428a2f98u32, 0x71374491u32, 0xb5c0fbcfu32, 0xe9b5dba5u32,
+        0x3956c25bu32, 0x59f111f1u32, 0x923f82a4u32, 0xab1c5ed5u32,
+        0xd807aa98u32, 0x12835b01u32, 0x243185beu32, 0x550c7dc3u32,
+        0x72be5d74u32, 0x80deb1feu32, 0x9bdc06a7u32, 0xc19bf174u32,
+        0xe49b69c1u32, 0xefbe4786u32, 0x0fc19dc6u32, 0x240ca1ccu32,
+        0x2de92c6fu32, 0x4a7484aau32, 0x5cb0a9dcu32, 0x76f988dau32,
+        0x983e5152u32, 0xa831c66du32, 0xb00327c8u32, 0xbf597fc7u32,
+        0xc6e00bf3u32, 0xd5a79147u32, 0x06ca6351u32, 0x14292967u32,
+        0x27b70a85u32, 0x2e1b2138u32, 0x4d2c6dfcu32, 0x53380d13u32,
+        0x650a7354u32, 0x766a0abbu32, 0x81c2c92eu32, 0x92722c85u32,
+        0xa2bfe8a1u32, 0xa81a664bu32, 0xc24b8b70u32, 0xc76c51a3u32,
+        0xd192e819u32, 0xd6990624u32, 0xf40e3585u32, 0x106aa070u32,
+        0x19a4c116u32, 0x1e376c08u32, 0x2748774cu32, 0x34b0bcb5u32,
+        0x391c0cb3u32, 0x4ed8aa4au32, 0x5b9cca4fu32, 0x682e6ff3u32,
+        0x748f82eeu32, 0x78a5636fu32, 0x84c87814u32, 0x8cc70208u32,
+        0x90befffau32, 0xa4506cebu32, 0xbef9a3f7u32, 0xc67178f2u32,
+    ]
+    ks[idx]
+}
+
+@overflow(wrap)
+priv fn rotr32(x: u32, n: u32) -> u32 {
+    (x >> n) | (x << (32u32 - n))
+}
+
+@overflow(wrap)
+pub fn sha256_hex(data: [u8]) -> str {
+    let h0: u32 = 0x6a09e667u32
+    let h1: u32 = 0xbb67ae85u32
+    let h2: u32 = 0x3c6ef372u32
+    let h3: u32 = 0xa54ff53au32
+    let h4: u32 = 0x510e527fu32
+    let h5: u32 = 0x9b05688cu32
+    let h6: u32 = 0x1f83d9abu32
+    let h7: u32 = 0x5be0cd19u32
+
+    let msg = std.bytes.Bytes.with_capacity(data.len + 72)
+    msg.push_bytes(data)
+    msg.push_byte(0x80u8)
+    while (msg.len() % 64) != 56 {
+        msg.push_byte(0u8)
+    }
+    let bit_len = data.len * 8
+    for shift in 0..8 {
+        let s = (7 - shift) * 8
+        msg.push_byte(((bit_len >> s) & 0xff).to_u8())
+    }
+    let mb = msg.view_of()
+    let off: u64 = 0
+    while off < mb.len {
+        let w: Vec<u32> = Vec.with_capacity(64)
+        for i in 0..16 {
+            let p = off + i * 4
+            let word = (mb[p].to_u32() << 24u32)
+                | (mb[p + 1].to_u32() << 16u32)
+                | (mb[p + 2].to_u32() << 8u32)
+                | mb[p + 3].to_u32()
+            w.push(word)
+        }
+        for i in 16..64 {
+            let s0 = rotr32(w[i - 15], 7u32) ^ rotr32(w[i - 15], 18u32) ^ (w[i - 15] >> 3u32)
+            let s1 = rotr32(w[i - 2], 17u32) ^ rotr32(w[i - 2], 19u32) ^ (w[i - 2] >> 10u32)
+            w.push(w[i - 16] + s0 + w[i - 7] + s1)
+        }
+        let a = h0
+        let b = h1
+        let c = h2
+        let d = h3
+        let e = h4
+        let f = h5
+        let g = h6
+        let h = h7
+        for i in 0..64 {
+            let s1 = rotr32(e, 6u32) ^ rotr32(e, 11u32) ^ rotr32(e, 25u32)
+            let ch = (e & f) ^ ((~e) & g)
+            let temp1 = h + s1 + ch + sha256_k(i) + w[i]
+            let s0 = rotr32(a, 2u32) ^ rotr32(a, 13u32) ^ rotr32(a, 22u32)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let temp2 = s0 + maj
+            h = g
+            g = f
+            f = e
+            e = d + temp1
+            d = c
+            c = b
+            b = a
+            a = temp1 + temp2
+        }
+        h0 = h0 + a
+        h1 = h1 + b
+        h2 = h2 + c
+        h3 = h3 + d
+        h4 = h4 + e
+        h5 = h5 + f
+        h6 = h6 + g
+        h7 = h7 + h
+        off += 64
+    }
+    let words: [u32; 8] = [h0, h1, h2, h3, h4, h5, h6, h7]
+    let hex_digits = "0123456789abcdef"
+    let hb: [u8] = hex_digits
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..8 {
+        let wd = words[i]
+        for sh in 0..8 {
+            let nib = ((wd >> ((7 - sh).to_u32() * 4u32)) & 0xfu32).to_u64()
+            out.push_byte(hb[nib])
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+// ---------- POSIX shlex (matches cli/src/hooks/shlex.ts) ----------
+
+pub struct ShlexError {
+    pub msg: str,
+}
+
+pub fn shlex_split(command: str) -> Vec<str> fails { ShlexError } {
+    shlex_tokens(command, false, false)?
+}
+
+pub fn shlex_split_ops(command: str) -> Vec<str> fails { ShlexError } {
+    shlex_tokens(command, true, false)?
+}
+
+pub fn shlex_split_shell_lines(command: str) -> Vec<str> fails { ShlexError } {
+    shlex_tokens(command, true, true)?
+}
+
+priv fn is_shlex_ws(b: u8, shell_lines: bool) -> bool {
+    b == 32 || b == 9 || b == 13 || (!shell_lines && b == 10)
+}
+
+priv fn is_shlex_punct(b: u8, shell_lines: bool) -> bool {
+    b == 40 || b == 41 || b == 59 || b == 60 || b == 62 || b == 124 || b == 38 || (shell_lines && b == 10)
+}
+
+priv fn shlex_tokens(input: str, punctuation: bool, shell_lines: bool) -> Vec<str> fails { ShlexError } {
+    let bs: [u8] = input
+    let n = bs.len
+    let pos: u64 = 0
+    let pushback: Vec<u8> = []
+    let found: Vec<str> = []
+    let state: u8 = 32 // ' ' = 32, 'a' = 97, 'c' = 99, '\'' = 39, '"' = 34, '\\' = 92, 0 = EOF
+    let has_punct = punctuation
+    let sl = punctuation && shell_lines
+    while true {
+        let quoted = false
+        let escaped_state: u8 = 32
+        let tok = std.bytes.Bytes.new()
+        while true {
+            let has_ch = false
+            let ch: u8 = 0
+            if has_punct && !pushback.is_empty() {
+                ch = pushback[pushback.len() - 1]
+                pushback.truncate(pushback.len() - 1)
+                has_ch = true
+            } else if pos < n {
+                ch = bs[pos]
+                pos += 1
+                has_ch = true
+            }
+            if state == 0 {
+                tok.clear()
+                break
+            }
+            if state == 32 {
+                if !has_ch {
+                    state = 0
+                    break
+                } else if is_shlex_ws(ch, sl) {
+                    if tok.len() > 0 || quoted { break }
+                } else if has_punct && ch == 35 {
+                    while pos < n && bs[pos] != 10 { pos += 1 }
+                    if !sl && pos < n { pos += 1 }
+                } else if ch == 92 {
+                    escaped_state = 97
+                    state = 92
+                } else if has_punct && is_shlex_punct(ch, sl) {
+                    tok.push_byte(ch)
+                    state = 99
+                } else if ch == 39 || ch == 34 {
+                    state = ch
+                } else {
+                    tok.push_byte(ch)
+                    state = 97
+                }
+            } else if state == 39 || state == 34 {
+                quoted = true
+                if !has_ch {
+                    fail ShlexError { msg: "No closing quotation" }
+                }
+                if ch == state {
+                    state = 97
+                } else if ch == 92 && state == 34 {
+                    escaped_state = state
+                    state = 92
+                } else {
+                    tok.push_byte(ch)
+                }
+            } else if state == 92 {
+                if !has_ch {
+                    fail ShlexError { msg: "No escaped character" }
+                }
+                if sl && ch == 10 {
+                    state = if escaped_state == 39 || escaped_state == 34 {
+                        escaped_state
+                    } else if tok.len() > 0 || quoted {
+                        97
+                    } else {
+                        32
+                    }
+                    continue
+                }
+                if (escaped_state == 39 || escaped_state == 34) && ch != state && ch != escaped_state {
+                    tok.push_byte(state)
+                }
+                tok.push_byte(ch)
+                state = escaped_state
+            } else {
+                if !has_ch {
+                    state = 0
+                    break
+                } else if is_shlex_ws(ch, sl) {
+                    state = 32
+                    if tok.len() > 0 || quoted { break }
+                } else if has_punct && ch == 35 {
+                    while pos < n && bs[pos] != 10 { pos += 1 }
+                    if !sl && pos < n { pos += 1 }
+                    state = 32
+                    if tok.len() > 0 || quoted { break }
+                } else if state == 99 {
+                    if has_punct && is_shlex_punct(ch, sl) {
+                        tok.push_byte(ch)
+                    } else {
+                        if !is_shlex_ws(ch, sl) { pushback.push(ch) }
+                        state = 32
+                        break
+                    }
+                } else if ch == 39 || ch == 34 {
+                    state = ch
+                } else if ch == 92 {
+                    escaped_state = 97
+                    state = 92
+                } else if has_punct && is_shlex_punct(ch, sl) {
+                    pushback.push(ch)
+                    state = 32
+                    break
+                } else {
+                    tok.push_byte(ch)
+                }
+            }
+        }
+        if tok.len() == 0 && !quoted {
+            return found
+        }
+        found.push(std.text.from_utf8_lossy(tok.view_of()))
+    }
+    found
+}

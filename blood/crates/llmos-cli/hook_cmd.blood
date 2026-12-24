@@ -1,0 +1,387 @@
+namespace llmos_cli
+
+// Wires the real Blood foundation crates into llmos_hooks's service seams:
+//   - llmos_shell.check_command (full Bash AST guard + Unicode glob)
+//   - llmos_frontmatter.Frontmatter (failsafe comment-preserving stamp)
+//   - llmos_core.lock (linear flock HeldLock around read-modify-write)
+//   - llmos_core.git (single git door with literal pathspecs & no rebase/reset/stash/pull)
+//   - llmos_hooks.emit() (sole protocol output channel via LiveHookEmit)
+
+priv layer HostShellFs: llmos_shell.ShellFs needs { std.sys.Env, std.sys.Fs } {
+    fn is_symlink(path: str) -> bool {
+        let st = std.sys.Fs.lstat(path) catch {
+            std.sys.IoError { .. } => return false
+        }
+        st.kind == .Symlink
+    }
+    fn read_link(path: str) -> Option<str> {
+        let p = std.sys.Fs.read_link(path) catch {
+            std.sys.IoError { .. } => return .None
+        }
+        .Some(p)
+    }
+    fn is_dir(path: str) -> bool {
+        let st = std.sys.Fs.stat(path) catch {
+            std.sys.IoError { .. } => return false
+        }
+        st.kind == .Dir
+    }
+    fn read_dir(path: str) -> Option<Vec<llmos_shell.FsEntry>> {
+        let entries = std.sys.Fs.list(path) catch {
+            std.sys.IoError { .. } => return .None
+        }
+        let out: Vec<llmos_shell.FsEntry> = []
+        for e in entries {
+            out.push(llmos_shell.FsEntry {
+                name: e.name.clone()
+                is_dir: e.kind == .Dir
+                is_file: e.kind == .File
+            })
+        }
+        .Some(out)
+    }
+    fn read_file_bounded(path: str, max_bytes: u64) -> Option<str> {
+        let buf = std.sys.Fs.read_regular_bounded(path, max_bytes) catch {
+            std.sys.IoError { .. } => return .None
+        }
+        let s = buf.to_str() catch {
+            std.Malformed { .. } => return .None
+        }
+        .Some(s)
+    }
+    fn home_dir() -> str {
+        std.sys.Env.var("HOME") ?? ""
+    }
+}
+
+priv layer RealShellGuard: llmos_hooks.ShellGuard needs { std.sys.Env, std.sys.Fs } {
+    fn check(command: str, cwd: Option<str>, process_cwd: str) -> Option<str> {
+        let roots: Vec<str> = []
+        if llmos_hooks.resolved_root() is .Some(r) {
+            roots.push(r)
+        }
+        let eff_cwd: Option<str> = match cwd {
+            .Some(c) if !c.is_empty() => .Some(c.clone())
+            _ => if process_cwd.is_empty() { .None } else { .Some(process_cwd.clone()) }
+        }
+        provide { HostShellFs } {
+            llmos_shell.check_command(command, eff_cwd, roots.view_of())
+        }
+    }
+}
+
+priv fn stamp_file_locked(path: str, date: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !path.ends_with(".md") {
+        return false
+    }
+    if llmos_hooks.is_memory_note(path) {
+        return false
+    }
+    let root = match llmos_hooks.resolved_root() {
+        .Some(r) => r
+        .None => return false
+    }
+    let env: Map<str, str> = Map.new()
+    if std.sys.Env.var("XDG_STATE_HOME") is .Some(s) {
+        env.insert("XDG_STATE_HOME", s)
+    }
+    if std.sys.Env.var("HOME") is .Some(h) {
+        env.insert("HOME", h)
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    let lock_path = provide { llmos_core.run.Deadline.Live } {
+        llmos_core.lock.vault_lock_path(root, "notes", "stamp", env, home) catch {
+            std.sys.IoError { .. } => return false
+        }
+    }
+    let lock_opt = llmos_core.lock.wait_lock(lock_path, 2_000) catch {
+        llmos_core.lock.LockRefused { .. } => return false
+        std.sys.IoError { .. } => return false
+    }
+    let held = match lock_opt {
+        .Some(h) => h
+        .None => return false
+    }
+    let changed = stamp_file_inner(path, date)
+    llmos_core.lock.HeldLock.release(move held)
+    changed
+}
+
+priv fn stamp_file_inner(path: str, date: str) -> bool needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return false
+        std.Malformed { .. } => return false
+    }
+    let fm = llmos_frontmatter.Frontmatter.parse(text) catch {
+        llmos_frontmatter.FrontmatterError.InvalidYaml { .. } => return false
+        llmos_frontmatter.FrontmatterError.Unsupported { .. } => return false
+        llmos_frontmatter.FrontmatterError.Immutable { .. } => return false
+        llmos_frontmatter.FrontmatterError.Missing { .. } => return false
+    }
+    llmos_frontmatter.Frontmatter.set_scalar(mut fm, "updated", date) catch {
+        llmos_frontmatter.FrontmatterError.InvalidYaml { .. } => return false
+        llmos_frontmatter.FrontmatterError.Unsupported { .. } => return false
+        llmos_frontmatter.FrontmatterError.Immutable { .. } => return false
+        llmos_frontmatter.FrontmatterError.Missing { .. } => return false
+    }
+    let next = llmos_frontmatter.Frontmatter.to_string(fm) catch {
+        llmos_frontmatter.FrontmatterError.InvalidYaml { .. } => return false
+        llmos_frontmatter.FrontmatterError.Unsupported { .. } => return false
+        llmos_frontmatter.FrontmatterError.Immutable { .. } => return false
+        llmos_frontmatter.FrontmatterError.Missing { .. } => return false
+    }
+    if next == text {
+        return false
+    }
+    std.sys.write_text(path, next) catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}
+
+priv layer RealFrontmatterStamper: llmos_hooks.FrontmatterStamper needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    fn stamp_file(path: str, date: str) -> bool {
+        stamp_file_locked(path, date)
+    }
+    fn check_note_findings(_root: str, _relatives: Vec<str>) -> Vec<str> {
+        []
+    }
+}
+
+priv fn git_env_map() -> Map<str, str> needs { std.sys.Env } {
+    let env: Map<str, str> = Map.new()
+    for key in ["PATH", "HOME", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"] {
+        if std.sys.Env.var(key) is .Some(v) {
+            env.insert(key.clone(), v)
+        }
+    }
+    env
+}
+
+priv fn to_core_checkout(info: llmos_hooks.CheckoutInfo, env: Map<str, str>) -> llmos_core.git.Checkout {
+    llmos_core.git.Checkout {
+        top: info.top.clone()
+        git_dir: info.main_dir.clone()
+        common_dir: info.common_dir.clone()
+        vault_rel: info.vault_rel.clone()
+        env: env.clone()
+        local_ms: 5_000
+    }
+}
+
+priv fn to_core_repo(info: llmos_hooks.CheckoutInfo, env: Map<str, str>) -> llmos_core.git.Repo {
+    llmos_core.git.Repo {
+        top: info.top.clone()
+        env: env.clone()
+        local_ms: 5_000
+    }
+}
+
+priv layer RealVaultGit: llmos_hooks.VaultGit needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    fn main_checkout(root: str) -> llmos_hooks.GateResult {
+        let env = git_env_map()
+        let res = provide { llmos_core.run.Deadline.Live } {
+            llmos_core.git.main_checkout(root, env, 5_000)
+        }
+        match res {
+            .Ok { checkout } => .Sync {
+                checkout: llmos_hooks.CheckoutInfo {
+                    top: checkout.top
+                    main_dir: checkout.git_dir
+                    common_dir: checkout.common_dir
+                    vault_rel: checkout.vault_rel
+                }
+            }
+            .Err { reason, paused } => .Skip { reason, paused }
+        }
+    }
+    fn changed_memory_paths(checkout: llmos_hooks.CheckoutInfo) -> Vec<str> {
+        let env = git_env_map()
+        let vrel = checkout.vault_rel.clone()
+        let dir = if vrel.is_empty() || vrel == "." {
+            "projects"
+        } else {
+            "$vrel/projects"
+        }
+        let repo = to_core_repo(checkout, env)
+        let paths = provide { llmos_core.run.Deadline.Live } {
+            llmos_core.git.changed_paths(repo, dir)
+        }
+        let out: Vec<str> = []
+        for p in paths {
+            let rel = if vrel.is_empty() || vrel == "." {
+                p.clone()
+            } else if p.starts_with("$vrel/") {
+                p[(vrel.len() + 1)..p.len()].clone()
+            } else {
+                continue
+            }
+            if llmos_hooks.is_shared_memory_path(rel) {
+                out.push(p.clone())
+            }
+        }
+        out
+    }
+    fn has_unpushed(checkout: llmos_hooks.CheckoutInfo) -> bool {
+        let env = git_env_map()
+        let repo = to_core_repo(checkout, env)
+        provide { llmos_core.run.Deadline.Live } {
+            llmos_core.git.has_unpushed(repo)
+        }
+    }
+    fn add_paths(checkout: llmos_hooks.CheckoutInfo, paths: Vec<str>) -> Option<str> {
+        let env = git_env_map()
+        let repo = to_core_repo(checkout, env)
+        provide { llmos_core.run.Deadline.Live } {
+            llmos_core.git.add(repo, paths.view_of())
+        }
+    }
+    fn commit_paths(checkout: llmos_hooks.CheckoutInfo, paths: Vec<str>, message: str) -> Option<str> {
+        let env = git_env_map()
+        let repo = to_core_repo(checkout, env)
+        provide { llmos_core.run.Deadline.Live } {
+            llmos_core.git.commit(repo, paths.view_of(), message)
+        }
+    }
+    fn update_checkout(checkout: llmos_hooks.CheckoutInfo) -> llmos_hooks.UpdateResult {
+        let env = git_env_map()
+        let repo = to_core_repo(checkout, env)
+        let res = provide { llmos_core.run.Deadline.Live } {
+            llmos_core.git.update(repo, 6_000, 2_000)
+        }
+        match res {
+            .Current => .Ok
+            .Forwarded => .Ok
+            .Diverged => .Diverged
+            .FailedFetch { reason } => .FetchFailed { reason }
+            .FailedRead { reason } => .MergeFailed { reason }
+            .FailedFastForward { reason } => .MergeFailed { reason }
+        }
+    }
+    fn publish_memory(checkout: llmos_hooks.CheckoutInfo, merge_message: str) -> llmos_hooks.PublishResult {
+        let env = git_env_map()
+        let co = to_core_checkout(checkout, env)
+        let timeouts = llmos_core.git.Timeouts {
+            fetch_ms: 6_000
+            merge_ms: 2_000
+            push_ms: 10_000
+        }
+        let res = provide { llmos_core.run.Deadline.Live } {
+            llmos_core.git.publish(co, { p => llmos_hooks.is_shared_memory_path(p) }, merge_message, timeouts)
+        }
+        match res {
+            .Current => .Ok
+            .Forwarded => .Ok
+            .Pushed => .Ok
+            .FailedCheck { paths } => .CheckFailed { paths }
+            .FailedFetch { reason } => .FetchFailed { reason }
+            .FailedRead { reason } => .ReadFailed { reason }
+            .FailedFastForward { reason } => .FastForwardFailed { reason }
+            .FailedMerge { reason } => .MergeFailed { reason }
+            .FailedPush { reason } => .PushFailed { reason }
+        }
+    }
+}
+
+priv layer CliHookEmit: llmos_hooks.HookEmit needs { std.sys.Stdio } {
+    fn write_stdout(text: str) {
+        let _ = (try { std.sys.Stdio.write_out(text)? }).is_ok()
+    }
+    fn write_stderr(text: str) {
+        let tb: [u8] = text
+        let _ = (try { std.sys.Stdio.write_err_bytes(tb)? }).is_ok()
+    }
+    fn set_exit_code(_code: u8) {}
+}
+
+priv fn read_hook_stdin() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    while true {
+        let res = try { std.sys.Stdio.read_in(mut buf)? }
+        match res {
+            .Ok(n) if n > 0 => ()
+            _ => break
+        }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn hook_exit_code(result: llmos_hooks.HookResult, antigravity: bool) -> u8 {
+    if antigravity {
+        return 0
+    }
+    match result {
+        .PreToolUse { denial, .. } => match denial {
+            .Some(d) if !d.is_empty() => 2
+            _ => 0
+        }
+        .GuardBash { denial } => match denial {
+            .Some(d) if !d.is_empty() => 2
+            _ => 0
+        }
+        _ => 0
+    }
+}
+
+/// True if `arg` is a known llmOS hook event name.
+pub fn is_hook_event(arg: str) -> bool {
+    arg == "session-start"
+        || arg == "pre-tool-use"
+        || arg == "guard-bash"
+        || arg == "pre-invocation"
+        || arg == "post-tool-use"
+        || arg == "stop"
+}
+
+/// Execute one hook event using real `llmos_shell`, `llmos_frontmatter`, `llmos_core.lock`, and `llmos_core.git`.
+pub fn run_hook_event(event: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let dl = llmos_hooks.arm_hook_deadline(event)
+    let _ = llmos_hooks.has_time_for(dl, llmos_hooks.MIN_START_MS)
+    let stdin_raw = read_hook_stdin()
+    let cwd_res = try { std.sys.Fs.resolve(".")? }
+    let process_cwd = match cwd_res {
+        .Ok(p) => p
+        .Err(_) => std.sys.Env.var("PWD") ?? "/"
+    }
+    let date_str = match std.sys.Env.var("LLMOS_TODAY") {
+        .Some(d) if !d.is_empty() => d
+        _ => llmos_hooks.local_date_today()
+    }
+    let raw_obj = llmos_hooks.parse_json_object_or_empty(stdin_raw)
+    let data_obj = llmos_hooks.session_payload(event, raw_obj, process_cwd)
+    let agy = llmos_hooks.is_antigravity_payload(raw_obj)
+    let exit_code: u8 = 0
+    provide {
+        CliHookEmit
+        RealShellGuard
+        RealFrontmatterStamper
+        RealVaultGit
+        llmos_hooks.VaultLock.AlwaysAllow
+        llmos_hooks.ServiceEmbed.Noop
+    } {
+        let res_opt: Option<llmos_hooks.HookResult> = if event == "session-start" {
+            .Some(llmos_hooks.handle_session_start(data_obj, process_cwd, date_str))
+        } else if event == "pre-tool-use" {
+            .Some(llmos_hooks.handle_pre_tool_use(raw_obj, data_obj, process_cwd))
+        } else if event == "guard-bash" {
+            .Some(llmos_hooks.handle_guard_bash(raw_obj, process_cwd))
+        } else if event == "pre-invocation" {
+            .Some(llmos_hooks.handle_pre_invocation(raw_obj))
+        } else if event == "post-tool-use" {
+            .Some(llmos_hooks.handle_post_tool_use(data_obj, date_str))
+        } else if event == "stop" {
+            let (sr, diag) = llmos_hooks.handle_stop()
+            if diag is .Some(d) {
+                llmos_hooks.HookEmit.write_stderr("$d\n")
+            }
+            .Some(sr)
+        } else {
+            .None
+        }
+        if res_opt is .Some(res) {
+            exit_code = hook_exit_code(res, agy)
+            llmos_hooks.emit(res, agy, raw_obj)
+        }
+    }
+    exit_code
+}

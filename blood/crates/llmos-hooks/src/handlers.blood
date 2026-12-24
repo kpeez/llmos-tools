@@ -1,0 +1,707 @@
+namespace llmos_hooks
+
+// ---------- Context / PreToolUse (cli/src/hooks/context.ts) ----------
+
+const MAX_AUTHORING_CONTEXT_CHARS: u64 = 8000
+const MAX_FINDINGS: u64 = 8
+const MAX_LINE: u64 = 240
+const STAMP_LOCK_WAIT_MS: u64 = 3000
+
+const COMMIT_MESSAGE: str = "memory: sync shared project memory"
+const MERGE_MESSAGE: str = "memory: merge shared project memory"
+
+priv fn is_note_suffix(suf: str) -> bool {
+    suf == ".md" || suf == ".base" || suf == ".canvas"
+}
+
+priv fn skill_name_for_suffix(suf: str) -> Option<str> {
+    if suf == ".md" {
+        .Some("obsidian-markdown")
+    } else if suf == ".base" {
+        .Some("obsidian-bases")
+    } else if suf == ".canvas" {
+        .Some("json-canvas")
+    } else {
+        .None
+    }
+}
+
+priv fn is_directory_tool(tool_name: str) -> bool {
+    tool_name == "Grep" || tool_name == "Glob" || tool_name == "LS" || tool_name == "Bash"
+        || tool_name == "grep_search" || tool_name == "find_by_name" || tool_name == "run_command"
+}
+
+priv fn is_write_tool(tool_name: str) -> bool {
+    tool_name == "Write" || tool_name == "Edit" || tool_name == "MultiEdit"
+        || tool_name == "apply_patch" || tool_name == "write_file" || tool_name == "edit_file"
+}
+
+priv fn is_shell_tool(tool_name: str) -> bool {
+    tool_name == "Bash" || tool_name == "run_command" || tool_name.is_empty()
+}
+
+priv fn is_shell_reader(exe: str) -> bool {
+    exe == "cat" || exe == "head" || exe == "tail" || exe == "sed" || exe == "rg" || exe == "grep"
+}
+
+priv fn is_vault_read_cmd(cmd: str) -> bool {
+    cmd == "read" || cmd == "list" || cmd == "check" || cmd == "neighbors" || cmd == "subgraph" || cmd == "health"
+}
+
+priv fn has_shell_marker(command: str) -> bool {
+    command.contains("\n") || command.contains(";") || command.contains("|")
+        || command.contains("&") || command.contains(">") || command.contains("<")
+        || command.contains("`") || command.contains("$$(") || command.contains("$${")
+}
+
+priv fn patch_paths(command: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for line in command.split("\n") {
+        let ln = if line.ends_with("\r") {
+            let lv: view str = line[0..(line.len() - 1)]
+            lv.to_owned()
+        } else {
+            line.clone()
+        }
+        if ln.starts_with("*** Update File:") || ln.starts_with("*** Add File:") || ln.starts_with("*** Delete File:") {
+            if (try ln.find(":")) is .Ok(ci) {
+                let rv: view str = ln[(ci + 1)..ln.len()]
+                found.push(rv.to_owned().trim())
+            }
+        }
+    }
+    found
+}
+
+priv fn simple_shell_paths(command: str, root: str) -> Vec<str> {
+    if has_shell_marker(command) {
+        return []
+    }
+    let tokens = shlex_split(command) catch {
+        ShlexError { .. } => return [],
+    }
+    if tokens.is_empty() {
+        return []
+    }
+    let exe = path_basename(tokens[0])
+    if exe == "llmos" {
+        if tokens.len() < 2 {
+            return []
+        }
+        if tokens[1] == "daily" {
+            if tokens.len() < 3 || tokens[2] != "recent" {
+                return []
+            }
+        } else if !is_vault_read_cmd(tokens[1]) {
+            return []
+        }
+        let vault_name = "llmos"
+        let i: u64 = 1
+        while i < tokens.len() {
+            let a = tokens[i]
+            if a == "--vault" {
+                if i + 1 < tokens.len() {
+                    vault_name = tokens[i + 1].clone()
+                }
+                break
+            }
+            if a.starts_with("--vault=") {
+                let vv: view str = a[8..a.len()]
+                vault_name = vv.to_owned()
+                break
+            }
+            i += 1
+        }
+        return if vault_name == "llmos" { [root.clone()] } else { [] }
+    }
+    if !is_shell_reader(exe) {
+        return []
+    }
+    let has_files = false
+    let pos: Vec<str> = []
+    for i in 1..tokens.len() {
+        let a = tokens[i]
+        if a == "--files" {
+            has_files = true
+        }
+        if !a.starts_with("-") {
+            pos.push(a.clone())
+        }
+    }
+    if (exe == "rg" || exe == "grep") && !has_files {
+        let out: Vec<str> = []
+        for i in 1..pos.len() {
+            out.push(pos[i].clone())
+        }
+        return out
+    }
+    pos
+}
+
+pub fn target_paths(tool_input_json: str, cwd: Option<str>, tool_name: str, root: Option<str>) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let raw: Vec<str> = []
+    let keys = ["file_path", "path", "notebook_path", "Path", "TargetFile", "SearchDirectory", "Directory", "AbsolutePath"]
+    for k in keys {
+        if (json_str_field(tool_input_json, k)) is .Some(v) {
+            raw.push(v)
+        }
+    }
+    let cmd_opt: Option<str> = match json_str_field(tool_input_json, "command") {
+        .Some(c) if !c.is_empty() => .Some(c),
+        _ => json_str_field(tool_input_json, "CommandLine"),
+    }
+    if cmd_opt is .Some(cmd) {
+        for p in patch_paths(cmd) {
+            raw.push(p.clone())
+        }
+        if (tool_name == "Bash" || tool_name == "run_command") && root is .Some(r) {
+            for p in simple_shell_paths(cmd, r) {
+                raw.push(p.clone())
+            }
+        }
+    }
+    let out: Vec<str> = []
+    for v in raw {
+        if (path_from(v, cwd)) is .Some(p) {
+            out.push(p)
+        }
+    }
+    out
+}
+
+priv fn truncate_chars(text: str, max_chars: u64) -> str {
+    let count: u64 = 0
+    let cut: u64 = text.len()
+    let bs: [u8] = text
+    let i: u64 = 0
+    while i < bs.len {
+        let b = bs[i]
+        let step: u64 = if b < 0x80u8 { 1 } else if b < 0xE0u8 { 2 } else if b < 0xF0u8 { 3 } else { 4 }
+        if count == max_chars {
+            cut = i
+            let v: view str = text[0..cut]
+            return "${v.to_owned().trim_end()}\n[authoring guidance truncated]"
+        }
+        count += 1
+        i += step
+    }
+    text.clone()
+}
+
+priv fn authoring_context(root: str) -> str needs { std.sys.Fs } {
+    let authoring = join_path(root, AUTHORING_NOTE)
+    if !is_file(authoring) {
+        return "llmOS notes are Obsidian notes: use [[wikilinks]] for internal links, connect new notes to relevant existing notes, and use Bases or Canvas when they improve browsing. See the canonical authoring contract at $authoring."
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(authoring, 262144) catch {
+        std.sys.IoError { .. } => return "Follow the canonical llmOS authoring contract at $authoring.",
+    }
+    let text = std.text.from_utf8_lossy(raw.view_of()).trim()
+    let body = truncate_chars(text, MAX_AUTHORING_CONTEXT_CHARS)
+    "Canonical llmOS Obsidian authoring guidance ($authoring):\n$body"
+}
+
+priv fn with_schema(root: str, context: str) -> str needs { std.sys.Fs } {
+    let schema = join_path(root, SCHEMA_NOTE)
+    if !is_file(schema) {
+        return context.clone()
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(schema, 262144) catch {
+        std.sys.IoError { .. } => return context.clone(),
+    }
+    let schema_text = std.text.from_utf8_lossy(raw.view_of()).trim()
+    "$schema_text\n\n$context"
+}
+
+priv fn read_context(root: str) -> str {
+    let authoring = join_path(root, AUTHORING_NOTE)
+    "This is an Obsidian vault note. Preserve its frontmatter, wikilinks, embeds, and local context. Use `llmos read`/`neighbors` or qmd for retrieval. Before editing, use `maintain-llmos`/`vault-cli` when available and check $authoring."
+}
+
+priv fn write_context(root: str, targets: Vec<str>) -> str needs { std.sys.Fs } {
+    let skills: Vec<str> = []
+    for t in targets {
+        if (skill_name_for_suffix(suffix(t))) is .Some(sk) {
+            let exists = for s in skills {
+                if s == sk { break true }
+            } else {
+                false
+            }
+            if !exists {
+                skills.push(sk)
+            }
+        }
+    }
+    skills.sort()
+    let formatted: Vec<str> = []
+    for sk in skills {
+        formatted.push("`$sk`")
+    }
+    let routing = "Use `maintain-llmos`/`vault-cli` when available; use the installed Obsidian skill for the file type when available: ${std.text.join(formatted, ", ")}."
+    "${authoring_context(root)}\n\n$routing"
+}
+
+priv fn memory_write_context() -> str {
+    "Shared agent memory moved to repisodic; projects/<project>/memory/ is a read-only archive. Use repisodic (or its MCP tools) instead of writing Markdown memory notes."
+}
+
+pub fn pre_tool_use_context(data_obj: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let .Some(root) = resolved_root() else { return .None }
+    let tool_name = tool_name_of(data_obj)
+    let tool_input_opt = tool_input_of(data_obj)
+    let tool_input_for_mcp = tool_input_opt ?? "{}"
+    if is_mcp_write_tool(tool_name, tool_input_for_mcp) {
+        return .Some(with_schema(root, write_context(root, [join_path(root, "note.md")])))
+    }
+    let .Some(tool_input) = tool_input_opt else { return .None }
+    let cwd: Option<str> = match json_str_field(data_obj, "cwd") {
+        .Some(c) if !c.is_empty() => .Some(c),
+        _ => workspace_path(data_obj),
+    }
+    let targets = target_paths(tool_input, cwd, tool_name, .Some(root.clone()))
+    let relevant: Vec<str> = []
+    for t in targets {
+        if is_under(t, root) && (is_note_suffix(suffix(t)) || (is_directory_tool(tool_name) && is_dir(t))) {
+            relevant.push(t.clone())
+        }
+    }
+    if relevant.is_empty() {
+        return .None
+    }
+    let root_pref = if root.ends_with("/") { root.clone() } else { "$root/" }
+    let durable: Vec<str> = []
+    let memory: Vec<str> = []
+    for t in relevant {
+        let rel = if t == root {
+            ""
+        } else {
+            let rv: view str = t[root_pref.len()..t.len()]
+            rv.to_owned()
+        }
+        if is_memory_note(rel) {
+            memory.push(t.clone())
+        } else {
+            durable.push(t.clone())
+        }
+    }
+    let write_intent = is_write_tool(tool_name) || tool_name.is_empty()
+    if durable.is_empty() {
+        return if write_intent { .Some(memory_write_context()) } else { .None }
+    }
+    if !write_intent {
+        return .Some(read_context(root))
+    }
+    let ctx = write_context(root, durable)
+    let has_md = for t in durable {
+        if suffix(t) == ".md" { break true }
+    } else {
+        false
+    }
+    let body = if has_md { with_schema(root, ctx) } else { ctx }
+    if !memory.is_empty() {
+        .Some("$body\n\n${memory_write_context()}")
+    } else {
+        .Some(body)
+    }
+}
+
+// ---------- Guard / guard-bash (cli/src/hooks/pre-tool-use.ts) ----------
+
+priv fn guard_folders(raw_obj: str, process_cwd: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let folders: Vec<str> = []
+    let raw_cwd: Option<str> = match json_str_field(raw_obj, "cwd") {
+        .Some(c) if !c.is_empty() => .Some(c),
+        _ => workspace_path(raw_obj),
+    }
+    if raw_cwd is .Some(rc) {
+        let f1 = if rc.starts_with("/") { rc } else { "$process_cwd/$rc" }
+        folders.push(f1)
+    }
+    let f2 = match json_str_field(raw_obj, "cwd") {
+        .Some(c) => match path_from(c, .Some(process_cwd.clone())) {
+            .Some(p) => p,
+            .None => match workspace_path(raw_obj) {
+                .Some(wp) => path_from(wp, .Some(process_cwd.clone())) ?? process_cwd.clone(),
+                .None => process_cwd.clone(),
+            },
+        },
+        .None => match workspace_path(raw_obj) {
+            .Some(wp) => path_from(wp, .Some(process_cwd.clone())) ?? process_cwd.clone(),
+            .None => process_cwd.clone(),
+        },
+    }
+    let dup = for f in folders {
+        if f == f2 { break true }
+    } else {
+        false
+    }
+    if !dup {
+        folders.push(f2)
+    }
+    folders
+}
+
+pub fn guard_denial(raw_obj: str, process_cwd: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, ShellGuard } {
+    let .Some(ti) = tool_input_of(raw_obj) else { return .None }
+    let cmd_opt: Option<str> = match json_str_field(ti, "command") {
+        .Some(c) if !c.is_empty() => .Some(c),
+        _ => json_str_field(ti, "CommandLine"),
+    }
+    let .Some(cmd) = cmd_opt else { return .None }
+    if cmd.is_empty() {
+        return .None
+    }
+    for folder in guard_folders(raw_obj, process_cwd) {
+        if (ShellGuard.check(cmd, .Some(folder.clone()), process_cwd)) is .Some(msg) {
+            return .Some(msg)
+        }
+    }
+    .None
+}
+
+// ---------- SessionStart (session-context.ts, cloud.ts, heartbeat.ts) ----------
+
+pub fn hook_agent(data_obj: str) -> str needs { std.sys.Env } {
+    let pr = std.sys.Env.var("PLUGIN_ROOT") ?? (std.sys.Env.var("CLAUDE_PLUGIN_ROOT") ?? "")
+    if pr.contains("/.codex/") { return "codex" }
+    if pr.contains("/.gemini/") { return "agy" }
+    if pr.contains("/.hermes/") { return "hermes" }
+    if pr.contains("/.claude/") { return "claude" }
+    if pr.contains("/opencode/") { return "opencode" }
+    if !(std.sys.Env.var("ANTIGRAVITY_CLI") ?? "").is_empty() { return "agy" }
+    if !(std.sys.Env.var("CODEX_THREAD_ID") ?? "").is_empty() { return "codex" }
+    if !(std.sys.Env.var("CLAUDECODE") ?? "").is_empty() { return "claude" }
+    let tr = json_str_field(data_obj, "transcript_path") ?? (json_str_field(data_obj, "transcriptPath") ?? "")
+    if tr.contains("/.codex/") { return "codex" }
+    if tr.contains("/.gemini/") { return "agy" }
+    if tr.contains("/.claude/") { return "claude" }
+    if is_antigravity_payload(data_obj) { return "agy" }
+    "unknown"
+}
+
+pub fn session_context(root: str, linked_from: Option<str>, linked_to: Option<str>, date_str: str) -> str {
+    let routes = "For durable vault work, read ${join_path(root, "AGENTS.md")}, ${join_path(root, SCHEMA_NOTE)}, and ${join_path(root, AUTHORING_NOTE)}."
+    let access = match (linked_from, linked_to) {
+        (.Some(lf), .Some(lt)) => "This project session reaches llmOS through $lf (resolves to $lt). Treat those files as Obsidian vault notes. ",
+        _ => "llmOS root: $root. ",
+    }
+    let daily = "Insight worth keeping goes under ## Thoughts in ${join_path(join_path(root, DAILY_DIR), "$date_str.md")} -- prose only, and never a restatement of commits, issues, or PRs, which GitHub already records."
+    let mcp_line = "When the $SERVER_NAME MCP server is connected, use its tools before Grep, Read, or the llmos CLI: search to find notes about a topic; read with section or properties_only when you need one heading or the frontmatter, not the whole note; list with a folder for the properties of every note there; neighbors or subgraph for links; set_property to change one property. All tools: read, list, neighbors, subgraph, check, health, search to look notes up; daily_append_thought, file_inbox, set_property to write (they stamp updated themselves)."
+    "$access$routes\n$daily\n$mcp_line"
+}
+
+priv fn find_linked_project_docs(cwd: str, root: str) -> Option<(str, str)> needs { std.sys.Env, std.sys.Fs } {
+    let cur = cwd.clone()
+    while true {
+        let dots = [".agents", ".agent"]
+        for dot in dots {
+            let folder = join_path(cur, dot)
+            let cand = join_path(folder, "docs")
+            if is_dir(cand) {
+                if (path_from(cand, .None)) is .Some(target) {
+                    if (is_symlink(cand) || is_symlink(folder)) && is_under(target, root) {
+                        return .Some((cand, target))
+                    }
+                }
+            }
+        }
+        if cur == "/" {
+            break
+        }
+        let next = path_dirname(cur)
+        if next == cur {
+            break
+        }
+        cur = next
+    }
+    .None
+}
+
+pub fn cloud_attach_hint(hooks_script: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let remote = std.sys.Env.var("CLAUDE_CODE_REMOTE") ?? ""
+    let root = std.sys.Env.var("LLMOS_ROOT") ?? ""
+    let repo = std.sys.Env.var("LLMOS_VAULT_REPO") ?? ""
+    if remote != "true" || root.is_empty() || repo.is_empty() || path_exists(root) {
+        return .None
+    }
+    .Some("The llmOS vault is not in this cloud session yet. Before other work, attach it: call the add_repo tool for $repo, clone it to $root as the tool result says, and call register_repo_root with that directory. Then run `echo '{}' | bun $hooks_script session-start` and treat its output as session context: it gives the llmOS vault rules and starts the search index build.")
+}
+
+// ---------- Dirty flag (cli/src/dirty.ts) ----------
+
+priv fn dirty_flag_path(root: str) -> str needs { std.sys.Env } {
+    let rb: [u8] = root
+    let key_full = sha256_hex(rb)
+    let key_v: view str = key_full[0..16]
+    join_path(join_path(state_dir(), "dirty"), key_v.to_owned())
+}
+
+pub fn mark_dirty(root: str) needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let p = dirty_flag_path(root)
+    let dir = path_dirname(p)
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() {
+        return
+    }
+    let tok = "${std.sys.Clock.now()}"
+    let tb: [u8] = tok
+    let _ = (try std.sys.Fs.write_atomic(p, tb)).is_ok()
+}
+
+pub fn dirty_token(root: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let p = dirty_flag_path(root)
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(p, 1024) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let tok = std.text.from_utf8_lossy(raw.view_of()).trim()
+    if tok.is_empty() { .None } else { .Some(tok) }
+}
+
+pub fn clear_dirty(root: str, token: str) needs { std.sys.Env, std.sys.Fs } {
+    let cur = dirty_token(root)
+    if cur == .Some(token.clone()) {
+        let _ = (try std.sys.Fs.remove(dirty_flag_path(root))).is_ok()
+    }
+}
+
+// ---------- Shared memory sync (cli/src/hooks/sync.ts) ----------
+
+pub fn sync_gate(root: str) -> GateResult needs { std.sys.Env, VaultGit } {
+    if (std.sys.Env.var("LLMOS_NO_GIT_SYNC") ?? "") == "1" {
+        return .Skip { reason: "LLMOS_NO_GIT_SYNC=1", paused: .None }
+    }
+    if (std.sys.Env.var("CLAUDE_CODE_REMOTE") ?? "") == "true" {
+        return .Skip { reason: "cloud session", paused: .None }
+    }
+    VaultGit.main_checkout(root)
+}
+
+pub fn sync_on_start(root: str) -> Option<str> needs { std.sys.Env, VaultGit, VaultLock } {
+    let gate = sync_gate(root)
+    match gate {
+        .Skip { paused, .. } => match paused {
+            .Some(p) => .Some("The llmOS vault has a $p in progress, so shared memory sync is paused."),
+            .None => .None,
+        },
+        .Sync { checkout } => {
+            let lock_path = join_path(checkout.common_dir, "llmos-sync.lock")
+            if !VaultLock.try_acquire(lock_path) {
+                return .None
+            }
+            defer {
+                VaultLock.release(lock_path)
+            }
+            match VaultGit.update_checkout(checkout) {
+                .Ok => .None,
+                .Diverged => .None,
+                .FetchFailed { reason } => .Some("The llmOS vault fetch failed: $reason. Shared memory may be stale."),
+                .MergeFailed { reason } => .Some("The llmOS vault could not fast-forward: $reason. Shared memory may be stale."),
+            }
+        },
+    }
+}
+
+pub fn sync_on_stop(root: str) -> Option<str> needs { std.sys.Env, VaultGit, VaultLock } {
+    let gate = sync_gate(root)
+    let .Sync { checkout } = gate else { return .None }
+    let paths = VaultGit.changed_memory_paths(checkout)
+    if paths.is_empty() && !VaultGit.has_unpushed(checkout) {
+        return .None
+    }
+    let lock_path = join_path(checkout.common_dir, "llmos-sync.lock")
+    if !VaultLock.try_acquire(lock_path) {
+        return .None
+    }
+    defer {
+        VaultLock.release(lock_path)
+    }
+    if !paths.is_empty() {
+        if (VaultGit.add_paths(checkout, paths)) is .Some(err) {
+            return .Some("llmos sync: git add failed: $err")
+        }
+        if (VaultGit.commit_paths(checkout, paths, COMMIT_MESSAGE)) is .Some(err) {
+            return .Some("llmos sync: memory commit failed: $err")
+        }
+    }
+    match VaultGit.publish_memory(checkout, MERGE_MESSAGE) {
+        .Ok => .None,
+        .FetchFailed { reason } => .Some("llmos sync: fetch failed, the memory commit stays local: $reason"),
+        .ReadFailed { reason } => .Some("llmos sync: $reason"),
+        .FastForwardFailed { reason } => .Some("llmos sync: $reason; shared memory may be stale"),
+        .MergeFailed { reason } => .Some("llmos sync: $reason; the memory commit stays local"),
+        .CheckFailed { paths: bad } => {
+            let shown: Vec<str> = []
+            for i in 0..bad.len() {
+                if i >= 3 { break }
+                shown.push(bad[i].clone())
+            }
+            .Some("llmos sync: not pushing: unpushed commits also touch ${std.text.join(shown, ", ")}; push them by hand")
+        },
+        .PushFailed { reason } => .Some("llmos sync: push failed, the memory commit stays local: $reason"),
+    }
+}
+
+// ---------- Event handlers ----------
+
+pub fn handle_session_start(data_obj: str, process_cwd: str, date_str: str) -> HookResult needs { std.sys.Env, std.sys.Fs, VaultGit, VaultLock } {
+    let root_opt = resolved_root()
+    let lines: Vec<str> = []
+    match root_opt {
+        .None => {
+            let hint = cloud_attach_hint("hooks")
+            match hint {
+                .Some(h) => lines.push(h),
+                .None => {
+                    if (broken_root_warning()) is .Some(w) {
+                        lines.push(w)
+                    }
+                },
+            }
+        },
+        .Some(root) => {
+            let cwd_opt: Option<str> = match payload_cwd(data_obj) {
+                .Some(c) => .Some(c),
+                .None => path_from(process_cwd, .None),
+            }
+            if cwd_opt is .Some(cwd) {
+                let inside = is_under(cwd, root)
+                let linked: Option<(str, str)> = if inside { .None } else { find_linked_project_docs(cwd, root) }
+                if inside || linked.is_some() {
+                    match linked {
+                        .Some((lf, lt)) => lines.push(session_context(root, .Some(lf), .Some(lt), date_str)),
+                        .None => lines.push(session_context(root, .None, .None, date_str)),
+                    }
+                }
+            }
+            if (sync_on_start(root)) is .Some(msg) {
+                lines.push(msg)
+            }
+        },
+    }
+    let ctx: Option<str> = if lines.is_empty() {
+        .None
+    } else {
+        .Some(std.text.join(lines, "\n"))
+    }
+    .SessionStart { context: ctx }
+}
+
+pub fn handle_pre_tool_use(raw_obj: str, data_obj: str, process_cwd: str) -> HookResult needs { std.sys.Env, std.sys.Fs, ShellGuard } {
+    let ctx = pre_tool_use_context(data_obj)
+    let tool = tool_name_of(raw_obj)
+    let denial: Option<str> = if is_shell_tool(tool) {
+        guard_denial(raw_obj, process_cwd)
+    } else {
+        .None
+    }
+    .PreToolUse { context: ctx, denial }
+}
+
+pub fn handle_guard_bash(raw_obj: str, process_cwd: str) -> HookResult needs { std.sys.Env, std.sys.Fs, ShellGuard } {
+    .GuardBash { denial: guard_denial(raw_obj, process_cwd) }
+}
+
+pub fn handle_pre_invocation(raw_obj: str) -> HookResult needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    .PreInvocation { context: drain_antigravity_context(raw_obj) }
+}
+
+pub fn handle_post_tool_use(data_obj: str, date_str: str) -> HookResult needs { std.sys.Env, std.sys.Fs, std.sys.Clock, FrontmatterStamper, VaultLock } {
+    let .Some(root) = resolved_root() else { return .PostToolUse { context: .None } }
+    let .Some(tool_input) = tool_input_of(data_obj) else { return .PostToolUse { context: .None } }
+    let tool_name = tool_name_of(data_obj)
+    let cwd: Option<str> = match json_str_field(data_obj, "cwd") {
+        .Some(c) if !c.is_empty() => .Some(c),
+        _ => workspace_path(data_obj),
+    }
+    let all_targets = target_paths(tool_input, cwd, tool_name, .Some(root.clone()))
+    let md_targets: Vec<str> = []
+    for t in all_targets {
+        if is_under(t, root) && suffix(t) == ".md" && is_file(t) {
+            md_targets.push(t.clone())
+        }
+    }
+    if md_targets.is_empty() {
+        return .PostToolUse { context: .None }
+    }
+    mark_dirty(root)
+    let root_pref = if root.ends_with("/") { root.clone() } else { "$root/" }
+    let durable: Vec<str> = []
+    let relatives: Vec<str> = []
+    for t in md_targets {
+        let rel_v: view str = t[root_pref.len()..t.len()]
+        let rel = rel_v.to_owned()
+        if !is_memory_note(rel) {
+            durable.push(t.clone())
+            relatives.push(rel)
+        }
+    }
+    if durable.is_empty() {
+        return .PostToolUse { context: .None }
+    }
+    let lines: Vec<str> = []
+    let rb: [u8] = root
+    let rkey_full = sha256_hex(rb)
+    let rkey_v: view str = rkey_full[0..16]
+    let lock_path = join_path(join_path(state_dir(), "locks"), "${rkey_v.to_owned()}.note.lock")
+    if !VaultLock.try_acquire(lock_path) {
+        lines.push("The vault's note lock was busy for ${STAMP_LOCK_WAIT_MS / 1000} s, so this hook did not stamp or normalize ${durable.len()} note(s). Another write holds the lock; the next write of each note stamps it.")
+    } else {
+        defer {
+            VaultLock.release(lock_path)
+        }
+        for t in durable {
+            let _ = FrontmatterStamper.stamp_file(t, date_str)
+        }
+    }
+    let findings = FrontmatterStamper.check_note_findings(root, relatives)
+    for f in findings {
+        if lines.len() >= MAX_FINDINGS { break }
+        let line = if f.contains("[invalid-frontmatter]") || f.len() <= MAX_LINE {
+            f.clone()
+        } else {
+            let lv: view str = f[0..(MAX_LINE - 3)]
+            "${lv.to_owned().trim_end()}..."
+        }
+        lines.push(line)
+    }
+    if lines.is_empty() {
+        .PostToolUse { context: .None }
+    } else {
+        let rendered = "llmOS authoring check (informational; this checker did not block the write or rewrite note content):\n${std.text.join(lines, "\n")}\nRun `llmos check <note>` for complete findings."
+        .PostToolUse { context: .Some(rendered) }
+    }
+}
+
+pub fn handle_stop() -> (HookResult, Option<str>) needs { std.sys.Env, std.sys.Fs, ServiceEmbed, VaultGit, VaultLock } {
+    let .Some(root) = resolved_root() else { return (.Stop, .None) }
+    let diag: Option<str> = .None
+    if (dirty_token(root)) is .Some(tok) {
+        match ServiceEmbed.reindex_no_embed() {
+            .None => {
+                clear_dirty(root, tok)
+                ServiceEmbed.trigger_embed()
+            },
+            .Some(err) if err.ends_with("timed out") => {
+                diag = .Some("llmos qmd hook: $err; dirty flag retained for retry")
+            },
+            .Some(err) => {
+                match ServiceEmbed.qmd_update() {
+                    .None => {
+                        diag = .Some("llmos qmd hook: $err; ran qmd update instead")
+                        clear_dirty(root, tok)
+                        ServiceEmbed.trigger_embed()
+                    },
+                    .Some(err2) => {
+                        diag = .Some("llmos qmd hook: $err; $err2; dirty flag retained for retry")
+                    },
+                }
+            },
+        }
+    }
+    if (sync_on_stop(root)) is .Some(smsg) {
+        diag = match diag {
+            .None => .Some(smsg),
+            .Some(prev) => .Some("$prev\n$smsg"),
+        }
+    }
+    (.Stop, diag)
+}

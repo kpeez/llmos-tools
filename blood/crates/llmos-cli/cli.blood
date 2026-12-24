@@ -1,0 +1,687 @@
+namespace llmos_cli
+
+/// The value type accepted by a CLI option (`cli/src/cli.ts`).
+@derive(Copy, std.Eq, std.Show)
+pub enum OptionKind {
+    Str
+    Bool
+    Int
+}
+
+/// A typed option value or default value.
+@derive(std.Eq, std.Show)
+pub enum Value {
+    Str(str)
+    List(Vec<str>)
+    Int(i64)
+    Bool(bool)
+    Absent
+}
+
+/// Specification of a single `--flag` option in the command registry.
+pub struct OptionSpec {
+    name: str
+    kind: OptionKind
+    help: str
+    default_val: Option<Value>
+    choices: Vec<str>
+    metavar: Option<str>
+}
+
+/// Specification of a positional argument in the command registry.
+pub struct ArgumentSpec {
+    name: str
+    help: str
+    variadic: bool
+    optional: bool
+}
+
+/// Full specification of one CLI command (`read`, `daily append-thought`, etc.).
+pub struct CommandSpec {
+    name: str
+    summary: str
+    description: str
+    arguments: Vec<ArgumentSpec>
+    options: Vec<OptionSpec>
+    example_output: str
+    example: str
+}
+
+/// Parsed command arguments and options keyed by argument/option name.
+pub struct Values {
+    entries: Map<str, Value>
+}
+
+pub fn Values.new() -> Values {
+    Values { entries: Map.new() }
+}
+
+pub fn Values.get_str(v: Values, key: str) -> Option<str> {
+    match v.entries.get_cloned(key) {
+        .Some(.Str(s)) => .Some(s)
+        _ => .None
+    }
+}
+
+pub fn Values.get_list(v: Values, key: str) -> Option<Vec<str>> {
+    match v.entries.get_cloned(key) {
+        .Some(.List(xs)) => .Some(xs)
+        _ => .None
+    }
+}
+
+pub fn Values.get_int(v: Values, key: str) -> Option<i64> {
+    match v.entries.get_cloned(key) {
+        .Some(.Int(n)) => .Some(n)
+        _ => .None
+    }
+}
+
+pub fn Values.get_bool(v: Values, key: str) -> bool {
+    match v.entries.get_cloned(key) {
+        .Some(.Bool(b)) => b
+        _ => false
+    }
+}
+
+/// A handler's result: JSON (pre-formatted) or text, stderr, and exit status.
+pub struct Outcome {
+    json: Option<str>
+    text: Option<str>
+    stderr: str
+    exit_code: u8
+}
+
+pub fn Outcome.text(msg: str) -> Outcome {
+    Outcome { json: .None, text: .Some(msg.clone()), stderr: "", exit_code: 0 }
+}
+
+pub fn Outcome.text_with_exit(msg: str, code: u8) -> Outcome {
+    Outcome { json: .None, text: .Some(msg.clone()), stderr: "", exit_code: code }
+}
+
+pub fn Outcome.json(raw: str) -> Outcome {
+    Outcome { json: .Some(raw.clone()), text: .None, stderr: "", exit_code: 0 }
+}
+
+pub fn Outcome.json_with_exit(raw: str, code: u8) -> Outcome {
+    Outcome { json: .Some(raw.clone()), text: .None, stderr: "", exit_code: code }
+}
+
+pub fn Outcome.empty() -> Outcome {
+    Outcome { json: .None, text: .None, stderr: "", exit_code: 0 }
+}
+
+/// Error returned by CLI parsing or command handlers.
+@derive(std.Eq, std.Show)
+pub enum CliError {
+    /// Invalid command, flag, or argument value (exit code 2).
+    Usage { message: str }
+    /// Obsidian app is not running (exit code 3).
+    ObsidianNotRunning { message: str }
+    /// Expected domain refusal printed without a stack trace (exit code 1).
+    Expected { message: str }
+}
+
+/// Map a `CliError` to the external CLI exit code contract.
+pub fn exit_code_for(err: CliError) -> u8 {
+    match err {
+        .ObsidianNotRunning { .. } => 3
+        .Usage { .. } => 2
+        .Expected { .. } => 1
+    }
+}
+
+/// Extract the human-readable message from a `CliError`.
+pub fn error_message(err: CliError) -> str {
+    match err {
+        .Usage { message } => message.clone()
+        .ObsidianNotRunning { message } => message.clone()
+        .Expected { message } => message.clone()
+    }
+}
+
+/// Rendered stdout, stderr, and exit code from one `run_cli` invocation.
+@derive(std.Eq, std.Show)
+pub struct CliResult {
+    exit_code: u8
+    stdout: str
+    stderr: str
+}
+
+/// Backend seam implemented by PR-5/PR-6/PR-7 crates (and mocks in tests).
+pub service CliBackend {
+    fn dispatch(command: str, values: Values) -> Outcome fails { CliError }
+}
+
+const PROGRAM: str = "llmos"
+
+fn placeholder(arg: ArgumentSpec) -> str {
+    let base = if arg.variadic { "${arg.name}..." } else { arg.name.clone() }
+    if arg.optional { "[$base]" } else { "<$base>" }
+}
+
+fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    let len = out.len()
+    if len >= width {
+        return out
+    }
+    let rem = width - len
+    for _ in 0..rem {
+        out.push(" ")
+    }
+    out
+}
+
+fn format_table(rows: [(str, str)]) -> Vec<str> {
+    let max_w: u64 = 0
+    for (left, _) in rows {
+        if left.len() > max_w {
+            max_w = left.len()
+        }
+    }
+    let out: Vec<str> = []
+    for (left, right) in rows {
+        let padded = pad_right(left, max_w)
+        out.push("  $padded  $right")
+    }
+    out
+}
+
+fn indent_lines(text: str) -> str {
+    let parts = text.split("\n")
+    let out: Vec<str> = []
+    for p in parts {
+        out.push("  $p")
+    }
+    std.text.join(out, "\n")
+}
+
+fn usage_line(command: CommandSpec) -> str {
+    let parts: Vec<str> = ["$PROGRAM ${command.name}"]
+    for arg in command.arguments {
+        parts.push(placeholder(arg))
+    }
+    for opt in command.options {
+        match opt.kind {
+            .Bool => parts.push("[--${opt.name}]")
+            _ => {
+                let meta = if opt.choices.len() > 0 {
+                    std.text.join(opt.choices, "|")
+                } else {
+                    match opt.metavar {
+                        .Some(m) => m.clone()
+                        .None => "VALUE"
+                    }
+                }
+                parts.push("[--${opt.name} $meta]")
+            }
+        }
+    }
+    std.text.join(parts, " ")
+}
+
+fn format_default(val: Value) -> str {
+    match val {
+        .Str(s) => s.clone()
+        .Int(n) => std.text.show(n)
+        .Bool(true) => "true"
+        .Bool(false) => "false"
+        .List(xs) => std.text.join(xs, ",")
+        .Absent => ""
+    }
+}
+
+/// Render a command's `--help` text (matches `cli/src/cli.ts:renderHelp`).
+pub fn render_help(command: CommandSpec) -> str {
+    let lines: Vec<str> = [
+        "Usage: ${usage_line(command)}"
+        ""
+        command.summary.clone()
+        ""
+        command.description.clone()
+    ]
+    if command.arguments.len() > 0 {
+        lines.push("")
+        lines.push("Arguments:")
+        let rows: Vec<(str, str)> = []
+        for arg in command.arguments {
+            rows.push((arg.name.clone(), arg.help.clone()))
+        }
+        for row in format_table(rows.view_of()) {
+            lines.push(row.clone())
+        }
+    }
+    if command.options.len() > 0 {
+        lines.push("")
+        lines.push("Options:")
+        let rows: Vec<(str, str)> = []
+        for opt in command.options {
+            let shown = match opt.kind {
+                .Bool => opt.help.clone()
+                _ => match opt.default_val {
+                    .Some(dv) => "${opt.help} Default: ${format_default(dv)}."
+                    .None => opt.help.clone()
+                }
+            }
+            rows.push(("--${opt.name}", shown))
+        }
+        for row in format_table(rows.view_of()) {
+            lines.push(row.clone())
+        }
+    }
+    lines.push("")
+    lines.push("Example output:")
+    lines.push(indent_lines(command.example_output))
+    lines.push("")
+    lines.push("Example:")
+    lines.push(indent_lines(command.example))
+    std.text.join(lines, "\n")
+}
+
+/// Render the top-level or group command overview (matches `cli/src/cli.ts:renderOverview`).
+pub fn render_overview(cmds: [CommandSpec], group: Option<str>) -> str {
+    let heading_group = match group {
+        .Some(g) => "$g "
+        .None => ""
+    }
+    let rows: Vec<(str, str)> = []
+    for cmd in cmds {
+        let include = match group {
+            .Some(g) => cmd.name.starts_with("$g ")
+            .None => true
+        }
+        if include {
+            rows.push((cmd.name.clone(), cmd.summary.clone()))
+        }
+    }
+    let lines: Vec<str> = [
+        "Usage: $PROGRAM $heading_group<command> [arguments] [options]"
+        ""
+        "Headless verbs for the llmOS vault and other Obsidian vaults. Every command takes --help."
+        ""
+        "Commands:"
+    ]
+    for row in format_table(rows.view_of()) {
+        lines.push(row.clone())
+    }
+    std.text.join(lines, "\n")
+}
+
+fn find_option(opts: [OptionSpec], name: str) -> Option<OptionSpec> {
+    for opt in opts {
+        if opt.name == name {
+            return .Some(opt.clone())
+        }
+    }
+    .None
+}
+
+fn is_whole_number(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let start: u64 = if s.byte(0) == 45u8 { 1 } else { 0 }
+    if start >= s.len() {
+        return false
+    }
+    for i in start..s.len() {
+        let b = s.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Parse a command's argument tokens; returns `.None` when `--help` / `-h` is given.
+pub fn parse_values(command: CommandSpec, tokens: [str]) -> Option<Values> fails { CliError } {
+    let raw_opts: Map<str, Value> = Map.new()
+    let positionals: Vec<str> = []
+    let after_dd = false
+    let i: u64 = 0
+    while i < tokens.len() {
+        let token = tokens[i]
+        if after_dd {
+            positionals.push(token.clone())
+            i += 1
+            continue
+        }
+        if token == "--" {
+            after_dd = true
+            i += 1
+            continue
+        }
+        if token == "--help" || token == "-h" {
+            return .None
+        }
+        if token.starts_with("--") {
+            let rest = token[2..token.len()]
+            let eq = rest.find("=") catch {
+                NotFound => rest.len()
+            }
+            let name = rest[0..eq].clone()
+            let has_eq = eq < rest.len()
+            let opt = find_option(command.options.view_of(), name)
+            match opt {
+                .None => fail .Usage { message: "Unknown option '--$name'" }
+                .Some(spec) => match spec.kind {
+                    .Bool => {
+                        if has_eq {
+                            fail .Usage { message: "Option '--$name' does not take an argument" }
+                        }
+                        raw_opts.insert(name, .Bool(true))
+                    }
+                    _ => {
+                        let val_str = if has_eq {
+                            rest[(eq + 1)..rest.len()].clone()
+                        } else {
+                            if i + 1 >= tokens.len() {
+                                fail .Usage { message: "option --$name needs a value" }
+                            }
+                            i += 1
+                            tokens[i].clone()
+                        }
+                        raw_opts.insert(name, .Str(val_str))
+                    }
+                }
+            }
+            i += 1
+            continue
+        }
+        positionals.push(token.clone())
+        i += 1
+    }
+
+    let given = positionals.len()
+    let arg_count = command.arguments.len()
+    let variadic = arg_count > 0 && command.arguments[arg_count - 1].variadic
+    let fixed = if variadic { arg_count - 1 } else { arg_count }
+    let required: u64 = 0
+    for arg in command.arguments {
+        if !arg.optional && !arg.variadic {
+            required += 1
+        }
+    }
+    let last_optional = arg_count > 0 && command.arguments[arg_count - 1].optional
+    let too_few = if variadic {
+        let min_var: u64 = if last_optional { 0 } else { 1 }
+        given < fixed + min_var
+    } else {
+        given < required
+    }
+    if too_few || (!variadic && given > fixed) {
+        let parts: Vec<str> = []
+        for arg in command.arguments {
+            parts.push(placeholder(arg))
+        }
+        let expected = if parts.len() == 0 {
+            "no arguments"
+        } else {
+            std.text.join(parts, " ")
+        }
+        fail .Usage { message: "expected $expected, got $given argument(s)" }
+    }
+
+    let values = Values.new()
+    for idx in 0..arg_count {
+        let arg = command.arguments[idx]
+        if arg.variadic {
+            let slice_items: Vec<str> = []
+            for j in idx..given {
+                slice_items.push(positionals[j].clone())
+            }
+            values.entries.insert(arg.name.clone(), .List(slice_items))
+        } else if idx < given {
+            values.entries.insert(arg.name.clone(), .Str(positionals[idx].clone()))
+        } else {
+            values.entries.insert(arg.name.clone(), .Absent)
+        }
+    }
+
+    for spec in command.options {
+        match raw_opts.get_cloned(spec.name) {
+            .None => match spec.default_val {
+                .Some(dv) => values.entries.insert(spec.name.clone(), dv.clone())
+                .None => match spec.kind {
+                    .Bool => values.entries.insert(spec.name.clone(), .Bool(false))
+                    _ => values.entries.insert(spec.name.clone(), .Absent)
+                }
+            }
+            .Some(.Bool(b)) => values.entries.insert(spec.name.clone(), .Bool(b))
+            .Some(.Str(raw)) => match spec.kind {
+                .Int => {
+                    if !is_whole_number(raw) {
+                        fail .Usage { message: "--${spec.name} must be a whole number, got '$raw'" }
+                    }
+                    let n = std.num.parse_i64(raw) catch {
+                        _ => fail .Usage { message: "--${spec.name} must be a whole number, got '$raw'" }
+                    }
+                    values.entries.insert(spec.name.clone(), .Int(n))
+                }
+                .Str => {
+                    if spec.choices.len() > 0 && !spec.choices.contains(raw) {
+                        let list = std.text.join(spec.choices, ", ")
+                        fail .Usage { message: "--${spec.name} must be one of $list, got '$raw'" }
+                    }
+                    values.entries.insert(spec.name.clone(), .Str(raw.clone()))
+                }
+                .Bool => values.entries.insert(spec.name.clone(), .Bool(true))
+            }
+            .Some(other) => values.entries.insert(spec.name.clone(), other.clone())
+        }
+    }
+    .Some(values)
+}
+
+fn find_matching_command(cmds: [CommandSpec], argv: [str]) -> Option<(CommandSpec, u64)> {
+    if argv.len() >= 2 {
+        let two = "${argv[0]} ${argv[1]}"
+        for cmd in cmds {
+            if cmd.name == two {
+                return .Some((cmd.clone(), 2))
+            }
+        }
+    }
+    if argv.len() >= 1 {
+        let one = argv[0]
+        for cmd in cmds {
+            if cmd.name == one {
+                return .Some((cmd.clone(), 1))
+            }
+        }
+    }
+    .None
+}
+
+fn validate_parsed_values(values: Values) fails { CliError } {
+    match values.get_str("vault") {
+        .Some(v) => { let _ = validate_vault_name(v)? }
+        .None => ()
+    }
+    match values.get_str("key") {
+        .Some(k) => { let _ = validate_property_key(k)? }
+        .None => ()
+    }
+    match values.get_str("value") {
+        .Some(v) => { let _ = validate_property_value(v)? }
+        .None => ()
+    }
+    match values.get_str("template") {
+        .Some(t) => { let _ = validate_template_name(t)? }
+        .None => ()
+    }
+    match values.get_str("folder") {
+        .Some(f) => { let _ = validate_folder_prefix(f)? }
+        .None => ()
+    }
+    let _ = values.get_int("depth")
+}
+
+/// Dispatch one CLI invocation against the registry and backend seam.
+pub fn run_cli(argv: [str], cmds: [CommandSpec]) -> CliResult needs { CliBackend } {
+    if argv.len() == 0 || argv[0] == "--help" || argv[0] == "-h" {
+        return CliResult {
+            exit_code: 0
+            stdout: "${render_overview(cmds, .None)}\n"
+            stderr: ""
+        }
+    }
+    let first = argv[0]
+    let groups = command_groups(cmds)
+    match find_matching_command(cmds, argv) {
+        .None => {
+            if groups.contains(first) {
+                let is_help = argv.len() < 2 || argv[1] == "--help" || argv[1] == "-h"
+                let overview = "${render_overview(cmds, .Some(first.clone()))}\n"
+                if is_help {
+                    return CliResult { exit_code: 0, stdout: overview, stderr: "" }
+                }
+                return CliResult {
+                    exit_code: 2
+                    stdout: ""
+                    stderr: "unknown command: $first ${argv[1]}\n$overview"
+                }
+            }
+            CliResult {
+                exit_code: 2
+                stdout: ""
+                stderr: "unknown command: $first\nRun '$PROGRAM --help' for the list of commands.\n"
+            }
+        }
+        .Some((cmd, consumed)) => {
+            let tokens: Vec<str> = []
+            for j in consumed..argv.len() {
+                tokens.push(argv[j].clone())
+            }
+            let parsed = try {
+                parse_values(cmd, tokens.view_of())?
+            } catch {
+                err => {
+                    let msg = error_message(err)
+                    let hint = match err {
+                        .Usage { .. } => "\nRun '$PROGRAM ${cmd.name} --help'."
+                        _ => ""
+                    }
+                    return CliResult {
+                        exit_code: exit_code_for(err)
+                        stdout: ""
+                        stderr: "$msg$hint\n"
+                    }
+                }
+            }
+            let values = match parsed {
+                .None => {
+                    return CliResult {
+                        exit_code: 0
+                        stdout: "${render_help(cmd)}\n"
+                        stderr: ""
+                    }
+                }
+                .Some(v) => v
+            }
+            try {
+                validate_parsed_values(values)?
+            } catch {
+                err => {
+                    let msg = error_message(err)
+                    let hint = match err {
+                        .Usage { .. } => "\nRun '$PROGRAM ${cmd.name} --help'."
+                        _ => ""
+                    }
+                    return CliResult {
+                        exit_code: exit_code_for(err)
+                        stdout: ""
+                        stderr: "$msg$hint\n"
+                    }
+                }
+            }
+            let outcome = try {
+                CliBackend.dispatch(cmd.name, values)?
+            } catch {
+                err => {
+                    let msg = error_message(err)
+                    let hint = match err {
+                        .Usage { .. } => "\nRun '$PROGRAM ${cmd.name} --help'."
+                        _ => ""
+                    }
+                    return CliResult {
+                        exit_code: exit_code_for(err)
+                        stdout: ""
+                        stderr: "$msg$hint\n"
+                    }
+                }
+            }
+            let stdout = match outcome.json {
+                .Some(j) => "$j\n"
+                .None => match outcome.text {
+                    .Some(t) => "$t\n"
+                    .None => ""
+                }
+            }
+            CliResult {
+                exit_code: outcome.exit_code
+                stdout: stdout
+                stderr: outcome.stderr
+            }
+        }
+    }
+}
+
+/// True if `s` contains an ASCII control character (excluding `\t` when `allow_tab`).
+fn has_control_char(s: str, allow_tab: bool) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 127u8 || (b < 32u8 && !(allow_tab && b == 9u8)) {
+            return true
+        }
+    }
+    false
+}
+
+/// Validate a `--vault` argument (matches `cli/src/commands.ts:vaultName`).
+pub fn validate_vault_name(vault: str) -> str fails { CliError } {
+    if vault.is_empty() || vault == "." || vault == ".." || vault.contains("/") || vault.contains("\\") || has_control_char(vault, true) {
+        fail .Usage { message: "vault must be llmos or a vault folder name, got \"$vault\"" }
+    }
+    vault.clone()
+}
+
+/// Validate a property key (matches `cli/src/commands.ts:propertyKey`).
+pub fn validate_property_key(key: str) -> str fails { CliError } {
+    if key.is_empty() || key.trim() != key || has_control_char(key, false) {
+        fail .Usage { message: "invalid property name \"$key\"" }
+    }
+    key.clone()
+}
+
+/// Validate a property value (matches `cli/src/commands.ts:propertyValue`).
+pub fn validate_property_value(value: str) -> str fails { CliError } {
+    if has_control_char(value, true) {
+        fail .Usage { message: "a property value must be one line without control characters" }
+    }
+    value.clone()
+}
+
+/// Validate a template name (matches `cli/src/commands.ts:templateName`).
+pub fn validate_template_name(name: str) -> str fails { CliError } {
+    let has_dotdot = name.split("/").contains("..")
+    if name.is_empty() || name.starts_with("/") || has_dotdot || has_control_char(name, true) {
+        fail .Usage { message: "invalid template name \"$name\"" }
+    }
+    name.clone()
+}
+
+/// Validate a `--folder` prefix (matches `cli/src/commands.ts:folderPrefix`).
+pub fn validate_folder_prefix(folder: str) -> str fails { CliError } {
+    let trimmed = folder.clone()
+    while trimmed.ends_with("/") {
+        trimmed = trimmed[0..(trimmed.len() - 1)].clone()
+    }
+    let has_dotdot = trimmed.split("/").contains("..")
+    if trimmed.is_empty() || trimmed.starts_with("/") || has_dotdot || has_control_char(trimmed, true) {
+        fail .Usage { message: "invalid folder \"$folder\"" }
+    }
+    "$trimmed/"
+}

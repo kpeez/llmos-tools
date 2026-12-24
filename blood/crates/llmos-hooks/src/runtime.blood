@@ -1,0 +1,165 @@
+namespace llmos_hooks
+
+// Sole protocol output channel for hooks: handlers never touch std.sys.Stdio.
+pub service HookEmit {
+    fn write_stdout(text: str);
+    fn write_stderr(text: str);
+    fn set_exit_code(code: u8);
+}
+
+pub enum HookResult {
+    SessionStart { context: Option<str> },
+    PreToolUse { context: Option<str>, denial: Option<str> },
+    PostToolUse { context: Option<str> },
+    PreInvocation { context: Option<str> },
+    GuardBash { denial: Option<str> },
+    Stop,
+}
+
+priv fn emit_json(json: str) needs { HookEmit } {
+    HookEmit.write_stdout("$json\n")
+}
+
+priv fn emit_additional_context(event_name: str, context: Option<str>) needs { HookEmit } {
+    let .Some(ctx) = context else { return }
+    if ctx.is_empty() {
+        return
+    }
+    let w = std.json.Writer.new()
+    w.object({ w =>
+        w.key("hookSpecificOutput")
+        w.object({ w =>
+            w.field_str("hookEventName", event_name)
+            w.field_str("additionalContext", ctx)
+        })
+    })
+    emit_json(w.finish())
+}
+
+priv fn emit_deny(denial: str) needs { HookEmit } {
+    HookEmit.write_stderr("$denial\n")
+    HookEmit.set_exit_code(2)
+}
+
+priv fn emit_agy_steps(context: Option<str>) needs { HookEmit } {
+    match context {
+        .Some(ctx) if !ctx.is_empty() => {
+            let w = std.json.Writer.new()
+            w.object({ w =>
+                w.key("injectSteps")
+                w.array({ w =>
+                    w.object({ w =>
+                        w.key("systemMessage")
+                        w.object({ w =>
+                            w.field_str("systemMessage", ctx)
+                        })
+                    })
+                })
+            })
+            emit_json(w.finish())
+        },
+        _ => emit_json("{}"),
+    }
+}
+
+priv fn emit_agy_decision(decision: str, reason: Option<str>) needs { HookEmit } {
+    let w = std.json.Writer.new()
+    w.object({ w =>
+        w.field_str("decision", decision)
+        match reason {
+            .Some(r) if !r.is_empty() => w.field_str("reason", r),
+            _ => (),
+        }
+    })
+    emit_json(w.finish())
+}
+
+// Byte-for-byte match of cli/src/hooks/runtime.ts `emit()`.
+pub fn emit(result: HookResult, antigravity: bool, raw_obj: str) needs { HookEmit, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    match result {
+        .SessionStart { context } => {
+            if antigravity {
+                emit_agy_steps(context)
+            } else if context is .Some(ctx) {
+                if !ctx.is_empty() {
+                    HookEmit.write_stdout("$ctx\n")
+                }
+            }
+        },
+        .PreInvocation { context } => {
+            if antigravity {
+                emit_agy_steps(context)
+            } else if context is .Some(ctx) {
+                if !ctx.is_empty() {
+                    HookEmit.write_stdout("$ctx\n")
+                }
+            }
+        },
+        .PreToolUse { context, denial } => {
+            if antigravity {
+                match denial {
+                    .Some(d) if !d.is_empty() => emit_agy_decision("deny", .Some(d.clone())),
+                    _ => {
+                        queue_antigravity_context(raw_obj, context)
+                        emit_agy_decision("allow", context)
+                    },
+                }
+            } else {
+                emit_additional_context("PreToolUse", context)
+                if denial is .Some(d) {
+                    if !d.is_empty() {
+                        emit_deny(d)
+                    }
+                }
+            }
+        },
+        .PostToolUse { context } => {
+            if antigravity {
+                queue_antigravity_context(raw_obj, context)
+                emit_json("{}")
+            } else {
+                emit_additional_context("PostToolUse", context)
+            }
+        },
+        .GuardBash { denial } => {
+            if antigravity {
+                match denial {
+                    .Some(d) if !d.is_empty() => emit_agy_decision("deny", .Some(d.clone())),
+                    _ => emit_agy_decision("allow", .None),
+                }
+            } else if denial is .Some(d) {
+                if !d.is_empty() {
+                    emit_deny(d)
+                }
+            }
+        },
+        .Stop => {
+            if antigravity {
+                emit_json("{}")
+            }
+        },
+    }
+}
+
+pub fn session_payload(event: str, raw_obj: str, process_cwd: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if event == "guard-bash" || event == "pre-invocation" {
+        return raw_obj.clone()
+    }
+    let named: Option<str> = .None
+    if (json_str_field(raw_obj, "cwd")) is .Some(c) {
+        named = path_from(c, .Some(process_cwd.clone()))
+    }
+    if named.is_none() {
+        if (workspace_path(raw_obj)) is .Some(wp) {
+            named = path_from(wp, .Some(process_cwd.clone()))
+        }
+    }
+    match named {
+        .Some(p) => json_set_str_field(raw_obj, "cwd", p),
+        .None => if event == "session-start" {
+            raw_obj.clone()
+        } else {
+            json_set_str_field(raw_obj, "cwd", process_cwd)
+        },
+    }
+}

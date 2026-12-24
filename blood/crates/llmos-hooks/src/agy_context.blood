@@ -1,0 +1,153 @@
+namespace llmos_hooks
+
+// Private per-conversation context queue for Antigravity (cli/src/hooks/agy-context.ts).
+const QUEUE_DIR: str = "agy-context"
+
+pub fn state_dir() -> str needs { std.sys.Env } {
+    let explicit = std.sys.Env.var("LLMOS_STATE_DIR") ?? ""
+    if !explicit.is_empty() {
+        return explicit
+    }
+    let xdg = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    if !xdg.is_empty() {
+        return join_path(xdg, "llmos")
+    }
+    let home = expand_user("~")
+    join_path(join_path(home, ".local/state"), "llmos")
+}
+
+priv fn conversation_id_of(raw_obj: str) -> Option<str> {
+    let .Some(id) = json_str_field(raw_obj, "conversationId") else { return .None }
+    let t = id.trim()
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+priv fn queue_path(conv_id: str) -> str needs { std.sys.Env } {
+    let cb: [u8] = conv_id
+    let full = sha256_hex(cb)
+    let key_v: view str = full[0..16]
+    join_path(join_path(state_dir(), QUEUE_DIR), key_v.to_owned())
+}
+
+priv fn cleanup_file(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.remove(path)).is_ok()
+}
+
+priv fn safe_queue_folder(file: str) -> Option<str> needs { std.sys.Fs } {
+    let folder = path_dirname(file)
+    let mk_res = try std.sys.Fs.make_dir_all(folder)
+    if mk_res.is_err() {
+        return .None
+    }
+    let st = std.sys.Fs.lstat(folder) catch { std.sys.IoError { .. } => return .None }
+    if st.kind != .Dir {
+        return .None
+    }
+    .Some(folder)
+}
+
+priv fn parse_items(raw: str) -> Vec<str> {
+    let bs: [u8] = raw
+    let cur = std.json.Cursor.new(bs)
+    let items: Vec<str> = []
+    while (try cur.next_elem()) is .Ok(.Some(el)) {
+        if (try el.as_str()) is .Ok(s) {
+            if !s.is_empty() {
+                items.push(s)
+            }
+        }
+    }
+    items
+}
+
+priv fn encode_items(items: Vec<str>) -> str {
+    let w = std.json.Writer.new()
+    w.array({ w =>
+        for item in items {
+            w.str(item)
+        }
+    })
+    "${w.finish()}\n"
+}
+
+priv fn sweep_stale(folder: str) needs { std.sys.Fs, std.sys.Clock } {
+    let now_ns = std.sys.Clock.wall().ns
+    let stale_i64: i64 = 600000000000i64
+    let cutoff = now_ns - stale_i64
+    let entries = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if e.name.starts_with(".") {
+            continue
+        }
+        let full = join_path(folder, e.name)
+        if (try std.sys.Fs.lstat(full)) is .Ok(st) {
+            if st.modified.ns < cutoff {
+                let _ = cleanup_file(full)
+            }
+        }
+    }
+}
+
+pub fn queue_antigravity_context(raw_obj: str, context: Option<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(ctx) = context else { return }
+    if ctx.is_empty() {
+        return
+    }
+    if (json_str_field(raw_obj, "error")) is .Some(err) {
+        if !err.is_empty() {
+            return
+        }
+    }
+    let .Some(conv_id) = conversation_id_of(raw_obj) else { return }
+    let target = queue_path(conv_id)
+    let .Some(folder) = safe_queue_folder(target) else { return }
+    let items: Vec<str> = []
+    if (try std.sys.Fs.read_regular_bounded_nofollow(target, 1048576)) is .Ok(b) {
+        items = parse_items(std.text.from_utf8_lossy(b.view_of()))
+    }
+    let seen = for it in items {
+        if it == ctx { break true }
+    } else {
+        false
+    }
+    if !seen {
+        items.push(ctx.clone())
+    }
+    let pid = std.sys.Process.pid()
+    let now = std.sys.Clock.now()
+    let tmp = join_path(folder, ".tmp.$pid.$now")
+    let payload = encode_items(items)
+    let pb: [u8] = payload
+    let wr = try std.sys.Fs.write_atomic(tmp, pb)
+    if wr.is_err() {
+        let _ = cleanup_file(tmp)
+        return
+    }
+    if (try std.sys.Fs.rename(tmp, target)).is_err() {
+        let _ = cleanup_file(tmp)
+    }
+}
+
+pub fn drain_antigravity_context(raw_obj: str) -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let base_folder = join_path(state_dir(), QUEUE_DIR)
+    sweep_stale(base_folder)
+    let .Some(conv_id) = conversation_id_of(raw_obj) else { return .None }
+    let target = queue_path(conv_id)
+    let .Some(folder) = safe_queue_folder(target) else { return .None }
+    let pid = std.sys.Process.pid()
+    let now = std.sys.Clock.now()
+    let claim = join_path(folder, ".claim.$pid.$now")
+    if (try std.sys.Fs.rename(target, claim)).is_err() {
+        return .None
+    }
+    let items: Vec<str> = []
+    if (try std.sys.Fs.read_regular_bounded_nofollow(claim, 1048576)) is .Ok(b) {
+        items = parse_items(std.text.from_utf8_lossy(b.view_of()))
+    }
+    let _ = cleanup_file(claim)
+    if items.is_empty() {
+        .None
+    } else {
+        .Some(std.text.join(items, "\n\n"))
+    }
+}

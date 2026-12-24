@@ -1,0 +1,254 @@
+namespace llmos_cli
+
+test "registry has all 30 commands" {
+    let cmds = commands()
+    assert cmds.len() == 30
+    assert find_command("read").is_some()
+    assert find_command("daily append-thought").is_some()
+    assert find_command("service serve").is_some()
+    assert find_command("docs").is_some()
+    assert find_command("doctor").is_some()
+    assert find_command("nonexistent").is_none()
+}
+
+test "docs render_reference and render_skill match committed files byte-for-byte" {
+    let cmds = commands()
+    let ref_path = "../../skills/vault-cli/references/commands.md"
+    let skill_path = "../../skills/vault-cli/SKILL.md"
+    let want_ref = provide { std.sys.Host } {
+        std.sys.Fs.read_text(ref_path) catch {
+            _ => std.sys.Fs.read_text("../skills/vault-cli/references/commands.md") catch {
+                _ => {
+                    assert false
+                    return
+                }
+            }
+        }
+    }
+    let got_ref = render_reference(cmds.view_of())
+    assert got_ref == want_ref
+
+    let want_skill = provide { std.sys.Host } {
+        std.sys.Fs.read_text(skill_path) catch {
+            _ => std.sys.Fs.read_text("../skills/vault-cli/SKILL.md") catch {
+                _ => {
+                    assert false
+                    return
+                }
+            }
+        }
+    }
+    let got_skill = render_skill(want_skill, cmds.view_of()) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert got_skill == want_skill
+}
+
+test "docs confine_docs_target refuses escaping paths" {
+    let r1 = try { confine_docs_target("/tools", "../outside.md")? }
+    assert r1.is_err()
+    let r2 = try { confine_docs_target("/tools", "/etc/passwd")? }
+    assert r2.is_err()
+    let r3 = try { confine_docs_target("/tools", "skills/vault-cli/SKILL.md")? }
+    assert r3 is .Ok("/tools/skills/vault-cli/SKILL.md")
+    let r4 = try { confine_docs_target("..", "../outside.md")? }
+    assert r4.is_err()
+    let r5 = try { confine_docs_target("..", "/etc/passwd")? }
+    assert r5.is_err()
+    let r6 = try { confine_docs_target("..", "skills/../outside/../../escape.md")? }
+    assert r6.is_err()
+}
+
+layer StubCliBackend: CliBackend {
+    fn dispatch(command: str, _values: Values) -> Outcome fails { CliError } {
+        if command == "move" {
+            fail .ObsidianNotRunning { message: "unable to find Obsidian" }
+        }
+        Outcome.text("ok:$command")
+    }
+}
+
+test "run_cli help, group help, unknown command, and exit codes" {
+    let cmds = commands()
+    let overview = provide { StubCliBackend } { run_cli([], cmds.view_of()) }
+    assert overview.exit_code == 0
+    assert overview.stdout.contains("Usage: llmos <command>")
+    assert overview.stdout.contains("daily append-thought")
+
+    let group_help = provide { StubCliBackend } { run_cli(["daily"], cmds.view_of()) }
+    assert group_help.exit_code == 0
+    assert group_help.stdout.contains("Usage: llmos daily <command>")
+    assert group_help.stdout.contains("daily recent")
+    assert !group_help.stdout.contains("service serve")
+
+    let bad_group = provide { StubCliBackend } { run_cli(["daily", "nope"], cmds.view_of()) }
+    assert bad_group.exit_code == 2
+    assert bad_group.stderr.contains("unknown command: daily nope")
+
+    let bad_cmd = provide { StubCliBackend } { run_cli(["nope"], cmds.view_of()) }
+    assert bad_cmd.exit_code == 2
+    assert bad_cmd.stderr.contains("unknown command: nope")
+
+    let obs_down = provide { StubCliBackend } { run_cli(["move", "a", "b"], cmds.view_of()) }
+    assert obs_down.exit_code == 3
+    assert obs_down.stderr.contains("unable to find Obsidian")
+}
+
+test "parse_values handles defaults, flags, dash positionals, and errors" {
+    let sub = find_command("subgraph") ?? commands()[0].clone()
+    let v = parse_values(sub, ["alpha"]) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert v.is_some()
+    let vals = match v { .Some(x) => x, .None => Values.new() }
+    assert vals.get_str("note") == .Some("alpha")
+    assert vals.get_int("depth") == .Some(1)
+    assert vals.get_str("vault") == .Some("llmos")
+
+    let bad_int = try { parse_values(sub, ["alpha", "--depth", "two"])? }
+    assert bad_int.is_err()
+
+    let app = find_command("append") ?? commands()[0].clone()
+    let dash_v = parse_values(app, ["alpha", "- a list item"]) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    let dash_vals = match dash_v { .Some(x) => x, .None => Values.new() }
+    assert dash_vals.get_str("content") == .Some("- a list item")
+
+    let help_v = parse_values(app, ["--help"]) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert help_v.is_none()
+
+    let svc = find_command("service serve") ?? commands()[0].clone()
+    let bad_choice = try { parse_values(svc, ["--embed", "invalid"])? }
+    assert bad_choice.is_err()
+}
+
+test "input validators reject unsafe values" {
+    assert (try { validate_vault_name("../other")? }).is_err()
+    assert (try { validate_vault_name("llmos")? }) is .Ok("llmos")
+    assert (try { validate_property_key(" bad ")? }).is_err()
+    assert (try { validate_property_key("status")? }) is .Ok("status")
+    assert (try { validate_property_value("a\nb")? }).is_err()
+    assert (try { validate_template_name("../secret")? }).is_err()
+    assert (try { validate_folder_prefix("notes/")? }) is .Ok("notes/")
+}
+
+layer HealthyDoctorHost: DoctorHost {
+    fn os_name() -> str { "Darwin" }
+    fn configured_root() -> Option<str> { .Some("/vault/llmOS") }
+    fn is_valid_vault(_root: str) -> bool { true }
+    fn read_sentinel(_root: str) -> Option<str> { .Some("# llmOS\n") }
+    fn which_all(name: str) -> Vec<str> {
+        if name == "obsidian-cli" { return ["/bin/obsidian-cli"] }
+        if name == "qmd" { return ["/home/.local/bin/qmd"] }
+        []
+    }
+    fn real_path(path: str) -> str { path.clone() }
+    fn own_qmd_path() -> str { "/home/.local/bin/qmd" }
+    fn run_probe(program: str, _args: [str], _timeout_secs: u64) -> ProbeOutput {
+        if program.contains("obsidian-cli") {
+            return ProbeOutput { exit_code: 0, output: "# llmOS", timed_out: false }
+        }
+        ProbeOutput { exit_code: 0, output: "qmd 2.9.0", timed_out: false }
+    }
+    fn timeout_secs() -> u64 { 30 }
+    fn check_qmd(root: str, _sentinel: Option<str>) -> QmdCheck {
+        .Ok { path: root.clone(), indexed: true, retrieved: true }
+    }
+    fn check_service() -> ServiceCheck { .Disabled }
+    fn check_mcp(_timeout_secs: u64) -> McpCheckResult {
+        McpCheckResult { ok: true, detail: "mcp lists 10 tools" }
+    }
+    fn agent_install(agent_key: str) -> AgentInstall {
+        if agent_key == "claude" { return .Installed { path: "/claude/llmos" } }
+        .NotInstalled
+    }
+    fn is_file(path: str) -> bool { path.ends_with("dist/hooks.js") }
+    fn file_sha256(_path: str) -> Option<str> { .Some("abc123") }
+    fn heartbeat_path() -> str { "/state/hooks.json" }
+    fn heartbeat(agent_key: str) -> Option<HeartbeatInfo> {
+        if agent_key == "claude" {
+            return .Some(HeartbeatInfo { time: "2026-12-23T00:00:00Z", runtime: "blood 0.0.19", bundle_sha256: "abc123", age_days: .Some(0) })
+        }
+        .None
+    }
+    fn unknown_heartbeat_time() -> Option<str> { .None }
+    fn hermes_profiles() -> Vec<HermesProfileStatus> { [] }
+}
+
+layer BrokenDoctorHost: DoctorHost {
+    fn os_name() -> str { "Linux" }
+    fn configured_root() -> Option<str> { .Some("/bad") }
+    fn is_valid_vault(_root: str) -> bool { false }
+    fn read_sentinel(_root: str) -> Option<str> { .None }
+    fn which_all(name: str) -> Vec<str> {
+        if name == "qmd" { return ["/usr/bin/qmd", "/opt/bin/qmd"] }
+        []
+    }
+    fn real_path(path: str) -> str { path.clone() }
+    fn own_qmd_path() -> str { "/home/.local/bin/qmd" }
+    fn run_probe(_program: str, _args: [str], _timeout_secs: u64) -> ProbeOutput {
+        ProbeOutput { exit_code: 1, output: "fail", timed_out: false }
+    }
+    fn timeout_secs() -> u64 { 30 }
+    fn check_qmd(_root: str, _sentinel: Option<str>) -> QmdCheck { .MissingCollection }
+    fn check_service() -> ServiceCheck { .NotRunning { socket: "/state/service.sock" } }
+    fn check_mcp(_timeout_secs: u64) -> McpCheckResult {
+        McpCheckResult { ok: false, detail: "exited before listing its tools" }
+    }
+    fn agent_install(_agent_key: str) -> AgentInstall { .NotInstalled }
+    fn is_file(_path: str) -> bool { false }
+    fn file_sha256(_path: str) -> Option<str> { .None }
+    fn heartbeat_path() -> str { "/state/hooks.json" }
+    fn heartbeat(_agent_key: str) -> Option<HeartbeatInfo> { .None }
+    fn unknown_heartbeat_time() -> Option<str> { .None }
+    fn hermes_profiles() -> Vec<HermesProfileStatus> {
+        [HermesProfileStatus { name: "default", home: "/home/.hermes", gaps: ["the vault rules in SOUL.md"] }]
+    }
+}
+
+test "doctor passes on healthy host" {
+    let report = provide { HealthyDoctorHost } { run_doctor() }
+    assert report.exit_code == 0
+    assert report.failures == 0
+    let joined = std.text.join(report.lines, "\n")
+    assert !joined.contains("FAIL ")
+    assert joined.contains("PASS vault-root: /vault/llmOS")
+    assert joined.contains("PASS obsidian-vault:")
+    assert joined.contains("PASS qmd:")
+    assert joined.contains("PASS qmd-collection:")
+    assert joined.contains("PASS qmd-index:")
+    assert joined.contains("PASS qmd-retrieval:")
+    assert joined.contains("PASS service: off (LLMOS_SERVICE=off)")
+    assert joined.contains("PASS mcp-server: mcp lists 10 tools")
+    assert joined.contains("PASS hooks-claude:")
+}
+
+test "doctor reports failures and repairs on broken Linux host" {
+    let report = provide { BrokenDoctorHost } { run_doctor() }
+    assert report.exit_code == 1
+    assert report.failures > 0
+    let joined = std.text.join(report.lines, "\n")
+    assert joined.contains("FAIL vault-root:")
+    assert joined.contains("FAIL obsidian-cli:")
+    assert joined.contains("sudo snap install obsidian --classic")
+    assert joined.contains("2 different qmd commands on PATH")
+    assert joined.contains("FAIL qmd-collection: blocked by vault-root failure")
+    assert joined.contains("FAIL mcp-server: exited before listing its tools")
+    assert joined.contains("FAIL hooks:")
+    assert joined.contains("FAIL hermes-profile-default:")
+}

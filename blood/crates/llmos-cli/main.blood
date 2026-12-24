@@ -1,54 +1,53 @@
 namespace llmos_cli
 
-/// Usage banner for the Blood CLI skeleton.
-pub fn help_text() -> str {
-    let ver = llmos_core.version()
-    "llmos (Blood port skeleton $ver)\n\nUsage:\n  llmos --help\n  llmos --version\n"
+/// Default backend wiring `docs` and `doctor` live; remaining verbs plug in during PR-5/PR-6/PR-7.
+pub layer LiveCliBackend: CliBackend needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    fn dispatch(command: str, values: Values) -> Outcome fails { CliError } {
+        if command == "docs" {
+            let tools_root = std.sys.Env.var("LLMOS_TOOLS_ROOT") ?? ".."
+            let ref_path = values.get_str("reference") ?? "skills/vault-cli/references/commands.md"
+            let skill_path = values.get_str("skill") ?? "skills/vault-cli/SKILL.md"
+            let msg = write_docs(tools_root, ref_path, skill_path, commands().view_of())?
+            return Outcome.text(msg)
+        }
+        if command == "doctor" {
+            let report = provide { LiveDoctorHost } { run_doctor() }
+            return Outcome.text_with_exit(std.text.join(report.lines, "\n"), report.exit_code)
+        }
+        if find_command(command).is_none() {
+            fail .Usage { message: "unknown command: $command" }
+        }
+        fail .Expected {
+            message: "command '$command' is registered in llmos-cli (Blood port); backend pending integration"
+        }
+    }
 }
 
-/// Return stdout text for the given CLI arguments, or an error status.
-pub fn run_args(args: [str]) -> (u8, str) {
-    if args.len() == 0 {
-        return (0, help_text())
-    }
-    let first = args[0]
-    if first == "--help" || first == "-h" {
-        return (0, help_text())
-    }
-    if first == "--version" || first == "-V" {
-        let ver = llmos_core.version()
-        return (0, "llmos $ver\n")
-    }
-    (2, "unknown command: $first\nRun 'llmos --help' for the list of commands.\n")
-}
-
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     let args = std.os.args()
-    let (code, text) = run_args(args.view_of())
-    if code == 0 {
-        std.sys.Stdio.write_out(text) catch {
+    if args.len() >= 2 && args[0] == "hook" {
+        return run_hook_event(args[1])
+    }
+    if args.len() == 1 && is_hook_event(args[0]) {
+        return run_hook_event(args[0])
+    }
+    if args.len() == 1 && (args[0] == "--version" || args[0] == "-V") {
+        let ver = llmos_core.version()
+        std.sys.Stdio.write_out("llmos $ver\n") catch {
             std.sys.IoError { .. } => return 1
         }
-    } else {
-        std.sys.Stdio.eprintln(text.trim())
+        return 0
     }
-    code
-}
-
-test "help flag prints usage and exits 0" {
-    let (code, out) = run_args(["--help"])
-    assert code == 0
-    assert out.contains("Usage:")
-}
-
-test "version flag prints version and exits 0" {
-    let (code, out) = run_args(["--version"])
-    assert code == 0
-    assert out.contains(llmos_core.version())
-}
-
-test "unknown command exits 2" {
-    let (code, out) = run_args(["bogus"])
-    assert code == 2
-    assert out.contains("unknown command: bogus")
+    let result = provide { LiveCliBackend } {
+        run_cli(args.view_of(), commands().view_of())
+    }
+    if !result.stdout.is_empty() {
+        std.sys.Stdio.write_out(result.stdout) catch {
+            std.sys.IoError { .. } => return 1
+        }
+    }
+    if !result.stderr.is_empty() {
+        std.sys.Stdio.eprintln(result.stderr.trim())
+    }
+    result.exit_code
 }

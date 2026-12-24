@@ -50,6 +50,62 @@ TIMEOUT_SECONDS = 10
 
 READ_TOOLS = {"read_file": "Read", "search_files": "Grep"}
 WRITE_TOOLS = {"write_file": "Write", "patch": "Edit"}
+SCRIPT_SUFFIXES = (".ts", ".js", ".mjs")
+NATIVE_MAGICS = (
+    b"\x7fELF",
+    b"\xfe\xed\xfa\xce",
+    b"\xce\xfa\xed\xfe",
+    b"\xfe\xed\xfa\xcf",
+    b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe",
+    b"\xbe\xba\xfe\xca",
+    b"\xca\xfe\xba\xbf",
+    b"\xbf\xba\xfe\xca",
+)
+
+
+def _is_executable_file(path: Path) -> bool:
+    try:
+        return path.is_file() and os.access(path, os.X_OK)
+    except OSError:
+        return False
+
+
+def _is_script_path(path: Path) -> bool:
+    if path.suffix.lower() in SCRIPT_SUFFIXES:
+        return True
+    try:
+        return path.resolve().suffix.lower() in SCRIPT_SUFFIXES
+    except OSError:
+        return False
+
+
+def _is_native_binary(path: Path) -> bool:
+    if not _is_executable_file(path) or _is_script_path(path):
+        return False
+    try:
+        with path.open("rb") as handle:
+            magic = handle.read(4)
+    except OSError:
+        return False
+    return magic in NATIVE_MAGICS
+
+
+def _native_bin() -> str | None:
+    for var in ("LLMOS_HOOK_BIN", "LLMOS_BIN"):
+        raw = os.environ.get(var)
+        if not raw:
+            continue
+        candidate = Path(raw).expanduser()
+        if _is_executable_file(candidate) and not _is_script_path(candidate):
+            return str(candidate)
+    for candidate in (
+        DIST / "bin" / "llmos",
+        Path.home() / ".local" / "bin" / "llmos",
+    ):
+        if _is_native_binary(candidate):
+            return str(candidate)
+    return None
 
 
 def _bun() -> str | None:
@@ -127,6 +183,9 @@ def _payload(
 
 
 def _command(event: str) -> list[str] | None:
+    native = _native_bin()
+    if native is not None:
+        return [native, "hook", event]
     bun = _bun()
     bundle = DIST / ("pre-tool-use.js" if event in HOT_EVENTS else "hooks.js")
     if bun is None or not bundle.is_file():
