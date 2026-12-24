@@ -272,11 +272,15 @@ function main(): void {
   if (!Number.isFinite(runs) || runs < 1) throw new Error(`invalid --runs: ${values.runs}`);
   if (!Number.isFinite(warmup) || warmup < 0) throw new Error(`invalid --warmup: ${values.warmup}`);
 
-  const llmosBin = values["llmos-bin"] ? resolve(values["llmos-bin"]) : DEFAULT_LLMOS_BIN;
+  const envLlmosBin = process.env.LLMOS_BIN ? resolve(process.env.LLMOS_BIN) : null;
+  const envHookBin = process.env.LLMOS_HOOK_BIN ? resolve(process.env.LLMOS_HOOK_BIN) : null;
+  const llmosBin = values["llmos-bin"]
+    ? resolve(values["llmos-bin"])
+    : (envLlmosBin ?? DEFAULT_LLMOS_BIN);
   const hookSh = values["hook-sh"] ? resolve(values["hook-sh"]) : DEFAULT_HOOK_SH;
   const preToolUseJs = values["pre-tool-use-js"]
     ? resolve(values["pre-tool-use-js"])
-    : DEFAULT_PRE_TOOL_USE_JS;
+    : (envHookBin ?? DEFAULT_PRE_TOOL_USE_JS);
 
   const hyperfineVersion = detectHyperfine();
   const scratch = realpathSync(mkdtempSync(join(tmpdir(), "llmos-bench-")));
@@ -311,6 +315,8 @@ function main(): void {
       LLMOS_ROOT: vault,
       LLMOS_SERVICE: "off",
       CLAUDECODE: "1",
+      ...(values["llmos-bin"] || envLlmosBin ? { LLMOS_BIN: llmosBin } : {}),
+      ...(values["pre-tool-use-js"] || envHookBin ? { LLMOS_HOOK_BIN: preToolUseJs } : {}),
     };
 
     const mcpPayload = `${[

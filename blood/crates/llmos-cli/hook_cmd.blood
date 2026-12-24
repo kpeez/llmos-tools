@@ -160,19 +160,104 @@ priv fn stamp_file_inner(path: str, date: str) -> bool needs { std.sys.Fs } {
     write_in_place_nofollow(path, next)
 }
 
+priv fn collapse_ws(text: str) -> str {
+    let out = std.text.Builder.new()
+    let in_ws = true
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        let is_ws = b == ' ' || b == '\t' || b == '\n' || b == '\r'
+        if is_ws {
+            if !in_ws {
+                out.push_byte(' ')
+                in_ws = true
+            }
+            i += 1
+        } else {
+            i = llmos_vault.push_char_at(mut out, text, i)
+            in_ws = false
+        }
+    }
+    out.finish().trim()
+}
+
+priv fn format_stamp_finding(path: str, f: llmos_vault.AuthoringFinding) -> str {
+    let loc = if f.line > 0 { ":${f.line}" } else { "" }
+    let target = if !f.target.is_empty() { " -> ${f.target}" } else { "" }
+    "$path$loc [${f.code}]$target: ${collapse_ws(f.message)}"
+}
+
 priv layer RealFrontmatterStamper: llmos_hooks.FrontmatterStamper needs { std.sys.Fs } {
     fn stamp_file(path: str, date: str) -> bool {
         // Callers (handle_post_tool_use) hold RealVaultLock on the vault note lock.
         stamp_file_inner(path, date)
     }
-    fn check_note_findings(_root: str, _relatives: Vec<str>) -> Vec<str> {
-        []
+    fn check_note_findings(root: str, relatives: Vec<str>) -> Vec<str> {
+        if relatives.is_empty() {
+            return []
+        }
+        let needs_vault_scan = false
+        let direct_sources: Vec<llmos_vault.NoteSource> = []
+        for rel in relatives {
+            let full = std.path.join(root, rel)
+            let raw = std.sys.Fs.read_text(full) catch {
+                std.sys.IoError { .. } => continue
+                std.Malformed { .. } => continue
+            }
+            let text = raw.replace("\r\n", "\n").replace("\r", "\n")
+            if text.contains(".md") {
+                needs_vault_scan = true
+            }
+            direct_sources.push(llmos_vault.read_source(rel, text))
+        }
+        let model = if needs_vault_scan {
+            match (try llmos_vault.VaultModel.load(root)) {
+                .Ok(m) => m
+                .Err(_) => llmos_vault.VaultModel.from_sources(root, direct_sources, [], [])
+            }
+        } else {
+            llmos_vault.VaultModel.from_sources(root, direct_sources, [], [])
+        }
+        let out: Vec<str> = []
+        for rel in relatives {
+            let .Some(idx) = model.note_index_by_path(rel) else { continue }
+            let checked = match (try llmos_vault.check_note(model, idx)) {
+                .Ok(c) => c
+                .Err(_) => continue
+            }
+            for f in checked.findings {
+                out.push(format_stamp_finding(checked.path, f))
+                if out.len() >= 8 {
+                    return out
+                }
+            }
+        }
+        out
     }
 }
 
-priv layer RealVaultLock: llmos_hooks.VaultLock needs { std.sys.Fs, std.sys.Clock } {
+priv fn canonical_hook_lock_path(lock_path: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if !lock_path.ends_with(".note.lock") {
+        return lock_path.clone()
+    }
+    let .Some(root) = llmos_hooks.resolved_root() else {
+        return lock_path.clone()
+    }
+    let real_root = std.sys.Fs.resolve(root) catch {
+        std.sys.IoError { .. } => return lock_path.clone()
+    }
+    provide { llmos_core.run.Deadline.Live } {
+        llmos_core.lock.vault_lock_path(root, "notes", real_root, host_env_map(), host_home()) catch {
+            std.sys.IoError { .. } => lock_path.clone()
+        }
+    }
+}
+
+priv layer RealVaultLock: llmos_hooks.VaultLock needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     fn try_acquire(lock_path: str, wait_ms: u64) -> Option<llmos_hooks.LockGuard> {
-        let parent_opt: Option<str> = match try { std.path.parent(lock_path)? } {
+        let target_path = canonical_hook_lock_path(lock_path)
+        let parent_opt: Option<str> = match try { std.path.parent(target_path)? } {
             .Ok(p) => .Some(p)
             .Err(_) => .None
         }
@@ -184,12 +269,12 @@ priv layer RealVaultLock: llmos_hooks.VaultLock needs { std.sys.Fs, std.sys.Cloc
             }
         }
         let lock_opt = if wait_ms == 0 {
-            llmos_core.lock.try_lock(lock_path) catch {
+            llmos_core.lock.try_lock(target_path) catch {
                 llmos_core.lock.LockRefused { .. } => return .None
                 std.sys.IoError { .. } => return .None
             }
         } else {
-            llmos_core.lock.wait_lock(lock_path, wait_ms) catch {
+            llmos_core.lock.wait_lock(target_path, wait_ms) catch {
                 llmos_core.lock.LockRefused { .. } => return .None
                 std.sys.IoError { .. } => return .None
             }
@@ -389,8 +474,15 @@ pub fn is_hook_event(arg: str) -> bool {
         || arg == "stop"
 }
 
-/// Execute one hook event using real `llmos_shell`, `llmos_frontmatter`, `llmos_core.lock`, and `llmos_core.git`.
-pub fn run_hook_event(event: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+/// Execute one hook event using real `llmos_shell`, `llmos_frontmatter`, `llmos_vault`,
+/// `llmos_core.lock`, and `llmos_core.git` (`ServiceEmbed` wired in PR-6).
+pub fn run_hook_event(event: str) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Clock,
+} {
     let dl = llmos_hooks.arm_hook_deadline(event)
     let _ = llmos_hooks.has_time_for(dl, llmos_hooks.MIN_START_MS)
     let stdin_raw = read_hook_stdin()

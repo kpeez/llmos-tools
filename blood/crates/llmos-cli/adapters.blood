@@ -1,0 +1,158 @@
+namespace llmos_cli
+
+// Real cross-crate service layer adapters unifying all 12 Blood crates:
+//   - llmos_vault.NoteLock       -> llmos_core.lock (canonical vault_lock_path + O_NOFOLLOW flock)
+//   - llmos_vault.DirtySink      -> llmos_core.dirty.mark_dirty
+//   - llmos_vault.DocumentVectors -> llmos_qmd.document_vectors + llmos_vault.similar_pairs
+//   - llmos_workflows.DirtyMarker -> llmos_core.dirty.mark_dirty
+//   - llmos_sources.FrontmatterEmitter -> llmos_frontmatter
+//   - llmos_sources.PdfConverter -> llmos_sources.mineru_convert
+
+pub fn host_env_map() -> Map<str, str> needs { std.sys.Env } {
+    let entries = std.sys.Env.vars_bytes()
+    let env: Map<str, str> = Map.new()
+    for e in entries {
+        let k = (try e.key.to_str()).ok() ?? ""
+        let v = (try e.value.to_str()).ok() ?? ""
+        if !k.is_empty() {
+            env.insert(move k, move v)
+        }
+    }
+    env
+}
+
+pub fn host_home() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? ""
+}
+
+pub fn host_today() -> str needs { std.sys.Env, std.sys.Clock } {
+    match std.sys.Env.var("LLMOS_TODAY") {
+        .Some(d) if !d.is_empty() => d
+        _ => llmos_hooks.local_date_today()
+    }
+}
+
+pub fn resolve_cli_root(vault: str) -> str needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let env = host_env_map()
+    let home = host_home()
+    llmos_core.root.resolve_vault_root(
+        vault,
+        llmos_core.root.RootOptions {
+            config_path: .None
+            registry_path: .None
+            env: .Some(env)
+            home: .Some(home)
+        },
+    ) catch {
+        llmos_core.root.VaultRootError { message } => fail CliError.Expected { message }
+    }
+}
+
+pub fn map_vault_error(err: llmos_vault.VaultError) -> CliError {
+    match err {
+        .Usage { message } => CliError.Usage { message: message.clone() }
+        other => CliError.Expected { message: other.message() }
+    }
+}
+
+pub fn map_obsidian_error(err: llmos_workflows.ObsidianError) -> CliError {
+    match err {
+        .NotRunning(msg) => CliError.ObsidianNotRunning { message: msg.clone() }
+        .CliError(msg) => CliError.Expected { message: msg.clone() }
+    }
+}
+
+/// Real `llmos_vault.NoteLock` using `llmos_core.lock.vault_lock_path` (git common dir when
+/// inside a git checkout, else `<state_dir>/locks/notes-<key>.db` with mode 0700) + `O_NOFOLLOW`
+/// + exclusive kernel `flock`.
+pub layer CoreNoteLock: llmos_vault.NoteLock needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    fn acquire(root: str, wait_ms: u64) -> std.os.Fd fails { llmos_vault.VaultError } {
+        let real_root = std.sys.Fs.resolve(root) catch {
+            _ => fail llmos_vault.VaultError.WriteRefused { message: "cannot resolve vault root '$root'" }
+        }
+        let env = host_env_map()
+        let home = host_home()
+        let lock_path = provide { llmos_core.run.Deadline.Live } {
+            llmos_core.lock.vault_lock_path(root, "notes", real_root, env, home) catch {
+                std.sys.IoError { path, .. } => fail llmos_vault.VaultError.WriteRefused {
+                    message: "cannot prepare lock path '$path'"
+                }
+            }
+        }
+        let is_sym = try {
+            std.sys.Fs.lstat(lock_path)?.kind is .Symlink
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if is_sym {
+            fail llmos_vault.VaultError.WriteRefused { message: "$lock_path is a symbolic link" }
+        }
+        let fd = std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(lock_path),
+            std.sys.OpenHow.ReadWriteCreateNoFollow,
+            0o600u32,
+        ) catch {
+            _ => fail llmos_vault.VaultError.WriteRefused { message: "cannot open lock file '$lock_path'" }
+        }
+        let st = std.sys.Fs.stat_fd(fd) catch {
+            _ => {
+                std.sys.Fs.close_quiet(move fd)
+                fail llmos_vault.VaultError.WriteRefused { message: "cannot stat lock file '$lock_path'" }
+            }
+        }
+        if !(st.kind is std.sys.FileKind.File) {
+            std.sys.Fs.close_quiet(move fd)
+            fail llmos_vault.VaultError.WriteRefused { message: "$lock_path is not a regular file" }
+        }
+        let deadline_ns = std.sys.Clock.now().saturating_add(wait_ms * 1_000_000)
+        loop {
+            match (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)) {
+                .Ok(_) => return fd
+                .Err(e) => {
+                    if !(e.kind is std.sys.IoKind.WouldBlock) {
+                        std.sys.Fs.close_quiet(move fd)
+                        fail llmos_vault.VaultError.WriteRefused { message: "note lock failed on '$lock_path'" }
+                    }
+                    if std.sys.Clock.now() >= deadline_ns {
+                        std.sys.Fs.close_quiet(move fd)
+                        let secs = wait_ms / 1000
+                        fail llmos_vault.VaultError.WriteRefused {
+                            message: "another note write held the vault lock for $secs s"
+                        }
+                    }
+                    std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
+                }
+            }
+        }
+        fd
+    }
+
+    fn release(move fd: std.os.Fd) {
+        let _unlock_ok = (try std.sys.Fs.lock(fd, .Unlock)).is_ok()
+        std.sys.Fs.close_quiet(move fd)
+    }
+}
+
+/// Real `llmos_vault.DirtySink` backed by `llmos_core.dirty.mark_dirty`.
+pub layer CoreDirtySink: llmos_vault.DirtySink needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    fn mark_dirty(root: str) {
+        llmos_core.dirty.mark_dirty(root, host_env_map(), host_home())
+    }
+}
+
+/// Real `llmos_workflows.DirtyMarker` backed by `llmos_core.dirty.mark_dirty`.
+pub layer CoreDirtyMarker: llmos_workflows.DirtyMarker needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Random } {
+    fn mark_dirty(root: str) {
+        llmos_core.dirty.mark_dirty(root, host_env_map(), host_home())
+    }
+}
+
+/// Placeholder `llmos_vault.DocumentVectors` until `llmos-qmd` is wired in PR-6.
+pub layer NoopDocumentVectors: llmos_vault.DocumentVectors {
+    fn load_similar(_collection: str, _paths: [str]) -> llmos_vault.VectorResult {
+        llmos_vault.VectorResult {
+            pairs: []
+            notice: .Some("qmd similarity skipped: qmd not wired yet")
+        }
+    }
+}

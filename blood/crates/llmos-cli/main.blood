@@ -1,53 +1,86 @@
 namespace llmos_cli
 
-/// Default backend wiring `docs` and `doctor` live; remaining verbs plug in during PR-5/PR-6/PR-7.
-pub layer LiveCliBackend: CliBackend needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+/// Local CLI backend dispatching vault, daily, audit, doctor, docs, and config commands.
+/// qmd/service/mcp commands plug in during PR-6; fmt and source add plug in during PR-7.
+pub layer LiveCliBackend: CliBackend needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Clock,
+    std.sys.Random,
+} {
     fn dispatch(command: str, values: Values) -> Outcome fails { CliError } {
-        if command == "docs" {
-            let tools_root = std.sys.Env.var("LLMOS_TOOLS_ROOT") ?? ".."
-            let ref_path = values.get_str("reference") ?? "skills/vault-cli/references/commands.md"
-            let skill_path = values.get_str("skill") ?? "skills/vault-cli/SKILL.md"
-            let msg = write_docs(tools_root, ref_path, skill_path, commands().view_of())?
-            return Outcome.text(msg)
-        }
-        if command == "doctor" {
-            let report = provide { LiveDoctorHost } { run_doctor() }
-            return Outcome.text_with_exit(std.text.join(report.lines, "\n"), report.exit_code)
-        }
-        if find_command(command).is_none() {
-            fail .Usage { message: "unknown command: $command" }
-        }
-        fail .Expected {
-            message: "command '$command' is registered in llmos-cli (Blood port); backend pending integration"
+        match command {
+            "read" => cmd_read(values)?
+            "list" => cmd_list(values)?
+            "check" => cmd_check(values)?
+            "neighbors" => cmd_neighbors(values)?
+            "subgraph" => cmd_subgraph(values)?
+            "health" => cmd_health(values)?
+            "discover" => cmd_discover(values)?
+            "create" => cmd_create(values)?
+            "move" => cmd_move(values)?
+            "delete" => cmd_delete(values)?
+            "append" => cmd_append(values)?
+            "set-property" => cmd_set_property(values)?
+            "remove-property" => cmd_remove_property(values)?
+            "file-inbox" => cmd_file_inbox(values)?
+            "source add" => cmd_source_add(values)?
+            "claims lint" => cmd_claims_lint(values)?
+            "fmt" => cmd_fmt(values)?
+            "daily get-or-create" => cmd_daily_get_or_create(values)?
+            "daily append-thought" => cmd_daily_append_thought(values)?
+            "daily recent" => cmd_daily_recent(values)?
+            "daily activity" => cmd_daily_activity(values)?
+            "config set-root" => cmd_config_set_root(values)?
+            "doctor" => {
+                let report = provide { LiveDoctorHost } { run_doctor() }
+                Outcome.text_with_exit(std.text.join(report.lines, "\n"), report.exit_code)
+            }
+            "audit" => cmd_audit(values)?
+            "docs" => {
+                let tools_root = std.sys.Env.var("LLMOS_TOOLS_ROOT") ?? ".."
+                let ref_path = values.get_str("reference") ?? "skills/vault-cli/references/commands.md"
+                let skill_path = values.get_str("skill") ?? "skills/vault-cli/SKILL.md"
+                let msg = write_docs(tools_root, ref_path, skill_path, commands().view_of())?
+                Outcome.text(msg)
+            }
+            _ => match find_command(command) {
+                .None => fail .Usage { message: "unknown command: $command" }
+                .Some(_) => fail .Expected { message: "unimplemented command: $command" }
+            }
         }
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
-    let args = std.os.args()
-    if args.len() >= 2 && args[0] == "hook" {
-        return run_hook_event(args[1])
-    }
-    if args.len() == 1 && is_hook_event(args[0]) {
-        return run_hook_event(args[0])
-    }
-    if args.len() == 1 && (args[0] == "--version" || args[0] == "-V") {
-        let ver = llmos_core.version()
-        std.sys.Stdio.write_out("llmos $ver\n") catch {
-            std.sys.IoError { .. } => return 1
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() >= 2 && args[0] == "hook" {
+            return run_hook_event(args[1])
         }
-        return 0
-    }
-    let result = provide { LiveCliBackend } {
-        run_cli(args.view_of(), commands().view_of())
-    }
-    if !result.stdout.is_empty() {
-        std.sys.Stdio.write_out(result.stdout) catch {
-            std.sys.IoError { .. } => return 1
+        if args.len() == 1 && is_hook_event(args[0]) {
+            return run_hook_event(args[0])
         }
+        if args.len() == 1 && (args[0] == "--version" || args[0] == "-V") {
+            let ver = llmos_core.version()
+            std.sys.Stdio.write_out("llmos $ver\n") catch {
+                std.sys.IoError { .. } => return 1
+            }
+            return 0
+        }
+        let result = provide { LiveCliBackend } {
+            run_cli(args.view_of(), commands().view_of())
+        }
+        if !result.stdout.is_empty() {
+            std.sys.Stdio.write_out(result.stdout) catch {
+                std.sys.IoError { .. } => return 1
+            }
+        }
+        if !result.stderr.is_empty() {
+            std.sys.Stdio.eprintln(result.stderr.trim())
+        }
+        result.exit_code
     }
-    if !result.stderr.is_empty() {
-        std.sys.Stdio.eprintln(result.stderr.trim())
-    }
-    result.exit_code
 }
