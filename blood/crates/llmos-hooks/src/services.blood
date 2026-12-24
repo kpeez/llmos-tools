@@ -1,0 +1,277 @@
+namespace llmos_hooks
+
+// Clean dependency seams so handlers plug into llmos-shell, llmos-frontmatter,
+// llmos-vault, llmos-core (git/lock), and llmos-service in PR-4 integration.
+
+pub service ShellGuard {
+    fn check(command: str, cwd: Option<str>, process_cwd: str) -> Option<str>;
+}
+
+pub service FrontmatterStamper {
+    fn stamp_file(path: str, date: str) -> bool;
+    fn check_note_findings(root: str, relatives: Vec<str>) -> Vec<str>;
+}
+
+pub struct CheckoutInfo {
+    pub top: str,
+    pub main_dir: str,
+    pub common_dir: str,
+    pub vault_rel: str,
+}
+
+pub enum GateResult {
+    Sync { checkout: CheckoutInfo },
+    Skip { reason: str, paused: Option<str> },
+}
+
+pub enum UpdateResult {
+    Ok,
+    Diverged,
+    FetchFailed { reason: str },
+    MergeFailed { reason: str },
+}
+
+pub enum PublishResult {
+    Ok,
+    FetchFailed { reason: str },
+    ReadFailed { reason: str },
+    FastForwardFailed { reason: str },
+    MergeFailed { reason: str },
+    CheckFailed { paths: Vec<str> },
+    PushFailed { reason: str },
+}
+
+pub service VaultGit {
+    fn main_checkout(root: str) -> GateResult;
+    fn changed_memory_paths(checkout: CheckoutInfo) -> Vec<str>;
+    fn has_unpushed(checkout: CheckoutInfo) -> bool;
+    fn add_paths(checkout: CheckoutInfo, paths: Vec<str>) -> Option<str>;
+    fn commit_paths(checkout: CheckoutInfo, paths: Vec<str>, message: str) -> Option<str>;
+    fn update_checkout(checkout: CheckoutInfo) -> UpdateResult;
+    fn publish_memory(checkout: CheckoutInfo, merge_message: str) -> PublishResult;
+}
+
+pub linear enum LockGuard {
+    Held { lock: llmos_core.lock.HeldLock },
+    Mock,
+}
+
+pub fn LockGuard.held(move lock: llmos_core.lock.HeldLock) -> LockGuard {
+    .Held { lock }
+}
+
+pub fn LockGuard.release(move guard: LockGuard) needs { std.sys.Fs } {
+    match guard {
+        .Held { lock } => llmos_core.lock.HeldLock.release(move lock),
+        .Mock => (),
+    }
+}
+
+pub service VaultLock {
+    fn try_acquire(lock_path: str, wait_ms: u64) -> Option<LockGuard>;
+    fn release(move guard: LockGuard);
+}
+
+pub service ServiceEmbed {
+    fn reindex_no_embed() -> Option<str>;
+    fn qmd_update() -> Option<str>;
+    fn trigger_embed();
+}
+
+// ---------- Default self-contained ShellGuard (matches cli/src/hooks/guard.ts core rules) ----------
+
+priv fn is_obsidian_note_verb(verb: str) -> bool {
+    verb == "read" || verb == "append" || verb == "prepend" || verb == "delete"
+        || verb == "move" || verb == "rename" || verb == "backlinks" || verb == "links"
+        || verb == "outline" || verb == "file" || verb == "wordcount"
+        || verb == "property:read" || verb == "property:set" || verb == "property:remove"
+        || verb == "diff" || verb == "history" || verb == "history:read"
+        || verb == "history:restore" || verb == "sync:read" || verb == "sync:restore"
+        || verb == "sync:history"
+}
+
+priv fn is_op_token(tok: str) -> bool {
+    tok == "&&" || tok == "||" || tok == ";" || tok == "|" || tok == "\n"
+}
+
+priv fn is_redir_token(tok: str) -> bool {
+    tok == ">" || tok == ">>" || tok == "<" || tok == "<<" || tok == "&>" || tok == "&>>" || tok == ">&" || tok == "<&"
+}
+
+priv fn check_subcommand(tokens: Vec<str>, cwd: Option<str>, roots: Vec<str>, raw_cmd: str) -> Option<str> needs { std.sys.Fs } {
+    if tokens.is_empty() {
+        return .None
+    }
+    let exe = path_basename(tokens[0])
+    if exe == "obsidian-cli" {
+        let verb: Option<str> = .None
+        for i in 1..tokens.len() {
+            let t = tokens[i]
+            if t.starts_with("vault=") || t.starts_with("-") {
+                continue
+            }
+            verb = .Some(t.clone())
+            break
+        }
+        if verb is .Some(v) {
+            if is_obsidian_note_verb(v) {
+                let targeted = for t in tokens {
+                    if t.starts_with("file=") || t.starts_with("path=") { break true }
+                } else {
+                    false
+                }
+                if !targeted {
+                    return .Some("obsidian-cli '$v' names no file= or path=: it will silently act on whatever note is currently focused in the Obsidian app. Pass file=<name> (resolves like a wikilink) or path=<exact/path.md> to target the note explicitly.")
+                }
+            }
+        }
+        return .None
+    }
+    let is_git = exe == "git" && tokens.len() >= 2 && (tokens[1] == "mv" || tokens[1] == "rm")
+    let is_raw = exe == "mv" || exe == "rm"
+    if !is_raw && !is_git {
+        return .None
+    }
+    let start: u64 = if is_git { 2 } else { 1 }
+    let prog = if is_git { "git ${tokens[1]}" } else { exe }
+    for i in start..tokens.len() {
+        let arg = tokens[i]
+        if arg.starts_with("-") {
+            continue
+        }
+        let abs_opt: Option<str> = if arg.starts_with("/") {
+            realpath_nofollow(arg)
+        } else {
+            match cwd {
+                .Some(c) if !c.is_empty() => {
+                    let a = if arg.is_empty() { "." } else { arg }
+                    realpath_nofollow(join_path(c, a))
+                },
+                _ => .None,
+            }
+        }
+        let .Some(resolved) = abs_opt else { continue }
+        let hits_md = suffix(resolved) == ".md"
+        let hits_dir_with_md = !hits_md && is_dir(resolved) && dir_contains_md(resolved, 0)
+        if !hits_md && !hits_dir_with_md {
+            continue
+        }
+        for r in roots {
+            if is_under(resolved, r) {
+                return .Some("'$raw_cmd' touches a vault note ($resolved) with raw $prog: this orphans any wikilinks pointing at it. Use `obsidian-cli move file=<name> to=<dest>` (or `obsidian-cli rename`) so backlinks get rewritten.")
+            }
+        }
+    }
+    .None
+}
+
+priv fn dir_contains_md(dir: str, depth: u64) -> bool needs { std.sys.Fs } {
+    if depth > 16 {
+        return false
+    }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return false }
+    for e in entries {
+        if e.name == ".git" || e.name == ".obsidian" {
+            continue
+        }
+        if e.kind == .File && suffix(e.name) == ".md" {
+            return true
+        }
+        if e.kind == .Dir {
+            if dir_contains_md(join_path(dir, e.name), depth + 1) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+pub fn basic_guard_check(command: str, cwd: Option<str>, process_cwd: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let _ = process_cwd
+    // Fast pre-filter (also strip quotes/escapes so r"m" / r\m are inspected).
+    let stripped = std.bytes.Bytes.with_capacity(command.len())
+    let bs: [u8] = command
+    for i in 0..bs.len {
+        let c = bs[i]
+        if c != 34 && c != 39 && c != 92 {
+            stripped.push_byte(c)
+        }
+    }
+    let s2 = std.text.from_utf8_lossy(stripped.view_of())
+    let maybe = command.contains("obsidian-cli") || command.contains("mv") || command.contains("rm")
+        || s2.contains("obsidian-cli") || s2.contains("mv") || s2.contains("rm")
+    if !maybe {
+        return .None
+    }
+    let roots: Vec<str> = []
+    if (resolved_root()) is .Some(r) {
+        roots.push(r)
+    }
+    // Check both Python-style (shlex_split_ops) and shell-line readings, matching guard.ts.
+    let readings: Vec<Vec<str>> = []
+    if (try shlex_split_ops(command)) is .Ok(toks) {
+        readings.push(toks)
+    }
+    if (try shlex_split_shell_lines(command)) is .Ok(toks) {
+        readings.push(toks)
+    }
+    for tokens in readings {
+        let current: Vec<str> = []
+        let skip_next = false
+        for tok in tokens {
+            if is_op_token(tok) {
+                if (check_subcommand(current, cwd, roots, command)) is .Some(d) {
+                    return .Some(d)
+                }
+                current = []
+                skip_next = false
+            } else if skip_next {
+                skip_next = false
+            } else if is_redir_token(tok) {
+                skip_next = true
+            } else {
+                current.push(tok.clone())
+            }
+        }
+        if (check_subcommand(current, cwd, roots, command)) is .Some(d) {
+            return .Some(d)
+        }
+    }
+    .None
+}
+
+pub layer ShellGuard.Basic: ShellGuard needs { std.sys.Env, std.sys.Fs } {
+    fn check(command: str, cwd: Option<str>, process_cwd: str) -> Option<str> {
+        basic_guard_check(command, cwd, process_cwd)
+    }
+}
+
+pub layer FrontmatterStamper.Noop: FrontmatterStamper {
+    fn stamp_file(_path: str, _date: str) -> bool { false }
+    fn check_note_findings(_root: str, _relatives: Vec<str>) -> Vec<str> { [] }
+}
+
+pub layer VaultGit.Disabled: VaultGit {
+    fn main_checkout(_root: str) -> GateResult {
+        .Skip { reason: "git adapter not wired", paused: .None }
+    }
+    fn changed_memory_paths(_checkout: CheckoutInfo) -> Vec<str> { [] }
+    fn has_unpushed(_checkout: CheckoutInfo) -> bool { false }
+    fn add_paths(_checkout: CheckoutInfo, _paths: Vec<str>) -> Option<str> { .None }
+    fn commit_paths(_checkout: CheckoutInfo, _paths: Vec<str>, _message: str) -> Option<str> { .None }
+    fn update_checkout(_checkout: CheckoutInfo) -> UpdateResult { .Ok }
+    fn publish_memory(_checkout: CheckoutInfo, _merge_message: str) -> PublishResult { .Ok }
+}
+
+pub layer VaultLock.AlwaysAllow: VaultLock needs { std.sys.Fs } {
+    fn try_acquire(_lock_path: str, _wait_ms: u64) -> Option<LockGuard> { .Some(.Mock) }
+    fn release(move guard: LockGuard) {
+        LockGuard.release(move guard)
+    }
+}
+
+pub layer ServiceEmbed.Noop: ServiceEmbed {
+    fn reindex_no_embed() -> Option<str> { .None }
+    fn qmd_update() -> Option<str> { .None }
+    fn trigger_embed() {}
+}

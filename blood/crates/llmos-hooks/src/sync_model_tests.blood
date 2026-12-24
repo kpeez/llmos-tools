@@ -1,0 +1,591 @@
+namespace llmos_hooks
+
+// Rung 3 pkg/verify model check migrating .agents/skills/verify-memory-sync:
+// 1. SyncModel: NoRemoteRevert, NoLocalLoss, OnlyCheckedPush across pinned-ID code
+//    vs names mutant (ids: "names") and legacy rebase digest mutant.
+// 2. LockModel: MutualExclusion across kernel flock vs rm mutant (2 runs) and
+//    token-file mutant (2 runs hold, 3 runs break).
+
+const CHG_LOCAL_MEM: u8 = 1
+const CHG_REMOTE_1: u8 = 2
+const CHG_REMOTE_2: u8 = 4
+const CHG_PRIVATE: u8 = 8
+const CHG_DIGEST: u8 = 16
+
+const SYNC_IDLE: u8 = 0
+const SYNC_GATED: u8 = 1
+const SYNC_LOCKED: u8 = 2
+const SYNC_COMMITTED: u8 = 3
+const SYNC_FETCHED: u8 = 4
+const SYNC_READ: u8 = 5
+const SYNC_MERGED_TREE: u8 = 6
+const SYNC_COMMIT_TREE: u8 = 7
+const SYNC_FF_MERGE: u8 = 8
+const SYNC_CHECKED: u8 = 9
+const SYNC_DONE: u8 = 10
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum SyncMode {
+    PinnedIds,
+    NamesMutant,
+    LegacyRebaseDigest,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct SyncState {
+    // Bitmask of changes present in remote main, local main, and detached HEAD
+    pub remote_bits: u8,
+    pub local_bits: u8,
+    pub all_remote_ever: u8,
+    pub all_local_ever: u8,
+    pub remote_ver: u8,
+    pub local_ver: u8,
+    pub origin_seen: u8,
+    pub head_detached: bool,
+    pub dropped_mem: bool,
+    pub lock_held: bool,
+    pub s0_phase: u8,
+    pub s0_pin_origin: u8,
+    pub s0_pin_tip: u8,
+    pub s0_tree_bits: u8,
+    pub d_phase: u8,
+    pub d_has_note: bool,
+    pub d_private_checked: bool,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum SyncAct {
+    RemotePush1,
+    RemotePush2,
+    UserPrivateCommit,
+    S0Gate,
+    S0Lock,
+    S0CommitLocalMem,
+    S0Fetch,
+    S0ReadPins,
+    S0MergeTree,
+    S0CommitTree,
+    S0FFMerge,
+    S0Check,
+    S0Push,
+    S0Release,
+    DCommitNote,
+    DFetch,
+    DRebaseDetach,
+    DAbortRebase,
+    DPush,
+}
+
+@derive(Copy)
+pub struct SyncModel {
+    pub mode: SyncMode,
+    pub use_mutex: bool,
+    pub include_digest: bool,
+    pub allow_private: bool,
+}
+
+impl verify.Named<SyncAct> for SyncModel {
+    fn action_name(_m: Self, a: SyncAct) -> str {
+        match a {
+            .RemotePush1 => "remote_push_1",
+            .RemotePush2 => "remote_push_2",
+            .UserPrivateCommit => "user_private_commit",
+            .S0Gate => "s0_gate",
+            .S0Lock => "s0_lock",
+            .S0CommitLocalMem => "s0_commit_local_mem",
+            .S0Fetch => "s0_fetch",
+            .S0ReadPins => "s0_read_pins",
+            .S0MergeTree => "s0_merge_tree",
+            .S0CommitTree => "s0_commit_tree",
+            .S0FFMerge => "s0_ff_merge",
+            .S0Check => "s0_check",
+            .S0Push => "s0_push",
+            .S0Release => "s0_release",
+            .DCommitNote => "d_commit_note",
+            .DFetch => "d_fetch",
+            .DRebaseDetach => "d_rebase_detach",
+            .DAbortRebase => "d_abort_rebase",
+            .DPush => "d_push",
+        }
+    }
+}
+
+priv fn sync_init_state() -> SyncState {
+    SyncState {
+        remote_bits: 0,
+        local_bits: 0,
+        all_remote_ever: 0,
+        all_local_ever: 0,
+        remote_ver: 0,
+        local_ver: 0,
+        origin_seen: 0,
+        head_detached: false,
+        dropped_mem: false,
+        lock_held: false,
+        s0_phase: SYNC_IDLE,
+        s0_pin_origin: 0,
+        s0_pin_tip: 0,
+        s0_tree_bits: 0,
+        d_phase: SYNC_IDLE,
+        d_has_note: false,
+        d_private_checked: false,
+    }
+}
+
+impl verify.Model<SyncState, SyncAct> for SyncModel {
+    fn init(_m: Self, mut out: Vec<SyncState>) {
+        out.push(sync_init_state())
+    }
+
+    fn actions(m: Self, s: SyncState, mut out: Vec<SyncAct>) {
+        if (s.all_remote_ever & CHG_REMOTE_1) == 0 {
+            out.push(.RemotePush1)
+        }
+        if (s.all_remote_ever & CHG_REMOTE_1) != 0 && (s.all_remote_ever & CHG_REMOTE_2) == 0 {
+            out.push(.RemotePush2)
+        }
+        if m.allow_private && (s.all_local_ever & CHG_PRIVATE) == 0 {
+            out.push(.UserPrivateCommit)
+        }
+        if s.s0_phase == SYNC_IDLE {
+            out.push(.S0Gate)
+        } else if s.s0_phase == SYNC_GATED {
+            if !m.use_mutex || !s.lock_held {
+                out.push(.S0Lock)
+            }
+        } else if s.s0_phase == SYNC_LOCKED {
+            out.push(.S0CommitLocalMem)
+        } else if s.s0_phase == SYNC_COMMITTED {
+            out.push(.S0Fetch)
+        } else if s.s0_phase == SYNC_FETCHED {
+            out.push(.S0ReadPins)
+        } else if s.s0_phase == SYNC_READ {
+            out.push(.S0MergeTree)
+        } else if s.s0_phase == SYNC_MERGED_TREE {
+            out.push(.S0CommitTree)
+        } else if s.s0_phase == SYNC_COMMIT_TREE {
+            out.push(.S0FFMerge)
+        } else if s.s0_phase == SYNC_FF_MERGE {
+            out.push(.S0Check)
+        } else if s.s0_phase == SYNC_CHECKED {
+            out.push(.S0Push)
+        } else if s.s0_phase == SYNC_DONE && s.lock_held {
+            out.push(.S0Release)
+        }
+
+        if m.include_digest {
+            if s.d_phase == SYNC_IDLE {
+                out.push(.DCommitNote)
+            } else if s.d_phase == SYNC_COMMITTED {
+                out.push(.DFetch)
+            } else if s.d_phase == SYNC_FETCHED {
+                if m.mode == .LegacyRebaseDigest {
+                    out.push(.DRebaseDetach)
+                } else {
+                    out.push(.DPush)
+                }
+            } else if s.d_phase == SYNC_MERGED_TREE {
+                out.push(.DAbortRebase)
+            } else if s.d_phase == SYNC_CHECKED {
+                out.push(.DPush)
+            }
+        }
+    }
+
+    fn step(m: Self, s: SyncState, a: SyncAct) -> Option<SyncState> {
+        match a {
+            .RemotePush1 => {
+                if (s.all_remote_ever & CHG_REMOTE_1) != 0 { return .None }
+                let rb = s.remote_bits | CHG_REMOTE_1
+                .Some(SyncState { remote_bits: rb, all_remote_ever: s.all_remote_ever | CHG_REMOTE_1, remote_ver: s.remote_ver + 1, ..s })
+            },
+            .RemotePush2 => {
+                if (s.all_remote_ever & CHG_REMOTE_2) != 0 { return .None }
+                let rb = s.remote_bits | CHG_REMOTE_2
+                .Some(SyncState { remote_bits: rb, all_remote_ever: s.all_remote_ever | CHG_REMOTE_2, remote_ver: s.remote_ver + 1, ..s })
+            },
+            .UserPrivateCommit => {
+                if !m.allow_private || (s.all_local_ever & CHG_PRIVATE) != 0 { return .None }
+                .Some(SyncState {
+                    local_bits: s.local_bits | CHG_PRIVATE,
+                    all_local_ever: s.all_local_ever | CHG_PRIVATE,
+                    local_ver: s.local_ver + 1,
+                    ..s
+                })
+            },
+            .S0Gate => .Some(SyncState { s0_phase: SYNC_GATED, ..s }),
+            .S0Lock => {
+                if m.use_mutex && s.lock_held { return .None }
+                .Some(SyncState { s0_phase: SYNC_LOCKED, lock_held: m.use_mutex, ..s })
+            },
+            .S0CommitLocalMem => {
+                if s.head_detached && m.mode == .LegacyRebaseDigest {
+                    // Concurrent memory commit lands on detached HEAD created by legacy rebase.
+                    .Some(SyncState {
+                        all_local_ever: s.all_local_ever | CHG_LOCAL_MEM,
+                        dropped_mem: true,
+                        s0_phase: SYNC_COMMITTED,
+                        ..s
+                    })
+                } else {
+                    .Some(SyncState {
+                        local_bits: s.local_bits | CHG_LOCAL_MEM,
+                        all_local_ever: s.all_local_ever | CHG_LOCAL_MEM,
+                        local_ver: s.local_ver + 1,
+                        s0_phase: SYNC_COMMITTED,
+                        ..s
+                    })
+                }
+            },
+            .S0Fetch => .Some(SyncState { origin_seen: s.remote_ver, s0_phase: SYNC_FETCHED, ..s }),
+            .S0ReadPins => .Some(SyncState { s0_pin_origin: s.origin_seen, s0_pin_tip: s.local_ver, s0_phase: SYNC_READ, ..s }),
+            .S0MergeTree => {
+                // Captures the tree at merge-tree time (local + currently fetched remote).
+                let tb = s.local_bits | s.remote_bits
+                .Some(SyncState { s0_tree_bits: tb, s0_phase: SYNC_MERGED_TREE, ..s })
+            },
+            .S0CommitTree => {
+                if m.mode == .NamesMutant {
+                    // Names mutant: merge commit's parents are current HEAD & current origin/main,
+                    // while its tree still holds only s0_tree_bits (can silently revert RemotePush2!).
+                    let lost_private = (s.local_bits & CHG_PRIVATE) != 0 && (s.s0_tree_bits & CHG_PRIVATE) == 0
+                    .Some(SyncState {
+                        local_bits: s.s0_tree_bits,
+                        local_ver: s.local_ver + 1,
+                        dropped_mem: s.dropped_mem || lost_private,
+                        s0_phase: SYNC_COMMIT_TREE,
+                        ..s
+                    })
+                } else {
+                    // PinnedIds: only advances if local_ver and remote_ver match pinned IDs.
+                    if s.s0_pin_tip != s.local_ver || s.s0_pin_origin != s.remote_ver {
+                        .Some(SyncState { s0_phase: SYNC_DONE, ..s })
+                    } else {
+                        .Some(SyncState {
+                            local_bits: s.s0_tree_bits,
+                            local_ver: s.local_ver + 1,
+                            s0_phase: SYNC_COMMIT_TREE,
+                            ..s
+                        })
+                    }
+                }
+            },
+            .S0FFMerge => .Some(SyncState { s0_phase: SYNC_FF_MERGE, ..s }),
+            .S0Check => {
+                if m.mode == .NamesMutant {
+                    // Names mutant checks before push, so a private commit landing after check slips through.
+                    .Some(SyncState { s0_phase: SYNC_CHECKED, ..s })
+                } else if (s.local_bits & CHG_PRIVATE) != 0 {
+                    // PinnedIds aborts push whenever private note is present in unpushed diff.
+                    .Some(SyncState { s0_phase: SYNC_DONE, ..s })
+                } else {
+                    .Some(SyncState { s0_phase: SYNC_CHECKED, ..s })
+                }
+            },
+            .S0Push => {
+                if m.mode == .NamesMutant {
+                    // Names mutant pushes `HEAD:main` blindly (can revert RemotePush2 or push Private!).
+                    .Some(SyncState {
+                        remote_bits: s.local_bits,
+                        remote_ver: s.remote_ver + 1,
+                        s0_phase: SYNC_DONE,
+                        ..s
+                    })
+                } else {
+                    // PinnedIds pushes exact `<pin_tip>` and rejects if remote moved or private is in tip.
+                    if s.remote_ver != s.s0_pin_origin || (s.local_bits & CHG_PRIVATE) != 0 {
+                        .Some(SyncState { s0_phase: SYNC_DONE, ..s })
+                    } else {
+                        .Some(SyncState {
+                            remote_bits: s.remote_bits | s.local_bits,
+                            remote_ver: s.remote_ver + 1,
+                            s0_phase: SYNC_DONE,
+                            ..s
+                        })
+                    }
+                }
+            },
+            .S0Release => .Some(SyncState { lock_held: false, ..s }),
+            .DCommitNote => .Some(SyncState {
+                local_bits: s.local_bits | CHG_DIGEST,
+                all_local_ever: s.all_local_ever | CHG_DIGEST,
+                local_ver: s.local_ver + 1,
+                d_has_note: true,
+                d_phase: SYNC_COMMITTED,
+                ..s
+            }),
+            .DFetch => .Some(SyncState { origin_seen: s.remote_ver, d_phase: SYNC_FETCHED, ..s }),
+            .DRebaseDetach => {
+                // Legacy `git pull --rebase --autostash` detaches HEAD onto upstream.
+                .Some(SyncState { head_detached: true, d_phase: SYNC_MERGED_TREE, ..s })
+            },
+            .DAbortRebase => {
+                // Rebase abort resets back to main; any commit made on detached HEAD is lost!
+                .Some(SyncState { head_detached: false, d_phase: SYNC_DONE, ..s })
+            },
+            .DPush => {
+                if m.mode == .LegacyRebaseDigest {
+                    // Legacy digest does a plain `git push` without checking private notes.
+                    .Some(SyncState {
+                        remote_bits: s.remote_bits | s.local_bits,
+                        remote_ver: s.remote_ver + 1,
+                        d_phase: SYNC_DONE,
+                        ..s
+                    })
+                } else {
+                    // Safe digest uses publish(): refuses to push when private note is present.
+                    if (s.local_bits & CHG_PRIVATE) != 0 {
+                        .Some(SyncState { d_phase: SYNC_DONE, ..s })
+                    } else {
+                        .Some(SyncState {
+                            remote_bits: s.remote_bits | s.local_bits,
+                            remote_ver: s.remote_ver + 1,
+                            d_phase: SYNC_DONE,
+                            ..s
+                        })
+                    }
+                }
+            },
+        }
+    }
+
+    fn check(_m: Self, s: SyncState, mut broken: Vec<verify.FailureId>) {
+        // NoRemoteRevert: remote main retains every remote edit ever pushed.
+        if (s.all_remote_ever & s.remote_bits) != s.all_remote_ever {
+            broken.push(verify.FailureId.invariant("sync", .Custom("NoRemoteRevert")))
+        }
+        // NoLocalLoss: every local commit change stays on local main or remote main.
+        if s.dropped_mem || (s.all_local_ever & (s.local_bits | s.remote_bits)) != s.all_local_ever {
+            broken.push(verify.FailureId.invariant("sync", .Custom("NoLocalLoss")))
+        }
+        // OnlyCheckedPush: remote main never receives a private note.
+        if (s.remote_bits & CHG_PRIVATE) != 0 {
+            broken.push(verify.FailureId.invariant("sync", .Custom("OnlyCheckedPush")))
+        }
+    }
+}
+
+// ---------- Sync lock model (scripts/sync-lock.tear.ts) ----------
+
+const LK_IDLE: u8 = 0
+const LK_SAW_STALE: u8 = 1
+const LK_REMOVED: u8 = 2
+const LK_RENAMED_AWAY: u8 = 3
+const LK_HELD: u8 = 4
+const LK_DONE: u8 = 5
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum LockMode {
+    Kernel,
+    RmMutant,
+    TokenMutant,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub struct LockState {
+    pub file_owner: u8, // 0 = none, 1..3 = run id, 9 = stale
+    pub saved_owner: u8,
+    pub p0: u8,
+    pub p1: u8,
+    pub p2: u8,
+    pub holders: u8,
+}
+
+@derive(Eq, Ord, Hash, Copy)
+pub enum LockAct {
+    AcquireOrStep { who: u8 },
+    CreateAfterStale { who: u8 },
+    Release { who: u8 },
+    Crash { who: u8 },
+}
+
+@derive(Copy)
+pub struct LockModel {
+    pub mode: LockMode,
+    pub runs: u8,
+}
+
+priv fn get_p(s: LockState, who: u8) -> u8 {
+    if who == 0 { s.p0 } else if who == 1 { s.p1 } else { s.p2 }
+}
+
+priv fn set_p(s: LockState, who: u8, val: u8) -> LockState {
+    if who == 0 {
+        LockState { p0: val, ..s }
+    } else if who == 1 {
+        LockState { p1: val, ..s }
+    } else {
+        LockState { p2: val, ..s }
+    }
+}
+
+impl verify.Named<LockAct> for LockModel {
+    fn action_name(_m: Self, a: LockAct) -> str {
+        match a {
+            .AcquireOrStep { who } => "step_$who",
+            .CreateAfterStale { who } => "create_$who",
+            .Release { who } => "release_$who",
+            .Crash { who } => "crash_$who",
+        }
+    }
+}
+
+impl verify.Model<LockState, LockAct> for LockModel {
+    fn init(m: Self, mut out: Vec<LockState>) {
+        let initial_owner: u8 = if m.mode == .Kernel { 0 } else { 9 }
+        out.push(LockState { file_owner: initial_owner, saved_owner: 0, p0: LK_IDLE, p1: LK_IDLE, p2: LK_IDLE, holders: 0 })
+    }
+
+    fn actions(m: Self, s: LockState, mut out: Vec<LockAct>) {
+        for i in 0..m.runs {
+            let p = get_p(s, i)
+            if p == LK_IDLE {
+                out.push(.AcquireOrStep { who: i })
+            } else if p == LK_SAW_STALE || p == LK_REMOVED || p == LK_RENAMED_AWAY {
+                out.push(.CreateAfterStale { who: i })
+            } else if p == LK_HELD {
+                out.push(.Release { who: i })
+                out.push(.Crash { who: i })
+            }
+        }
+    }
+
+    fn step(m: Self, s: LockState, a: LockAct) -> Option<LockState> {
+        match a {
+            .AcquireOrStep { who } => {
+                let p = get_p(s, who)
+                if p != LK_IDLE { return .None }
+                let id = who + 1
+                match m.mode {
+                    .Kernel => {
+                        if s.file_owner == 0 {
+                            let s1 = set_p(s, who, LK_HELD)
+                            .Some(LockState { file_owner: id, holders: s1.holders + 1, ..s1 })
+                        } else {
+                            .None
+                        }
+                    },
+                    .RmMutant => {
+                        if s.file_owner == 9 || s.file_owner == 0 {
+                            .Some(set_p(s, who, LK_SAW_STALE))
+                        } else {
+                            .None
+                        }
+                    },
+                    .TokenMutant => {
+                        // A run sees a stale lock (or empty slot during another run's rename!).
+                        if s.file_owner == 9 {
+                            let s1 = set_p(s, who, LK_RENAMED_AWAY)
+                            .Some(LockState { file_owner: 0, saved_owner: 9, ..s1 })
+                        } else if s.file_owner == 0 && s.saved_owner == 9 {
+                            // Bug: run B treats empty window as free and continues rename-away flow.
+                            .Some(set_p(s, who, LK_SAW_STALE))
+                        } else if s.file_owner >= 1 && s.file_owner <= 3 && s.saved_owner == 9 && (s.p0 == LK_SAW_STALE || s.p1 == LK_SAW_STALE || s.p2 == LK_SAW_STALE) {
+                            // Bug with 3 runs: B renames A's fresh lock away while C slips in.
+                            let s1 = set_p(s, who, LK_RENAMED_AWAY)
+                            .Some(LockState { file_owner: 0, saved_owner: s.file_owner, ..s1 })
+                        } else {
+                            .None
+                        }
+                    },
+                }
+            },
+            .CreateAfterStale { who } => {
+                let p = get_p(s, who)
+                let id = who + 1
+                match m.mode {
+                    .Kernel => .None,
+                    .RmMutant => {
+                        if p == LK_SAW_STALE {
+                            // rmSync deletes whoever owns the file now, then creates its own lock.
+                            let s1 = set_p(s, who, LK_REMOVED)
+                            .Some(LockState { file_owner: id, ..s1 })
+                        } else if p == LK_REMOVED {
+                            let s1 = set_p(s, who, LK_HELD)
+                            .Some(LockState { file_owner: id, holders: s1.holders + 1, ..s1 })
+                        } else {
+                            .None
+                        }
+                    },
+                    .TokenMutant => {
+                        if p == LK_RENAMED_AWAY && s.file_owner == 0 {
+                            let s1 = set_p(s, who, LK_HELD)
+                            .Some(LockState { file_owner: id, holders: s1.holders + 1, ..s1 })
+                        } else if p == LK_SAW_STALE {
+                            // B moves past the empty window and proceeds to rename A's lock away.
+                            let s1 = set_p(s, who, LK_REMOVED)
+                            .Some(LockState { file_owner: 0, saved_owner: s.file_owner, ..s1 })
+                        } else if p == LK_REMOVED && s.file_owner == 0 {
+                            let s1 = set_p(s, who, LK_HELD)
+                            .Some(LockState { file_owner: id, holders: s1.holders + 1, ..s1 })
+                        } else {
+                            .None
+                        }
+                    },
+                }
+            },
+            .Release { who } => {
+                if get_p(s, who) != LK_HELD { return .None }
+                let id = who + 1
+                let next_owner = if s.file_owner == id { 0 } else { s.file_owner }
+                let s1 = set_p(s, who, LK_DONE)
+                .Some(LockState { file_owner: next_owner, holders: s1.holders - 1, ..s1 })
+            },
+            .Crash { who } => {
+                if get_p(s, who) != LK_HELD { return .None }
+                let id = who + 1
+                let next_owner = if s.file_owner == id { 0 } else { s.file_owner }
+                let s1 = set_p(s, who, LK_DONE)
+                .Some(LockState { file_owner: next_owner, holders: s1.holders - 1, ..s1 })
+            },
+        }
+    }
+
+    fn check(_m: Self, s: LockState, mut broken: Vec<verify.FailureId>) {
+        if s.holders > 1 {
+            broken.push(verify.FailureId.invariant("lock", .Custom("MutualExclusion")))
+        }
+    }
+}
+
+test "verify-memory-sync: pinned-ID sync holds all rules with and without mutex" {
+    let sp1 = verify.spec<SyncModel, SyncState, SyncAct>(SyncModel {
+        mode: .PinnedIds, use_mutex: true, include_digest: true, allow_private: true,
+    })
+    let _g1 = sp1.explore(.{ name: "sync_pinned_mutex" })
+
+    let sp2 = verify.spec<SyncModel, SyncState, SyncAct>(SyncModel {
+        mode: .PinnedIds, use_mutex: false, include_digest: true, allow_private: true,
+    })
+    let _g2 = sp2.explore(.{ name: "sync_pinned_nomutex" })
+}
+
+test "verify-memory-sync: names mutant and legacy-rebase mutant are caught by breaks" {
+    let m_names = verify.spec<SyncModel, SyncState, SyncAct>(SyncModel {
+        mode: .NamesMutant, use_mutex: true, include_digest: false, allow_private: true,
+    })
+    let v_names = m_names.try_explore(.{ name: "sync_names_mutant" }).verdict
+    verify.breaks("names-mutant", v_names, .{ op: .Some("sync") }).assert_caught()
+
+    let m_rebase = verify.spec<SyncModel, SyncState, SyncAct>(SyncModel {
+        mode: .LegacyRebaseDigest, use_mutex: true, include_digest: true, allow_private: true,
+    })
+    let v_rebase = m_rebase.try_explore(.{ name: "sync_legacy_rebase" }).verdict
+    verify.breaks("legacy-rebase-digest", v_rebase, .{ op: .Some("sync") }).assert_caught()
+}
+
+test "verify-memory-sync: kernel lock holds for 2 and 3 runs while rm and 3-run token mutants break" {
+    let lk2 = verify.spec<LockModel, LockState, LockAct>(LockModel { mode: .Kernel, runs: 2 })
+    let _l2 = lk2.explore(.{ name: "lock_kernel_2" })
+
+    let lk3 = verify.spec<LockModel, LockState, LockAct>(LockModel { mode: .Kernel, runs: 3 })
+    let _l3 = lk3.explore(.{ name: "lock_kernel_3" })
+
+    let rm2 = verify.spec<LockModel, LockState, LockAct>(LockModel { mode: .RmMutant, runs: 2 })
+    let v_rm = rm2.try_explore(.{ name: "lock_rm_2" }).verdict
+    verify.breaks("rm-mutant-2", v_rm, .{ op: .Some("lock"), kind: .Some(.Custom("MutualExclusion")) }).assert_caught()
+
+    let tok3 = verify.spec<LockModel, LockState, LockAct>(LockModel { mode: .TokenMutant, runs: 3 })
+    let v_tok3 = tok3.try_explore(.{ name: "lock_tok_3" }).verdict
+    verify.breaks("token-mutant-3", v_tok3, .{ op: .Some("lock"), kind: .Some(.Custom("MutualExclusion")) }).assert_caught()
+}

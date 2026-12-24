@@ -7,6 +7,41 @@ event=${1:-}
 [ -n "$event" ] || exit 0
 root=${0%/*}/..
 
+is_script_target() {
+  p=$1
+  case $p in
+  *.ts|*.js|*.mjs) return 0 ;;
+  esac
+  hops=0
+  while [ -L "$p" ] && [ "$hops" -lt 8 ]; do
+    t=$(readlink "$p" 2>/dev/null) || break
+    case $t in
+    *.ts|*.js|*.mjs) return 0 ;;
+    /*) p=$t ;;
+    *) p="${p%/*}/$t" ;;
+    esac
+    hops=$((hops + 1))
+  done
+  return 1
+}
+
+resolve_native_bin() {
+  for candidate in "${LLMOS_HOOK_BIN:-}" "${LLMOS_BIN:-}" "$root/dist/bin/llmos"; do
+    if [ -n "$candidate" ] && [ -f "$candidate" ] && [ -x "$candidate" ]; then
+      is_script_target "$candidate" && continue
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+  done
+  return 1
+}
+
+if native_bin=$(resolve_native_bin); then
+  exec "$native_bin" hook "$event"
+fi
+
+# --- BEGIN BUN FALLBACK (delete in PR-7 when dist/*.js bundles are removed) ---
+
 resolve_bun() {
   if command -v bun >/dev/null 2>&1; then
     bun_cmd=$(command -v bun)
@@ -357,3 +392,4 @@ if [ "$target_count" -eq 1 ] && is_clean_abs_path "$target_val"; then
   fi
 fi
 run_bun
+# --- END BUN FALLBACK ---

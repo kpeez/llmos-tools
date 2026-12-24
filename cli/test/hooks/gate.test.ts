@@ -13,7 +13,7 @@
  */
 
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, readFileSync, symlinkSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, symlinkSync } from "node:fs";
 import { join } from "node:path";
 import {
   additionalContext,
@@ -30,6 +30,7 @@ import {
 afterEach(removeTemporaryFolders);
 
 const GATE = join(TOOLS, "hooks", "run-hook.sh");
+const NATIVE_GATE = join(TOOLS, "hooks", "run-hook.native.sh");
 const SCHEMA_SENTINEL = "GATE-SCHEMA-SENTINEL";
 
 function runGate(
@@ -407,4 +408,116 @@ describe("bun fallback resolution and zero-false-negative pass-through", () => {
     );
     expect(JSON.parse(agyEmpty.stdout)).toEqual({});
   }, 30_000);
+});
+
+describe("native-first hook dispatch (zero bun spawns)", () => {
+  function writeStub(dir: string, name: string): string {
+    const stub = writeFile(
+      join(dir, name),
+      [
+        "#!/bin/sh",
+        "stdin=$(cat)",
+        'if [ "$2" = "guard-bash" ]; then',
+        '  printf "blocked:%s:%s:%s\\n" "$1" "$2" "$stdin" >&2',
+        "  exit 2",
+        "fi",
+        'printf "native:%s:%s:%s:%s\\n" "$0" "$1" "$2" "$stdin"',
+        "exit 0",
+        "",
+      ].join("\n"),
+    );
+    chmodSync(stub, 0o755);
+    return stub;
+  }
+
+  test("LLMOS_HOOK_BIN bypasses POSIX pre-filter and Bun completely", () => {
+    const tmp = temporaryFolder();
+    const hookStub = writeStub(tmp, "fake-llmos-hook");
+    const cliStub = writeStub(tmp, "fake-llmos-cli");
+    const payload = { tool_name: "Read", tool_input: { file_path: "/tmp/non-vault.ts" } };
+
+    // Non-vault payload that the sh pre-filter would normally fast-exit must reach the native bin.
+    const res = runGate("pre-tool-use", payload, tmp, {
+      bunLocation: "none",
+      env: { LLMOS_HOOK_BIN: hookStub, LLMOS_BIN: cliStub },
+    });
+    expect(res.exitCode).toBe(0);
+    expect(res.stderr).toBe("");
+    expect(res.stdout.trim()).toBe(
+      `native:${hookStub}:hook:pre-tool-use:${JSON.stringify(payload)}`,
+    );
+
+    // Exit 2 and stderr from the native binary propagate verbatim.
+    const denied = runGate("guard-bash", { tool_input: { command: "rm note.md" } }, tmp, {
+      bunLocation: "none",
+      env: { LLMOS_HOOK_BIN: hookStub },
+    });
+    expect(denied.exitCode).toBe(2);
+    expect(denied.stdout).toBe("");
+    expect(denied.stderr.trim()).toBe(
+      `blocked:hook:guard-bash:${JSON.stringify({ tool_input: { command: "rm note.md" } })}`,
+    );
+
+    // LLMOS_BIN is used when LLMOS_HOOK_BIN is unset.
+    const viaCliBin = runGate("session-start", { cwd: tmp }, tmp, {
+      bunLocation: "none",
+      env: { LLMOS_BIN: cliStub },
+    });
+    expect(viaCliBin.exitCode).toBe(0);
+    expect(viaCliBin.stdout.trim()).toBe(
+      `native:${cliStub}:hook:session-start:${JSON.stringify({ cwd: tmp })}`,
+    );
+  });
+
+  test("non-existent, .ts, or symlink-to-.ts LLMOS_HOOK_BIN falls back safely to the Bun gate", () => {
+    const tmp = temporaryFolder();
+    const vault = makeVault(join(tmp, "vault"));
+    const codeFile = writeFile(join(tmp, "repo", "a.ts"), "export {};\n");
+    const tsScript = writeFile(join(tmp, "llmos.ts"), "#!/usr/bin/env bun\n");
+    chmodSync(tsScript, 0o755);
+    const tsLink = join(tmp, "llmos-link");
+    symlinkSync(tsScript, tsLink);
+
+    for (const bad of [join(tmp, "does-not-exist"), tsScript, tsLink]) {
+      const res = runGate(
+        "pre-tool-use",
+        { tool_name: "Read", tool_input: { file_path: codeFile } },
+        tmp,
+        { root: vault, bunLocation: "none", env: { LLMOS_HOOK_BIN: bad } },
+      );
+      expect(res).toEqual({ exitCode: 0, stdout: "", stderr: "" });
+    }
+  });
+
+  test("hooks/run-hook.native.sh is valid POSIX sh, dispatches native bin, and fails open", () => {
+    const syntax = Bun.spawnSync({
+      cmd: ["sh", "-n", NATIVE_GATE],
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(syntax.exitCode).toBe(0);
+    expect(syntax.stderr.toString()).toBe("");
+
+    const tmp = temporaryFolder();
+    const stub = writeStub(tmp, "native-llmos");
+    const dis = Bun.spawnSync({
+      cmd: ["sh", NATIVE_GATE, "pre-tool-use"],
+      stdin: Buffer.from('{"ok":true}'),
+      env: { HOME: tmp, PATH: "/usr/bin:/bin", LLMOS_HOOK_BIN: stub },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(dis.exitCode).toBe(0);
+    expect(dis.stdout.toString().trim()).toBe(`native:${stub}:hook:pre-tool-use:{"ok":true}`);
+
+    const open = Bun.spawnSync({
+      cmd: ["sh", NATIVE_GATE, "pre-tool-use"],
+      stdin: Buffer.from("{}"),
+      env: { HOME: tmp, PATH: "/usr/bin:/bin", ANTIGRAVITY_CLI: "1" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(open.exitCode).toBe(0);
+    expect(JSON.parse(open.stdout.toString())).toEqual({ decision: "allow" });
+  });
 });

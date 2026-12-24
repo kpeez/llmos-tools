@@ -10,26 +10,40 @@
  */
 
 import { spawn } from "node:child_process";
-import { existsSync } from "node:fs";
+import {
+  accessSync,
+  closeSync,
+  constants,
+  existsSync,
+  openSync,
+  readSync,
+  realpathSync,
+  statSync,
+} from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { extname, join, resolve } from "node:path";
 
-const HOME = process.env.HOME || homedir();
-const PLUGIN_ROOT =
-  process.env.LLMOS_PLUGIN_ROOT || join(HOME, ".local", "share", "llmos", "current");
-// The heartbeat names the agent from this path (`hookAgent` in `cli/src/hooks/heartbeat.ts`).
-const MARKER = join(
-  process.env.XDG_CONFIG_HOME || join(HOME, ".config"),
-  "opencode",
-  "plugins",
-  "llmos",
-);
-const BUN_FALLBACKS = [
-  join(HOME, ".local", "share", "mise", "shims", "bun"),
-  join(HOME, ".bun", "bin", "bun"),
-];
+const SCRIPT_EXTS = new Set([".ts", ".js", ".mjs"]);
 const PRE_TOOL_USE_MS = 10_000;
 const STOP_MS = 30_000;
+
+function homeDir(): string {
+  return process.env.HOME || homedir();
+}
+
+function pluginRoot(): string {
+  return process.env.LLMOS_PLUGIN_ROOT || join(homeDir(), ".local", "share", "llmos", "current");
+}
+
+// The heartbeat names the agent from this path (`hookAgent` in `cli/src/hooks/heartbeat.ts`).
+function markerPath(): string {
+  return join(
+    process.env.XDG_CONFIG_HOME || join(homeDir(), ".config"),
+    "opencode",
+    "plugins",
+    "llmos",
+  );
+}
 
 /** OpenCode tool names as the Claude Code tools the hooks know. */
 const CLAUDE_TOOLS: Record<string, string> = {
@@ -73,19 +87,102 @@ interface Ran {
 
 /** OpenCode expands `~` and `~/…` in a shell `workdir`; `~user` stays a plain relative name. */
 function withHome(path: string): string {
-  if (path === "~") return HOME;
-  return path.startsWith("~/") ? join(HOME, path.slice(2)) : path;
+  const home = homeDir();
+  if (path === "~") return home;
+  return path.startsWith("~/") ? join(home, path.slice(2)) : path;
+}
+
+function isExecutableFile(path: string): boolean {
+  try {
+    if (!statSync(path).isFile()) return false;
+    accessSync(path, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isScriptPath(path: string): boolean {
+  if (SCRIPT_EXTS.has(extname(path).toLowerCase())) return true;
+  try {
+    return SCRIPT_EXTS.has(extname(realpathSync(path)).toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+function isNativeMagic(buf: Uint8Array): boolean {
+  if (buf.length < 4) return false;
+  const b0 = buf[0];
+  const b1 = buf[1];
+  const b2 = buf[2];
+  const b3 = buf[3];
+  // ELF: 7f 45 4c 46
+  if (b0 === 0x7f && b1 === 0x45 && b2 === 0x4c && b3 === 0x46) return true;
+  // Mach-O 32/64 (big and little endian)
+  if (b0 === 0xfe && b1 === 0xed && b2 === 0xfa && (b3 === 0xce || b3 === 0xcf)) return true;
+  if ((b0 === 0xce || b0 === 0xcf) && b1 === 0xfa && b2 === 0xed && b3 === 0xfe) return true;
+  // Mach-O Universal / Fat (32/64, big and little endian)
+  if (b0 === 0xca && b1 === 0xfe && b2 === 0xba && (b3 === 0xbe || b3 === 0xbf)) return true;
+  if ((b0 === 0xbe || b0 === 0xbf) && b1 === 0xba && b2 === 0xfe && b3 === 0xca) return true;
+  return false;
+}
+
+function isNativeBinary(path: string): boolean {
+  if (!isExecutableFile(path) || isScriptPath(path)) return false;
+  let fd: number | null = null;
+  try {
+    fd = openSync(path, "r");
+    const buf = new Uint8Array(4);
+    const bytes = readSync(fd, buf, 0, 4, 0);
+    return bytes === 4 && isNativeMagic(buf);
+  } catch {
+    return false;
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
+function nativeBin(): string | null {
+  for (const raw of [process.env.LLMOS_HOOK_BIN, process.env.LLMOS_BIN]) {
+    if (!raw) continue;
+    const candidate = withHome(raw);
+    if (isExecutableFile(candidate) && !isScriptPath(candidate)) return candidate;
+  }
+  for (const candidate of [
+    join(pluginRoot(), "dist", "bin", "llmos"),
+    join(homeDir(), ".local", "bin", "llmos"),
+  ]) {
+    if (isNativeBinary(candidate)) return candidate;
+  }
+  return null;
 }
 
 function bun(): string {
-  const found = (process.env.PATH ?? "").split(":").map((dir) => join(dir, "bun"));
-  return [...found, ...BUN_FALLBACKS].find((path) => existsSync(path)) ?? "bun";
+  const home = homeDir();
+  const found = (process.env.PATH ?? "")
+    .split(":")
+    .filter(Boolean)
+    .map((dir) => join(dir, "bun"));
+  const fallbacks = [
+    join(home, ".local", "share", "mise", "shims", "bun"),
+    join(home, ".bun", "bin", "bun"),
+  ];
+  return [...found, ...fallbacks].find((path) => existsSync(path)) ?? "bun";
 }
 
 function start(bundle: string, event: string, timeout: number, detached = false) {
-  const bundlePath = join(PLUGIN_ROOT, "dist", bundle);
-  return spawn(bun(), ["--no-env-file", "--config=/dev/null", bundlePath, event], {
-    env: { ...process.env, PLUGIN_ROOT: MARKER },
+  const native = nativeBin();
+  const cmd = native ?? bun();
+  const args = native
+    ? ["hook", event]
+    : ["--no-env-file", "--config=/dev/null", join(pluginRoot(), "dist", bundle), event];
+  return spawn(cmd, args, {
+    env: { ...process.env, PLUGIN_ROOT: markerPath() },
     stdio: ["pipe", detached ? "ignore" : "pipe", detached ? "ignore" : "pipe"],
     detached,
     timeout,

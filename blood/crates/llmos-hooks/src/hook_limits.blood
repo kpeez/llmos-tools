@@ -1,0 +1,64 @@
+namespace llmos_hooks
+
+// Exact deadline constants matching cli/src/hook-limits.ts and hooks/hooks.json.
+pub const HOOK_RESERVE_MS: u64 = 500
+pub const MIN_START_MS: u64 = 50
+
+pub fn hook_timeout_ms(event: str) -> Option<u64> {
+    if event == "session-start" {
+        .Some(10000)
+    } else if event == "pre-tool-use" {
+        .Some(10000)
+    } else if event == "guard-bash" {
+        .Some(10000)
+    } else if event == "post-tool-use" {
+        .Some(10000)
+    } else if event == "pre-invocation" {
+        .Some(10000)
+    } else if event == "stop" {
+        .Some(30000)
+    } else {
+        .None
+    }
+}
+
+@derive(Copy)
+pub struct HookDeadline {
+    deadline_ns: Option<u64>,
+}
+
+pub fn no_deadline() -> HookDeadline {
+    HookDeadline { deadline_ns: .None }
+}
+
+pub fn arm_hook_deadline(event: str) -> HookDeadline needs { std.sys.Clock } {
+    let .Some(timeout_ms) = hook_timeout_ms(event) else {
+        return HookDeadline { deadline_ns: .None }
+    }
+    let budget_ms = if timeout_ms > HOOK_RESERVE_MS {
+        timeout_ms - HOOK_RESERVE_MS
+    } else {
+        0
+    }
+    let now_ns = std.sys.Clock.now()
+    HookDeadline { deadline_ns: .Some(now_ns + budget_ms * 1000000) }
+}
+
+pub fn remaining_ms(dl: HookDeadline) -> Option<u64> needs { std.sys.Clock } {
+    let .Some(end_ns) = dl.deadline_ns else {
+        return .None
+    }
+    let now_ns = std.sys.Clock.now()
+    if now_ns >= end_ns {
+        .Some(0)
+    } else {
+        .Some((end_ns - now_ns) / 1000000)
+    }
+}
+
+pub fn has_time_for(dl: HookDeadline, min_ms: u64) -> bool needs { std.sys.Clock } {
+    match remaining_ms(dl) {
+        .None => true,
+        .Some(left) => left >= min_ms,
+    }
+}

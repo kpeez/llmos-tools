@@ -1,0 +1,161 @@
+namespace llmos_hooks
+
+test "hook_limits match cli/src/hook-limits.ts and hooks.json" {
+    assert HOOK_RESERVE_MS == 500
+    assert HOOK_RESERVE_MS < 1000
+    assert hook_timeout_ms("session-start") == .Some(10000)
+    assert hook_timeout_ms("pre-tool-use") == .Some(10000)
+    assert hook_timeout_ms("guard-bash") == .Some(10000)
+    assert hook_timeout_ms("post-tool-use") == .Some(10000)
+    assert hook_timeout_ms("pre-invocation") == .Some(10000)
+    assert hook_timeout_ms("stop") == .Some(30000)
+    assert hook_timeout_ms("unknown").is_none()
+}
+
+test "is_memory_note and is_mcp_write_tool match layout.ts and mcp-names.ts" {
+    assert is_memory_note("projects/foo/memory/MEMORY.md")
+    assert is_memory_note("projects/foo/memory/sub/a.md")
+    assert !is_memory_note("projects/foo/notes/a.md")
+    assert !is_memory_note("projects/foo/memory/data.json")
+    assert is_shared_memory_path("projects/foo/memory/data.json")
+
+    assert is_mcp_write_tool("mcp__llmos__set_property", "{}")
+    assert is_mcp_write_tool("mcp__plugin_llmos_llmos__daily_append_thought", "{}")
+    assert is_mcp_write_tool("mcp_llmos_llmos_file_inbox", "{}")
+    assert is_mcp_write_tool("call_mcp_tool", "{\"ServerName\":\"llmos\",\"ToolName\":\"set_property\"}")
+    assert is_mcp_write_tool("call_mcp_tool", "{\"ServerName\":\"llmos_llmos\",\"ToolName\":\"daily_append_thought\"}")
+    assert !is_mcp_write_tool("call_mcp_tool", "{\"ServerName\":\"llmos\",\"ToolName\":\"read\"}")
+    assert !is_mcp_write_tool("Write", "{}")
+}
+
+test "shlex_split and shlex_split_shell_lines handle quotes, escapes, and operators" {
+    let t1 = shlex_split("rg 'foo bar' \"a\\\"b\" /tmp/x")?
+    assert t1.len() == 4
+    assert t1[0] == "rg"
+    assert t1[1] == "foo bar"
+    assert t1[2] == "a\"b"
+    assert t1[3] == "/tmp/x"
+
+    let t2 = shlex_split_shell_lines("echo hi&&rm a.md\nobsidian-cli read")?
+    assert t2.len() == 8
+    assert t2[2] == "&&"
+    assert t2[5] == "\n"
+    assert (try shlex_split("echo 'unterminated")).is_err()
+}
+
+test "basic_guard_check denies un-targeted obsidian-cli and raw mv/rm of vault notes" {
+    provide { std.sys.Host } {
+        let dir_h = std.r#test.TempDir.with_prefix("llmos_guard_test_") catch { std.sys.IoError { .. } => { assert false
+            return } }
+        defer {
+            let _ = (try std.r#test.TempDir.close(move dir_h)).is_ok()
+        }
+        let vault = join_path(dir_h.path(), "vault")
+        std.sys.Fs.make_dir_all(join_path(vault, ".obsidian")) catch { std.sys.IoError { .. } => assert false }
+        let ab: [u8] = "# AGENTS\n"
+        std.sys.Fs.write(join_path(vault, "AGENTS.md"), ab.to_vec()) catch { std.sys.IoError { .. } => assert false }
+        let note = join_path(vault, "a.md")
+        let nb: [u8] = "# Note\n"
+        std.sys.Fs.write(note, nb.to_vec()) catch { std.sys.IoError { .. } => assert false }
+        let notes_dir = join_path(vault, "notes")
+        std.sys.Fs.make_dir_all(notes_dir) catch { std.sys.IoError { .. } => assert false }
+        std.sys.Fs.write(join_path(notes_dir, "x.md"), nb.to_vec()) catch { std.sys.IoError { .. } => assert false }
+        let non_md_dir = join_path(vault, "assets")
+        std.sys.Fs.make_dir_all(non_md_dir) catch { std.sys.IoError { .. } => assert false }
+        let tb: [u8] = "png"
+        std.sys.Fs.write(join_path(non_md_dir, "img.png"), tb.to_vec()) catch { std.sys.IoError { .. } => assert false }
+        let env_map = std.sys.EnvMap.from([("LLMOS_ROOT", vault.clone())]) catch {
+            std.Malformed { .. } => { assert false
+                return },
+        }
+        provide { std.sys.Env.Fixed(move env_map) } {
+            assert basic_guard_check("obsidian-cli read", .Some(vault.clone()), vault).is_some()
+            assert basic_guard_check("obsidian-cli read file=a", .Some(vault.clone()), vault).is_none()
+            assert basic_guard_check("obsidian-cli aliases", .Some(vault.clone()), vault).is_none()
+            assert basic_guard_check("rm $note", .Some(vault.clone()), vault).is_some()
+            assert basic_guard_check("rm -rf notes", .Some(vault.clone()), vault).is_some()
+            assert basic_guard_check("rm -rf assets", .Some(vault.clone()), vault).is_none()
+            assert basic_guard_check("mv a.md b.md", .Some(vault.clone()), vault).is_some()
+            assert basic_guard_check("r\"m\" a.md", .Some(vault.clone()), vault).is_some()
+            assert basic_guard_check("git rm a.md", .Some(vault.clone()), vault).is_some()
+            assert basic_guard_check("git status", .Some(vault.clone()), vault).is_none()
+        }
+    }
+}
+
+test "antigravity queue_antigravity_context and drain_antigravity_context isolate conversations" {
+    provide { std.sys.Host } {
+        let dir_h = std.r#test.TempDir.with_prefix("llmos_agy_test_") catch { std.sys.IoError { .. } => { assert false
+            return } }
+        defer {
+            let _ = (try std.r#test.TempDir.close(move dir_h)).is_ok()
+        }
+        let env_map = std.sys.EnvMap.from([("LLMOS_STATE_DIR", dir_h.path())]) catch {
+            std.Malformed { .. } => { assert false
+                return },
+        }
+        provide { std.sys.Env.Fixed(move env_map) } {
+            let c1 = "{\"hookEventName\":\"PreToolUse\",\"conversationId\":\"conv-1\"}"
+            let c1_err = "{\"hookEventName\":\"PostToolUse\",\"conversationId\":\"conv-1\",\"error\":\"boom\"}"
+            let c2 = "{\"hookEventName\":\"PreInvocation\",\"conversationId\":\"conv-2\"}"
+            queue_antigravity_context(c1, .Some("schema-guidance"))
+            queue_antigravity_context(c1_err, .Some("must-not-queue"))
+            queue_antigravity_context(c1, .Some("schema-guidance"))
+            queue_antigravity_context(c1, .Some("[empty-link]"))
+            assert drain_antigravity_context(c2).is_none()
+            let drained = drain_antigravity_context(c1)
+            assert drained == .Some("schema-guidance\n\n[empty-link]")
+            assert drain_antigravity_context(c1).is_none()
+        }
+    }
+}
+
+test "civil_date_from_unix_secs handles epoch, leap days, and modern dates" {
+    assert civil_date_from_unix_secs(0i64) == "1970-01-01"
+    assert civil_date_from_unix_secs(1709164800i64) == "2024-02-29"
+    assert civil_date_from_unix_secs(1798070400i64) == "2026-12-24"
+    provide { std.sys.Host } {
+        let today = local_date_today()
+        assert today.len() == 10
+        assert today != "2026-10-01"
+    }
+}
+
+test "sha256_hex matches known test vector" {
+    let empty: [u8] = ""
+    assert sha256_hex(empty) == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    let abc: [u8] = "abc"
+    assert sha256_hex(abc) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+}
+
+test "json_set_str_field preserves sibling object and string fields" {
+    let src = "{\"hookEventName\":\"PreToolUse\",\"toolCall\":{\"name\":\"read_file\",\"args\":{\"Path\":\"/a.md\"}}}"
+    let out = json_set_str_field(src, "cwd", "/tmp/work")
+    assert json_str_field(out, "cwd") == .Some("/tmp/work")
+    assert json_str_field(out, "hookEventName") == .Some("PreToolUse")
+    assert tool_name_of(out) == "read_file"
+    let replaced = json_set_str_field(out, "cwd", "/new")
+    assert json_str_field(replaced, "cwd") == .Some("/new")
+    assert tool_name_of(replaced) == "read_file"
+}
+
+test "fuzz hook json payload parsing never panics" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw = t.utf8(128)
+    let obj = parse_json_object_or_empty(raw)
+    let _ = tool_name_of(obj)
+    let _ = tool_input_of(obj)
+    let _ = workspace_path(obj)
+    let _ = json_str_field(obj, "cwd")
+    let _ = is_mcp_write_tool(tool_name_of(obj), tool_input_of(obj) ?? "{}")
+    assert true
+}
+
+test "fuzz shlex never panics" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let cmd = t.utf8(96)
+    let _ = try shlex_split(cmd)
+    let _ = try shlex_split_ops(cmd)
+    let _ = try shlex_split_shell_lines(cmd)
+    assert true
+}

@@ -1,0 +1,94 @@
+namespace llmos_hooks
+
+// Live HookEmit: the ONLY place in llmos-hooks that touches raw Stdio.
+priv layer LiveHookEmit: HookEmit needs { std.sys.Stdio } {
+    fn write_stdout(text: str) {
+        let _ = (try std.sys.Stdio.write_out(text)).is_ok()
+    }
+    fn write_stderr(text: str) {
+        let tb: [u8] = text
+        let _ = (try std.sys.Stdio.write_err_bytes(tb)).is_ok()
+    }
+    fn set_exit_code(_code: u8) {
+        // Exit code is returned directly by exit_code_for_result() in main().
+    }
+}
+
+priv fn read_stdin_all() -> str needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    while true {
+        let res = try std.sys.Stdio.read_in(mut buf)
+        match res {
+            .Ok(n) if n > 0 => (),
+            _ => break,
+        }
+    }
+    std.text.from_utf8_lossy(buf.view_of())
+}
+
+priv fn exit_code_for_result(result: HookResult, antigravity: bool) -> u8 {
+    if antigravity {
+        return 0
+    }
+    match result {
+        .PreToolUse { denial, .. } => match denial {
+            .Some(d) if !d.is_empty() => 2,
+            _ => 0,
+        },
+        .GuardBash { denial } => match denial {
+            .Some(d) if !d.is_empty() => 2,
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let args = std.os.args()
+    if args.is_empty() {
+        return 0
+    }
+    let event = args[0].clone()
+    let dl = arm_hook_deadline(event)
+    let _ = has_time_for(dl, MIN_START_MS)
+    let stdin_raw = read_stdin_all()
+    let cwd_res = try std.sys.Fs.resolve(".")
+    let process_cwd = match cwd_res {
+        .Ok(p) => p,
+        .Err(_) => std.sys.Env.var("PWD") ?? "/",
+    }
+    let date_str = match std.sys.Env.var("LLMOS_TODAY") {
+        .Some(d) if !d.is_empty() => d,
+        _ => local_date_today(),
+    }
+    let raw_obj = parse_json_object_or_empty(stdin_raw)
+    let data_obj = session_payload(event, raw_obj, process_cwd)
+    let agy = is_antigravity_payload(raw_obj)
+    let exit_code: u8 = 0
+    provide { LiveHookEmit, ShellGuard.Basic, FrontmatterStamper.Noop, VaultGit.Disabled, VaultLock.AlwaysAllow, ServiceEmbed.Noop } {
+        let res_opt: Option<HookResult> = if event == "session-start" {
+            .Some(handle_session_start(data_obj, process_cwd, date_str))
+        } else if event == "pre-tool-use" {
+            .Some(handle_pre_tool_use(raw_obj, data_obj, process_cwd))
+        } else if event == "guard-bash" {
+            .Some(handle_guard_bash(raw_obj, process_cwd))
+        } else if event == "pre-invocation" {
+            .Some(handle_pre_invocation(raw_obj))
+        } else if event == "post-tool-use" {
+            .Some(handle_post_tool_use(data_obj, date_str))
+        } else if event == "stop" {
+            let (sr, diag) = handle_stop()
+            if diag is .Some(d) {
+                HookEmit.write_stderr("$d\n")
+            }
+            .Some(sr)
+        } else {
+            .None
+        }
+        if res_opt is .Some(res) {
+            exit_code = exit_code_for_result(res, agy)
+            emit(res, agy, raw_obj)
+        }
+    }
+    exit_code
+}

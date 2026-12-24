@@ -5,5 +5,8 @@ Package {
     caps: [.Env, .Fs, .Net, .Process, .Stdio, .Clock]
     deps: [
         Dep { name: "llmos_core" }
+        Dep { name: "llmos_hooks", caps: [.Env, .Fs, .Process, .Stdio, .Clock] }
+        Dep { name: "llmos_shell", source: .Path { path: "../llmos-shell/lib" }, caps: [] }
+        Dep { name: "llmos-frontmatter", source: .Path { path: "../llmos-frontmatter" }, caps: [] }
     ]
 }

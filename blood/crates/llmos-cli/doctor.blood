@@ -1,0 +1,713 @@
+namespace llmos_cli
+
+/// Result of running an external command probe inside `doctor`.
+@derive(std.Eq, std.Show)
+pub struct ProbeOutput {
+    exit_code: i64
+    output: str
+    timed_out: bool
+}
+
+/// Result of inspecting the qmd index inside `doctor`.
+@derive(std.Eq, std.Show)
+pub enum QmdCheck {
+    MissingIndex { db_path: str }
+    MissingCollection
+    WrongPath { actual: str }
+    Ok { path: str, indexed: bool, retrieved: bool }
+    Error { message: str }
+}
+
+/// Result of inspecting the warm llmOS background service.
+@derive(std.Eq, std.Show)
+pub enum ServiceCheck {
+    Disabled
+    NotRunning { socket: str }
+    Running { pid: u64, socket: str, models_loaded: Vec<str> }
+}
+
+/// Result of inspecting the plugin's MCP server handshake.
+@derive(std.Eq, std.Show)
+pub struct McpCheckResult {
+    ok: bool
+    detail: str
+}
+
+/// Heartbeat record written by `session-start` for one agent harness.
+@derive(std.Eq, std.Show)
+pub struct HeartbeatInfo {
+    time: str
+    runtime: str
+    bundle_sha256: str
+    age_days: Option<i64>
+}
+
+/// Installed plugin record for one agent harness.
+@derive(std.Eq, std.Show)
+pub enum AgentInstall {
+    NotInstalled
+    MissingCopy
+    Installed { path: str }
+}
+
+/// Snapshot of a Hermes profile's configuration gaps.
+@derive(std.Eq, std.Show)
+pub struct HermesProfileStatus {
+    name: str
+    home: str
+    gaps: Vec<str>
+}
+
+/// Output of `run_doctor`: printable status lines and exit code (`0` iff 0 failures).
+@derive(std.Eq, std.Show)
+pub struct DoctorReport {
+    lines: Vec<str>
+    failures: u64
+    exit_code: u8
+}
+
+/// Injectable host seam for `llmos doctor` so every check is deterministically testable.
+pub service DoctorHost {
+    fn os_name() -> str
+    fn configured_root() -> Option<str>
+    fn is_valid_vault(root: str) -> bool
+    fn read_sentinel(root: str) -> Option<str>
+    fn which_all(name: str) -> Vec<str>
+    fn real_path(path: str) -> str
+    fn own_qmd_path() -> str
+    fn run_probe(program: str, args: [str], timeout_secs: u64) -> ProbeOutput
+    fn timeout_secs() -> u64
+    fn check_qmd(root: str, sentinel: Option<str>) -> QmdCheck
+    fn check_service() -> ServiceCheck
+    fn check_mcp(timeout_secs: u64) -> McpCheckResult
+    fn agent_install(agent_key: str) -> AgentInstall
+    fn is_file(path: str) -> bool
+    fn file_sha256(path: str) -> Option<str>
+    fn heartbeat_path() -> str
+    fn heartbeat(agent_key: str) -> Option<HeartbeatInfo>
+    fn unknown_heartbeat_time() -> Option<str>
+    fn hermes_profiles() -> Vec<HermesProfileStatus>
+}
+
+const PLUGIN_ID: str = "llmos@llmos-tools"
+const WARN_AFTER_DAYS: i64 = 7
+const ROOT_REPAIR: str = "Run /setup-llmos, or set it manually: export LLMOS_ROOT=\"/absolute/path/to/vault\""
+const INSTALL_REPAIR: str = "Run /setup-llmos to install the llmOS CLI, which provides qmd"
+
+fn basename_of(path: str) -> str {
+    let trimmed = path.clone()
+    while trimmed.len() > 1 && trimmed.ends_with("/") {
+        trimmed = trimmed[0..(trimmed.len() - 1)].clone()
+    }
+    let last_slash: Option<u64> = .None
+    for i in 0..trimmed.len() {
+        if trimmed.byte(i) == 47u8 {
+            last_slash = .Some(i)
+        }
+    }
+    match last_slash {
+        .Some(idx) => trimmed[(idx + 1)..trimmed.len()].clone()
+        .None => trimmed
+    }
+}
+
+fn trim_trailing_newlines(s: str) -> str {
+    let end = s.len()
+    while end > 0 && s.byte(end - 1) == 10u8 {
+        end -= 1
+    }
+    s[0..end].clone()
+}
+
+fn check_agent_hooks(
+    agent_key: str,
+    agent_name: str,
+    install: AgentInstall,
+    repair: str,
+    update: str,
+    mut lines: Vec<str>,
+) -> u64 needs { DoctorHost } {
+    let check_name = "hooks-$agent_key"
+    match install {
+        .NotInstalled => {
+            lines.push("NOTE $check_name: the $PLUGIN_ID plugin is not installed for $agent_name")
+            0
+        }
+        .MissingCopy => {
+            lines.push("FAIL $check_name: $agent_name lists the plugin but has no installed copy")
+            lines.push("REPAIR $update")
+            1
+        }
+        .Installed { path } => {
+            let bundle = std.path.join(path, "dist/hooks.js")
+            if !DoctorHost.is_file(bundle) {
+                lines.push("FAIL $check_name: the installed plugin ($path) has no dist/hooks.js; it predates the current hooks")
+                lines.push("REPAIR $update")
+                return 1
+            }
+            let beat = match DoctorHost.heartbeat(agent_key) {
+                .Some(b) => b
+                .None => {
+                    let rec = DoctorHost.heartbeat_path()
+                    lines.push("FAIL $check_name: no heartbeat in $rec: the $agent_name hooks have not run")
+                    lines.push("REPAIR $repair")
+                    return 1
+                }
+            }
+            let want_sha = DoctorHost.file_sha256(bundle)
+            match want_sha {
+                .Some(sha) => {
+                    if beat.bundle_sha256 != sha {
+                        lines.push("FAIL $check_name: the last heartbeat (${beat.time}) ran other hooks than the installed $bundle")
+                        lines.push("REPAIR $repair")
+                        return 1
+                    }
+                }
+                .None => {
+                    lines.push("FAIL $check_name: cannot hash installed bundle $bundle")
+                    lines.push("REPAIR $repair")
+                    return 1
+                }
+            }
+            let detail = "hooks ran ${beat.time} with ${beat.runtime}"
+            match beat.age_days {
+                .None => lines.push("WARN $check_name: the heartbeat has an unreadable time (\"${beat.time}\"); start a session to refresh it")
+                .Some(days) => {
+                    if days >= WARN_AFTER_DAYS {
+                        lines.push("WARN $check_name: $detail, $days days ago; start a session to refresh it")
+                    } else {
+                        lines.push("PASS $check_name: $detail")
+                    }
+                }
+            }
+            0
+        }
+    }
+}
+
+/// Run every `llmos doctor` check against `DoctorHost` (matches `cli/src/doctor.ts`).
+pub fn run_doctor() -> DoctorReport needs { DoctorHost } {
+    let lines: Vec<str> = []
+    let failures: u64 = 0
+
+    let os = DoctorHost.os_name()
+    if os != "Darwin" && os != "Linux" {
+        return DoctorReport {
+            lines: ["FAIL platform: setup-llmos supports macOS and Linux only"]
+            failures: 1
+            exit_code: 1
+        }
+    }
+    let macos = os == "Darwin"
+    let obsidian_repair = if macos {
+        "brew install --cask obsidian && ln -sfh \"/Applications/Obsidian.app/Contents/MacOS/obsidian-cli\" \"$$(brew --prefix)/bin/obsidian-cli\""
+    } else {
+        "sudo snap install obsidian --classic && mkdir -p \"$$HOME/.local/bin\" && ln -sf /snap/obsidian/current/app/obsidian-cli \"$$HOME/.local/bin/obsidian-cli\""
+    }
+    let timeout = DoctorHost.timeout_secs()
+
+    let root_opt = DoctorHost.configured_root()
+    let root_valid = false
+    let root = ""
+    match root_opt {
+        .None => {
+            lines.push("FAIL vault-root: llmOS root is not configured")
+            lines.push("REPAIR $ROOT_REPAIR")
+            failures += 1
+        }
+        .Some(r) => {
+            root = r
+            if DoctorHost.is_valid_vault(root) {
+                root_valid = true
+                lines.push("PASS vault-root: $root")
+            } else {
+                lines.push("FAIL vault-root: $root is not an llmOS vault with .obsidian/ and AGENTS.md")
+                lines.push("REPAIR $ROOT_REPAIR")
+                failures += 1
+            }
+        }
+    }
+    let sentinel: Option<str> = if root.is_empty() { .None } else { DoctorHost.read_sentinel(root) }
+
+    let obs_bins = DoctorHost.which_all("obsidian-cli")
+    if obs_bins.len() > 0 {
+        let obs_cli = obs_bins[0].clone()
+        lines.push("PASS obsidian-cli: $obs_cli")
+        if root_valid {
+            let vname = basename_of(root)
+            let probe = DoctorHost.run_probe(obs_cli, ["vault=$vname", "read", "path=llmOS.md"], timeout)
+            let matches_sentinel = match sentinel {
+                .Some(s) => probe.exit_code == 0 && "${probe.output}\n" == s
+                .None => false
+            }
+            if matches_sentinel {
+                lines.push("PASS obsidian-vault: read canonical llmOS.md")
+            } else {
+                let detail = if probe.exit_code == 0 {
+                    "llmOS.md content does not match $root/llmOS.md"
+                } else {
+                    "Obsidian app or vault $vname is unavailable: ${probe.output}"
+                }
+                let repair = if macos { "open -a Obsidian \"$root\"" } else { "obsidian \"$root\"" }
+                lines.push("FAIL obsidian-vault: $detail")
+                lines.push("REPAIR $repair")
+                if !macos {
+                    lines.push("NOTE enable Settings > General > Advanced > Command line interface")
+                }
+                failures += 1
+            }
+        } else {
+            lines.push("FAIL obsidian-vault: blocked by vault-root or obsidian-cli failure")
+            lines.push("REPAIR $ROOT_REPAIR")
+            failures += 1
+        }
+    } else {
+        lines.push("FAIL obsidian-cli: command not found")
+        lines.push("REPAIR $obsidian_repair")
+        failures += 1
+        lines.push("FAIL obsidian-vault: blocked by vault-root or obsidian-cli failure")
+        let blocked_repair = if root_valid { obsidian_repair } else { ROOT_REPAIR }
+        lines.push("REPAIR $blocked_repair")
+        failures += 1
+    }
+
+    let own = DoctorHost.real_path(DoctorHost.own_qmd_path())
+    let found_qmd = DoctorHost.which_all("qmd")
+    let distinct_reals: Vec<str> = []
+    let distinct_shown: Vec<str> = []
+    for candidate in found_qmd {
+        let r = DoctorHost.real_path(candidate)
+        if !distinct_reals.contains(r) {
+            distinct_reals.push(r)
+            distinct_shown.push(candidate.clone())
+        }
+    }
+    if distinct_shown.len() == 0 {
+        lines.push("FAIL qmd: command not found")
+        lines.push("REPAIR $INSTALL_REPAIR")
+        failures += 1
+    } else if distinct_shown.len() > 1 {
+        let joined = std.text.join(distinct_shown, ", ")
+        lines.push("FAIL qmd: ${distinct_reals.len()} different qmd commands on PATH ($joined); they would share one index")
+        lines.push("REPAIR Remove every qmd except $own; for a global mise install, after the user approves: mise uninstall npm:@tobilu/qmd")
+        failures += 1
+    } else if distinct_reals[0] != own {
+        lines.push("FAIL qmd: ${distinct_shown[0]} is not this install's qmd ($own)")
+        lines.push("REPAIR $INSTALL_REPAIR")
+        failures += 1
+    } else {
+        let qprobe = DoctorHost.run_probe(distinct_shown[0], ["--version"], timeout)
+        if qprobe.exit_code == 0 {
+            lines.push("PASS qmd: ${distinct_shown[0]} (${qprobe.output})")
+        } else {
+            lines.push("FAIL qmd: ${distinct_shown[0]} --version failed: ${qprobe.output}")
+            lines.push("REPAIR $INSTALL_REPAIR")
+            failures += 1
+        }
+    }
+
+    let collection_repair = if root_valid {
+        "qmd collection add \"$root\" --name llmos"
+    } else {
+        ROOT_REPAIR
+    }
+    if !root_valid {
+        lines.push("FAIL qmd-collection: blocked by vault-root failure")
+        lines.push("REPAIR $ROOT_REPAIR")
+        lines.push("FAIL qmd-index: blocked by qmd-collection failure")
+        lines.push("REPAIR $collection_repair")
+        lines.push("FAIL qmd-retrieval: blocked by qmd-collection failure")
+        lines.push("REPAIR $collection_repair")
+        failures += 3
+    } else {
+        match DoctorHost.check_qmd(root, sentinel) {
+            .MissingIndex { db_path } => {
+                lines.push("FAIL qmd-collection: no qmd index at $db_path")
+                lines.push("REPAIR $collection_repair")
+                lines.push("FAIL qmd-index: blocked by qmd-collection failure")
+                lines.push("REPAIR $collection_repair")
+                lines.push("FAIL qmd-retrieval: blocked by qmd-collection failure")
+                lines.push("REPAIR $collection_repair")
+                failures += 3
+            }
+            .MissingCollection => {
+                lines.push("FAIL qmd-collection: llmos collection is missing")
+                lines.push("REPAIR $collection_repair")
+                lines.push("FAIL qmd-index: blocked by qmd-collection failure")
+                lines.push("REPAIR $collection_repair")
+                lines.push("FAIL qmd-retrieval: blocked by qmd-collection failure")
+                lines.push("REPAIR $collection_repair")
+                failures += 3
+            }
+            .WrongPath { actual } => {
+                let fix = "qmd collection remove llmos && qmd collection add \"$root\" --name llmos"
+                let shown = if actual.is_empty() { "an unreadable path" } else { actual }
+                lines.push("FAIL qmd-collection: llmos points to $shown, expected $root")
+                lines.push("REPAIR $fix")
+                lines.push("FAIL qmd-index: blocked by qmd-collection failure")
+                lines.push("REPAIR $fix")
+                lines.push("FAIL qmd-retrieval: blocked by qmd-collection failure")
+                lines.push("REPAIR $fix")
+                failures += 3
+            }
+            .Error { message } => {
+                lines.push("FAIL qmd-collection: cannot read the qmd index: $message")
+                lines.push("REPAIR $collection_repair")
+                lines.push("FAIL qmd-index: blocked by qmd-collection failure")
+                lines.push("REPAIR $collection_repair")
+                lines.push("FAIL qmd-retrieval: blocked by qmd-collection failure")
+                lines.push("REPAIR $collection_repair")
+                failures += 3
+            }
+            .Ok { path, indexed, retrieved } => {
+                lines.push("PASS qmd-collection: llmos -> $path")
+                if indexed {
+                    lines.push("PASS qmd-index: llmOS.md is indexed")
+                } else {
+                    lines.push("FAIL qmd-index: llmOS.md is stale or unindexed")
+                    lines.push("REPAIR llmos reindex")
+                    failures += 1
+                }
+                if retrieved {
+                    lines.push("PASS qmd-retrieval: full llmOS.md matches the vault")
+                } else {
+                    lines.push("FAIL qmd-retrieval: retrieved llmOS.md does not match the vault sentinel")
+                    lines.push("REPAIR llmos reindex")
+                    failures += 1
+                }
+            }
+        }
+    }
+
+    match DoctorHost.check_service() {
+        .Disabled => lines.push("PASS service: off (LLMOS_SERVICE=off)")
+        .NotRunning { socket } => lines.push("PASS service: not running; llmos mcp starts it on first use (socket $socket)")
+        .Running { pid, socket, models_loaded } => {
+            let loaded = if models_loaded.len() == 0 {
+                "none"
+            } else {
+                std.text.join(models_loaded, ", ")
+            }
+            lines.push("PASS service: running, pid $pid, socket $socket, models loaded: $loaded")
+        }
+    }
+
+    let mcp = DoctorHost.check_mcp(timeout)
+    if mcp.ok {
+        lines.push("PASS mcp-server: ${mcp.detail}")
+    } else {
+        lines.push("FAIL mcp-server: ${mcp.detail}")
+        lines.push("REPAIR $INSTALL_REPAIR")
+        failures += 1
+    }
+
+    let specs: Vec<(str, str, str, str)> = [
+        (
+            "claude",
+            "Claude Code",
+            "Start a fresh Claude Code session, then rerun llmos doctor. If it still fails, the hooks cannot find the plugin runtime on PATH.",
+            "claude plugin marketplace update llmos-tools && claude plugin update $PLUGIN_ID",
+        )
+        (
+            "codex",
+            "Codex",
+            "Start a fresh Codex session, then rerun llmos doctor. If it still fails, Codex skipped the hooks: approve them interactively and verify PATH.",
+            "codex plugin marketplace upgrade llmos-tools && codex plugin add $PLUGIN_ID",
+        )
+        (
+            "agy",
+            "Antigravity",
+            "Start a fresh Antigravity session, then rerun llmos doctor. If it still fails, verify hooks.json is at the plugin root.",
+            "agy plugin install $PLUGIN_ID",
+        )
+        (
+            "hermes",
+            "Hermes Agent",
+            "Link and enable the plugin in every Hermes profile (hermes -p <profile> plugins enable llmos), start a new Hermes session, then rerun llmos doctor.",
+            "Link ~/.hermes/plugins/llmos (and plugins/llmos in each profile) to ~/.local/share/llmos/current/hermes.",
+        )
+        (
+            "opencode",
+            "OpenCode",
+            "Start a fresh OpenCode session, then rerun llmos doctor. If it still fails, verify the plugin file is loaded.",
+            "Install llmOS, then copy ~/.local/share/llmos/current/opencode/llmos.ts to ~/.config/opencode/plugins/llmos.ts",
+        )
+    ]
+
+    let installed_count: u64 = 0
+    for (key, _, _, _) in specs {
+        match DoctorHost.agent_install(key) {
+            .NotInstalled => ()
+            _ => installed_count += 1
+        }
+    }
+    if installed_count == 0 {
+        lines.push("FAIL hooks: the $PLUGIN_ID plugin is installed for neither Claude Code, Codex, nor Antigravity")
+        lines.push("REPAIR Install it (setup-llmos): claude plugin install $PLUGIN_ID, codex plugin add $PLUGIN_ID, or agy plugin install $PLUGIN_ID")
+        failures += 1
+    }
+    for (key, name, repair, update) in specs {
+        let inst = DoctorHost.agent_install(key)
+        failures += check_agent_hooks(key, name, inst, repair, update, mut lines)
+    }
+    match DoctorHost.unknown_heartbeat_time() {
+        .Some(t) => lines.push("NOTE hooks: a heartbeat at $t came from an unidentified agent")
+        .None => ()
+    }
+
+    for prof in DoctorHost.hermes_profiles() {
+        if prof.gaps.len() == 0 {
+            lines.push("PASS hermes-profile-${prof.name}: wired to llmOS")
+        } else {
+            let joined = std.text.join(prof.gaps, ", ")
+            lines.push("FAIL hermes-profile-${prof.name}: ${prof.home} lacks $joined")
+            lines.push("REPAIR Wire the profile as setup-llmos says (Hermes Agent), then start a new Hermes session")
+            failures += 1
+        }
+    }
+
+    DoctorReport {
+        lines: lines
+        failures: failures
+        exit_code: if failures > 0 { 1 } else { 0 }
+    }
+}
+
+fn hex_digit(n: u64) -> str {
+    let digits = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    digits[n].clone()
+}
+
+fn hex_of_32(bytes: [u8; 32]) -> str {
+    let out = ""
+    for b in bytes {
+        let hi = (b >> 4).to_u64()
+        let lo = (b & 15u8).to_u64()
+        out.push(hex_digit(hi))
+        out.push(hex_digit(lo))
+    }
+    out
+}
+
+fn host_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => return false
+    }
+    match st.kind {
+        .File => true
+        _ => false
+    }
+}
+
+fn host_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => return false
+    }
+    match st.kind {
+        .Dir => true
+        _ => false
+    }
+}
+
+fn host_configured_root() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var("LLMOS_ROOT") {
+        .Some(v) => {
+            if !v.is_empty() {
+                return .Some(v)
+            }
+        }
+        .None => ()
+    }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() {
+        return .None
+    }
+    let cfg_path = std.path.join(home, ".config/llmos/config.json")
+    let text = std.sys.Fs.read_text(cfg_path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+    let vr = cur.field("vault_root") catch {
+        std.json.Bad { .. } => return .None
+    }
+    let s = vr.as_str() catch {
+        std.json.Bad { .. } => return .None
+    }
+    if s.is_empty() { .None } else { .Some(s) }
+}
+
+fn host_which_all(name: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = []
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    for dir in path_env.split(":") {
+        if dir.is_empty() {
+            continue
+        }
+        let cand = std.path.join(dir, name)
+        if host_is_file(cand) {
+            out.push(cand)
+        }
+    }
+    out
+}
+
+fn host_run_probe(program: str, args: [str], timeout_secs: u64) -> ProbeOutput needs { std.sys.Process } {
+    let arg_vec: Vec<str> = []
+    for a in args {
+        arg_vec.push(a.clone())
+    }
+    let cmd = std.sys.Command {
+        program: program.clone()
+        args: arg_vec
+        cwd: ""
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns: timeout_secs * 1_000_000_000
+    }
+    let out = std.sys.Process.run(cmd) catch {
+        std.sys.IoError { .. } => return ProbeOutput {
+            exit_code: 1
+            output: "failed to run $program"
+            timed_out: false
+        }
+        std.sys.Nonzero { .. } => return ProbeOutput {
+            exit_code: 1
+            output: "$program exited non-zero"
+            timed_out: false
+        }
+    }
+    if out.timed_out {
+        return ProbeOutput {
+            exit_code: 124
+            output: "${basename_of(program)} timed out after ${timeout_secs}s"
+            timed_out: true
+        }
+    }
+    let code: i64 = match out.status {
+        .Code(c) => c.to_i64()
+        _ => 1
+    }
+    let combined = trim_trailing_newlines("${out.stdout}${out.stderr}")
+    ProbeOutput { exit_code: code, output: combined, timed_out: false }
+}
+
+fn host_heartbeat_path() -> str needs { std.sys.Env } {
+    let state = match std.sys.Env.var("XDG_STATE_HOME") {
+        .Some(v) => if v.is_empty() { "" } else { v }
+        .None => ""
+    }
+    let base = if !state.is_empty() {
+        state
+    } else {
+        let home = std.sys.Env.var("HOME") ?? ""
+        std.path.join(home, ".local/state")
+    }
+    std.path.join(base, "llmos/hooks.json")
+}
+
+fn optional_json_str(entry: std.json.Cursor, key: str, fallback: str) -> str {
+    let field = entry.field(key) catch {
+        std.json.Bad { .. } => return fallback.clone()
+    }
+    field.as_str() catch {
+        std.json.Bad { .. } => fallback.clone()
+    }
+}
+
+fn host_heartbeat(agent_key: str) -> Option<HeartbeatInfo> needs { std.sys.Env, std.sys.Fs } {
+    let path = host_heartbeat_path()
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None
+        std.Malformed { .. } => return .None
+    }
+    let cur = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+    let entry = cur.field(agent_key) catch {
+        std.json.Bad { .. } => return .None
+    }
+    let t = (entry.field("time") catch { std.json.Bad { .. } => return .None }).as_str() catch { std.json.Bad { .. } => return .None }
+    let sha = (entry.field("bundleSha256") catch { std.json.Bad { .. } => return .None }).as_str() catch { std.json.Bad { .. } => return .None }
+    let rt = optional_json_str(entry, "bun", "blood")
+    .Some(HeartbeatInfo { time: t, runtime: rt, bundle_sha256: sha, age_days: .Some(0) })
+}
+
+/// Live `DoctorHost` layer reading host env, filesystem, and subprocess probes.
+/// qmd SQLite, service socket, and MCP probe hooks plug in during PR-6 integration.
+pub layer LiveDoctorHost: DoctorHost needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    fn os_name() -> str {
+        std.sys.Env.var("LLMOS_DOCTOR_OS") ?? "Darwin"
+    }
+    fn configured_root() -> Option<str> {
+        host_configured_root()
+    }
+    fn is_valid_vault(root: str) -> bool {
+        host_is_dir(std.path.join(root, ".obsidian")) && host_is_file(std.path.join(root, "AGENTS.md"))
+    }
+    fn read_sentinel(root: str) -> Option<str> {
+        let p = std.path.join(root, "llmOS.md")
+        let s = std.sys.Fs.read_text(p) catch {
+            std.sys.IoError { .. } => return .None
+            std.Malformed { .. } => return .None
+        }
+        .Some(s)
+    }
+    fn which_all(name: str) -> Vec<str> {
+        host_which_all(name)
+    }
+    fn real_path(path: str) -> str {
+        std.path.normalize(path)
+    }
+    fn own_qmd_path() -> str {
+        let home = std.sys.Env.var("HOME") ?? ""
+        std.path.join(home, ".local/bin/qmd")
+    }
+    fn run_probe(program: str, args: [str], timeout_secs: u64) -> ProbeOutput {
+        host_run_probe(program, args, timeout_secs)
+    }
+    fn timeout_secs() -> u64 {
+        let raw = std.sys.Env.var("LLMOS_DOCTOR_TIMEOUT") ?? "30"
+        std.num.parse_u64(raw) catch {
+            std.Malformed { .. } => 30
+            std.Overflow { .. } => 30
+        }
+    }
+    fn check_qmd(_root: str, _sentinel: Option<str>) -> QmdCheck {
+        let db = std.sys.Env.var("INDEX_PATH") ?? ""
+        if db.is_empty() || !host_is_file(db) {
+            return .MissingIndex { db_path: db }
+        }
+        .Error { message: "qmd SQLite probe pending PR-6 integration" }
+    }
+    fn check_service() -> ServiceCheck {
+        if (std.sys.Env.var("LLMOS_SERVICE") ?? "") == "off" {
+            return .Disabled
+        }
+        let state = std.sys.Env.var("XDG_STATE_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? "", ".local/state")
+        .NotRunning { socket: std.path.join(state, "llmos/service.sock") }
+    }
+    fn check_mcp(_timeout_secs: u64) -> McpCheckResult {
+        McpCheckResult { ok: false, detail: "mcp probe pending PR-6 integration" }
+    }
+    fn agent_install(_agent_key: str) -> AgentInstall {
+        .NotInstalled
+    }
+    fn is_file(path: str) -> bool {
+        host_is_file(path)
+    }
+    fn file_sha256(path: str) -> Option<str> {
+        let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+        .Some(hex_of_32(std.crypto.sha256(bytes.view_of())))
+    }
+    fn heartbeat_path() -> str {
+        host_heartbeat_path()
+    }
+    fn heartbeat(agent_key: str) -> Option<HeartbeatInfo> {
+        host_heartbeat(agent_key)
+    }
+    fn unknown_heartbeat_time() -> Option<str> {
+        .None
+    }
+    fn hermes_profiles() -> Vec<HermesProfileStatus> {
+        []
+    }
+}

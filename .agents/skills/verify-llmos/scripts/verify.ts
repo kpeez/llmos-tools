@@ -17,6 +17,8 @@
 
 import { spawnSync } from "node:child_process";
 import {
+  accessSync,
+  constants,
   cpSync,
   existsSync,
   mkdirSync,
@@ -39,8 +41,14 @@ const CLI = join(REPO, "cli");
 const FIXTURES = join(CLI, "test", "fixtures");
 const BUNDLE = join(REPO, "dist", "hooks.js");
 const HOT_BUNDLE = join(REPO, "dist", "pre-tool-use.js");
+const HOOK_WRAPPER = join(REPO, "hooks", "run-hook.sh");
 const EVIDENCE_ROOT = join(REPO, "artifacts", "verify-llmos");
 const BUN_FLAGS = ["--no-env-file", "--config=/dev/null"];
+const NATIVE_BIN = process.env.LLMOS_BIN ? resolve(process.env.LLMOS_BIN) : null;
+const NATIVE_HOOK_BIN = process.env.LLMOS_HOOK_BIN
+  ? resolve(process.env.LLMOS_HOOK_BIN)
+  : NATIVE_BIN;
+const isJsOrTs = (path: string): boolean => /\.(?:ts|js|mjs)$/i.test(path);
 
 interface State {
   run: string;
@@ -100,6 +108,8 @@ function childEnv(state: State): Record<string, string> {
     QMD_CONFIG_DIR: join(home, ".config", "qmd"),
     // No background service, except in the `service` feature.
     LLMOS_SERVICE: "off",
+    ...(NATIVE_BIN ? { LLMOS_BIN: NATIVE_BIN } : {}),
+    ...(NATIVE_HOOK_BIN ? { LLMOS_HOOK_BIN: NATIVE_HOOK_BIN } : {}),
   };
 }
 
@@ -168,12 +178,28 @@ function check(feature: string, name: string, ok: boolean, detail = ""): void {
   console.log(`${ok ? "PASS" : "FAIL"} ${feature}: ${name}${ok || !detail ? "" : ` (${detail})`}`);
 }
 
-const vault = (...argv: string[]): string[] => [
-  process.execPath,
-  ...BUN_FLAGS,
-  join(CLI, "bin", "llmos.ts"),
-  ...argv,
-];
+const vault = (...argv: string[]): string[] => {
+  if (NATIVE_BIN) {
+    return isJsOrTs(NATIVE_BIN)
+      ? [process.execPath, ...BUN_FLAGS, NATIVE_BIN, ...argv]
+      : [NATIVE_BIN, ...argv];
+  }
+  return [process.execPath, ...BUN_FLAGS, join(CLI, "bin", "llmos.ts"), ...argv];
+};
+
+const hookArgv = (event: string): string[] => {
+  if (NATIVE_HOOK_BIN) {
+    return isJsOrTs(NATIVE_HOOK_BIN)
+      ? [process.execPath, ...BUN_FLAGS, NATIVE_HOOK_BIN, event]
+      : ["sh", HOOK_WRAPPER, event];
+  }
+  return [
+    process.execPath,
+    ...BUN_FLAGS,
+    event === "pre-tool-use" || event === "guard-bash" ? HOT_BUNDLE : BUNDLE,
+    event,
+  ];
+};
 
 // ---------------------------------------------------------------- launch
 
@@ -216,20 +242,46 @@ function launch(): State {
 function doctor(state: State): boolean {
   const problems: string[] = [];
   if (!process.versions.bun?.startsWith("1.4.")) problems.push(`bun ${process.versions.bun}`);
-  for (const path of [state.vault, state.claims, BUNDLE, HOT_BUNDLE, join(CLI, "node_modules")]) {
+  const required = [
+    state.vault,
+    state.claims,
+    join(CLI, "node_modules"),
+    ...(NATIVE_HOOK_BIN ? [HOOK_WRAPPER] : [BUNDLE, HOT_BUNDLE]),
+  ];
+  for (const path of required) {
     if (!existsSync(path)) problems.push(`missing ${path}`);
+  }
+  for (const [label, bin] of [
+    ["LLMOS_BIN", NATIVE_BIN],
+    ["LLMOS_HOOK_BIN", NATIVE_HOOK_BIN],
+  ] as const) {
+    if (!bin) continue;
+    if (!existsSync(bin)) {
+      problems.push(`missing ${label}: ${bin}`);
+    } else if (!isJsOrTs(bin)) {
+      try {
+        accessSync(bin, constants.X_OK);
+      } catch {
+        problems.push(`${label} is not executable: ${bin}`);
+      }
+    }
   }
   if (state.vault.startsWith(join(REPO, "llmOS"))) problems.push("scratch vault is the real vault");
   const env = childEnv(state);
   if (!env.INDEX_PATH?.startsWith(state.scratch)) problems.push("qmd index is not isolated");
   if (realVaultStatus() !== state.realVaultStatus) problems.push("the real vault changed");
-  const read = spawnSync(process.execPath, vault("read", "notes/alpha.md").slice(1), {
+  const readCmd = vault("read", "notes/alpha.md");
+  const read = spawnSync(readCmd[0] as string, readCmd.slice(1), {
     cwd: CLI,
     env,
     encoding: "utf8",
   });
   if (read.status !== 0) problems.push(`llmos read exits ${read.status}: ${read.stderr}`);
   const hasObsidian = spawnSync("sh", ["-c", "command -v obsidian-cli"], { env }).status === 0;
+  if (NATIVE_BIN) console.log(`llmos binary: ${NATIVE_BIN}`);
+  if (NATIVE_HOOK_BIN && NATIVE_HOOK_BIN !== NATIVE_BIN) {
+    console.log(`llmos hook binary: ${NATIVE_HOOK_BIN}`);
+  }
   console.log(`obsidian-cli on the child PATH: ${hasObsidian ? "yes (unexpected)" : "no"}`);
   console.log(problems.length ? `DOCTOR FAIL: ${problems.join("; ")}` : "DOCTOR OK");
   return problems.length === 0;
@@ -460,23 +512,12 @@ const sourceCapture: Feature = (state) => {
 const hooks: Feature = (state) => {
   const f = "hooks";
   const run = (label: string, event: string, payload: unknown) =>
-    record(
-      state,
-      f,
-      label,
-      [
-        process.execPath,
-        ...BUN_FLAGS,
-        event === "pre-tool-use" || event === "guard-bash" ? HOT_BUNDLE : BUNDLE,
-        event,
-      ],
-      {
-        stdin: JSON.stringify(payload),
-        cwd: state.scratch,
-        // Claude Code sets CLAUDECODE; the hook heartbeat names the agent from it.
-        env: { ...childEnv(state), CLAUDECODE: "1" },
-      },
-    );
+    record(state, f, label, hookArgv(event), {
+      stdin: JSON.stringify(payload),
+      cwd: state.scratch,
+      // Claude Code sets CLAUDECODE; the hook heartbeat names the agent from it.
+      env: { ...childEnv(state), CLAUDECODE: "1" },
+    });
   const alpha = join(state.vault, "notes", "alpha.md");
   const start = run("session-start", "session-start", { cwd: state.vault, session_id: "verify" });
   check(
@@ -554,7 +595,7 @@ const hooks: Feature = (state) => {
 
 const mcp: Feature = async (state) => {
   const f = "mcp";
-  const argv = [process.execPath, ...BUN_FLAGS, join(CLI, "bin", "llmos.ts"), "mcp"];
+  const argv = vault("mcp");
   const child = Bun.spawn(argv, {
     cwd: CLI,
     env: childEnv(state),
@@ -679,7 +720,7 @@ const service: Feature = async (state) => {
   stop();
   check(f, "service status says no service runs at first", status().running === false);
 
-  const child = Bun.spawn([process.execPath, ...BUN_FLAGS, join(CLI, "bin", "llmos.ts"), "mcp"], {
+  const child = Bun.spawn(vault("mcp"), {
     cwd: CLI,
     env,
     stdin: "pipe",
