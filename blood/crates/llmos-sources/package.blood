@@ -1,5 +1,5 @@
 Package {
     name: "llmos_sources"
-    version: "0.1.0"
-    caps: [.Fs, .Net, .Process]
+    entry: "llmos_sources.main"
+    caps: [.Env, .Fs, .Net, .Process, .Stdio, .Clock]
 }

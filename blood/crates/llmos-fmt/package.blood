@@ -1,5 +1,5 @@
 Package {
     name: "llmos_fmt"
-    version: "0.1.0"
-    caps: []
+    entry: "llmos_fmt.main"
+    caps: [.Env, .Fs, .Stdio, .Clock]
 }

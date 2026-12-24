@@ -1,0 +1,289 @@
+namespace llmos_fmt
+
+priv fn read_stdin_text() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    buf.to_str()?
+}
+
+priv fn walk_md(root: str, rel: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = if rel.is_empty() { root.clone() } else { std.path.join(root, rel) }
+    let entries = std.sys.Fs.list(dir)?
+    for e in entries {
+        if e.name.starts_with(".") {
+            continue
+        }
+        let child_rel = if rel.is_empty() { e.name.clone() } else { std.path.join(rel, e.name) }
+        if e.kind == .Dir {
+            walk_md(root, child_rel, mut out)?
+        } else if e.kind == .File && e.name.ends_with(".md") {
+            out.push(child_rel)
+        }
+    }
+}
+
+priv fn write_err(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+}
+
+priv fn cmd_config_check(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cfg_path = ""
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--config" && i + 1 < args.len() {
+            cfg_path = args[i + 1].clone()
+            i += 2
+        } else {
+            write_err("usage: fmt-oracle config-check --config PATH")
+            return 2
+        }
+    }
+    if cfg_path.is_empty() {
+        write_err("usage: fmt-oracle config-check --config PATH")
+        return 2
+    }
+    let raw = std.sys.Fs.read_text(cfg_path) catch {
+        std.sys.IoError { path, .. } => {
+            write_err("cannot read config: $path")
+            return 1
+        },
+        std.Malformed { .. } => {
+            write_err("config is not valid UTF-8")
+            return 1
+        },
+    }
+    let _ = load_config_json(raw) catch {
+        ConfigError { msg } => {
+            write_err(msg)
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out("ok\n") catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+priv fn cmd_lint(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cfg_path = ""
+    let file_path = ""
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--config" && i + 1 < args.len() {
+            cfg_path = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--file" && i + 1 < args.len() {
+            file_path = args[i + 1].clone()
+            i += 2
+        } else {
+            write_err("usage: fmt-oracle lint --config PATH [--file PATH]")
+            return 2
+        }
+    }
+    if cfg_path.is_empty() {
+        write_err("usage: fmt-oracle lint --config PATH [--file PATH]")
+        return 2
+    }
+    let raw_cfg = std.sys.Fs.read_text(cfg_path) catch {
+        std.sys.IoError { path, .. } => {
+            write_err("cannot read config: $path")
+            return 1
+        },
+        std.Malformed { .. } => {
+            write_err("config is not valid UTF-8")
+            return 1
+        },
+    }
+    let cfg = load_config_json(raw_cfg) catch {
+        ConfigError { msg } => {
+            write_err(msg)
+            return 1
+        },
+    }
+    let text = if file_path.is_empty() {
+        read_stdin_text() catch {
+            std.sys.IoError { .. } => {
+                write_err("cannot read stdin")
+                return 1
+            },
+            std.Malformed { .. } => {
+                write_err("stdin is not valid UTF-8")
+                return 1
+            },
+        }
+    } else {
+        std.sys.Fs.read_text(file_path) catch {
+            std.sys.IoError { path, .. } => {
+                write_err("cannot read file: $path")
+                return 1
+            },
+            std.Malformed { .. } => {
+                write_err("file is not valid UTF-8")
+                return 1
+            },
+        }
+    }
+    let out = settle(text, cfg) catch {
+        LintError { msg } => {
+            write_err(msg)
+            return 1
+        },
+    }
+    std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+priv fn cmd_vault(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let root = ""
+    let cfg_path = ""
+    let check_only = false
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--root" && i + 1 < args.len() {
+            root = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--config" && i + 1 < args.len() {
+            cfg_path = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--check" {
+            check_only = true
+            i += 1
+        } else {
+            write_err("usage: fmt-oracle vault --root DIR [--config PATH] [--check]")
+            return 2
+        }
+    }
+    if root.is_empty() {
+        write_err("usage: fmt-oracle vault --root DIR [--config PATH] [--check]")
+        return 2
+    }
+    let eff_cfg = if cfg_path.is_empty() {
+        std.path.join(root, ".obsidian/plugins/obsidian-linter/data.json")
+    } else {
+        cfg_path
+    }
+    let raw_cfg = std.sys.Fs.read_text(eff_cfg) catch {
+        std.sys.IoError { path, .. } => {
+            write_err("this vault has no Obsidian Linter settings ($path)")
+            return 1
+        },
+        std.Malformed { .. } => {
+            write_err("data.json is not valid UTF-8")
+            return 1
+        },
+    }
+    let cfg = load_config_json(raw_cfg) catch {
+        ConfigError { msg } => {
+            write_err(msg)
+            return 1
+        },
+    }
+
+    let t0 = std.sys.Clock.now()
+    let files: Vec<str> = []
+    walk_md(root, "", mut files) catch {
+        std.sys.IoError { path, .. } => {
+            write_err("cannot walk vault: $path")
+            return 1
+        },
+    }
+    files.sort()
+
+    let linted: u64 = 0
+    let skipped: u64 = 0
+    let changed: Vec<str> = []
+    let failed_paths: Vec<str> = []
+    let failed_msgs: Vec<str> = []
+
+    for rel in files {
+        if skip_reason(rel, cfg).is_some() {
+            skipped += 1
+            continue
+        }
+        linted += 1
+        let full = std.path.join(root, rel)
+        let text = std.sys.Fs.read_text(full) catch {
+            std.sys.IoError { .. } => {
+                failed_paths.push(rel.clone())
+                failed_msgs.push("io error reading file")
+                continue
+            },
+            std.Malformed { .. } => {
+                failed_paths.push(rel.clone())
+                failed_msgs.push("invalid utf-8")
+                continue
+            },
+        }
+        let formatted = settle(text, cfg) catch {
+            LintError { msg } => {
+                failed_paths.push(rel.clone())
+                failed_msgs.push(msg)
+                continue
+            },
+        }
+        if formatted != text {
+            changed.push(rel.clone())
+            if !check_only {
+                let fb: [u8] = formatted
+                std.sys.Fs.write_atomic(full, fb) catch {
+                    std.sys.IoError { .. } => {
+                        failed_paths.push(rel.clone())
+                        failed_msgs.push("io error writing file")
+                    },
+                }
+            }
+        }
+    }
+
+    let elapsed_ns = std.sys.Clock.now() - t0
+    let elapsed_ms = elapsed_ns / 1000000
+
+    let w = std.json.Writer.new()
+    w.object({ w =>
+        w.field_bool("check", check_only)
+        w.field_u64("linted", linted)
+        w.field_u64("skipped", skipped)
+        w.field_u64("elapsed_ms", elapsed_ms)
+        w.key("changed")
+        w.array({ w =>
+            for p in changed {
+                w.str(p)
+            }
+        })
+        w.key("failed")
+        w.array({ w =>
+            for i in 0..failed_paths.len() {
+                w.object({ w =>
+                    w.field_str("path", failed_paths[i])
+                    w.field_str("error", failed_msgs[i])
+                })
+            }
+        })
+    })
+    let out = w.finish()
+    std.sys.Stdio.write_out("$out\n") catch { std.sys.IoError { .. } => return 1 }
+    if check_only && !changed.is_empty() {
+        1
+    } else if !failed_paths.is_empty() {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let args = std.os.args()
+    if args.is_empty() {
+        write_err("usage: fmt-oracle <config-check|lint|vault> ...")
+        return 2
+    }
+    let cmd = args[0]
+    if cmd == "config-check" {
+        cmd_config_check(args)
+    } else if cmd == "lint" {
+        cmd_lint(args)
+    } else if cmd == "vault" {
+        cmd_vault(args)
+    } else {
+        write_err("unknown command '$cmd' (expected config-check, lint, or vault)")
+        2
+    }
+}

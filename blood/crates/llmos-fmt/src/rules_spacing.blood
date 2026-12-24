@@ -1,0 +1,1141 @@
+namespace llmos_fmt
+
+// ---------- Shared spacing helpers (port of strings.ts empty-line helpers) ----------
+
+priv fn get_start_ws_or_bq_level(text: str, start_pos: u64) -> (str, u64) {
+    // Returns (start_of_line_prefix, index_of_preceding_newline_or_0)
+    if start_pos == 0 {
+        return ("", 0)
+    }
+    let bs: [u8] = text
+    let n = bs.len
+    let idx = if start_pos >= n { n - 1 } else { start_pos }
+    let prefix = std.bytes.Bytes.new()
+    let started = false
+    let keep_start: u64 = idx + 1
+    let keep_end: u64 = idx + 1
+    let _ = prefix
+    loop {
+        let ds = text.floor_char_boundary(idx)
+        let d = std.text.decode_char(text, ds)
+        let cp = d.c
+        if cp == 0x0A {
+            if !started {
+                return ("", ds)
+            }
+            let v: view str = text[keep_start..keep_end]
+            return (v.to_owned(), ds)
+        }
+        if cp == 62 || is_js_whitespace(cp) {
+            if !started {
+                keep_end = ds + d.len
+                started = true
+            }
+            keep_start = ds
+        } else {
+            started = false
+            keep_start = ds
+            keep_end = ds
+        }
+        if ds == 0 {
+            if !started {
+                return ("", 0)
+            }
+            let v: view str = text[keep_start..keep_end]
+            return (v.to_owned(), 0)
+        }
+        idx = ds - 1
+    }
+}
+
+priv fn get_empty_line_for(line: str) -> str {
+    let (ls, _) = get_start_ws_or_bq_level(line, line.len())
+    "\n${trim_js(ls)}"
+}
+
+priv fn is_callout_text(s: str) -> bool {
+    // /^(>\s*)+\[![^\s]*\]/m
+    let bs: [u8] = s
+    let n = bs.len
+    let ls: u64 = 0
+    while ls <= n {
+        let le = line_end_of(bs, ls)
+        let p = ls
+        let saw_gt = false
+        while p < le {
+            let d = std.text.decode_char(s, p)
+            let cp = d.c
+            if cp == 62 {
+                saw_gt = true
+                p += d.len
+            } else if saw_gt && is_js_whitespace(cp) {
+                p += d.len
+            } else {
+                break
+            }
+        }
+        if saw_gt && p + 2 < le && bs[p] == 91 && bs[p + 1] == 33 {
+            let q = p + 2
+            while q < le {
+                let d = std.text.decode_char(s, q)
+                if is_js_whitespace(d.c) {
+                    break
+                }
+                if bs[q] == 93 {
+                    return true
+                }
+                q += d.len
+            }
+        }
+        if le == n { break }
+        ls = le + 1
+    }
+    false
+}
+
+priv fn is_code_block_bq_line(s: str) -> bool {
+    // /^\n?(>\s*)+((```)|(~~~))/m
+    let bs: [u8] = s
+    let n = bs.len
+    let ls: u64 = 0
+    while ls <= n {
+        let le = line_end_of(bs, ls)
+        let p = ls
+        let saw_gt = false
+        while p < le {
+            let d = std.text.decode_char(s, p)
+            let cp = d.c
+            if cp == 62 {
+                saw_gt = true
+                p += d.len
+            } else if saw_gt && is_js_whitespace(cp) {
+                p += d.len
+            } else {
+                break
+            }
+        }
+        if saw_gt && p + 3 <= le {
+            if (bs[p] == 96 && bs[p + 1] == 96 && bs[p + 2] == 96)
+                || (bs[p] == 126 && bs[p + 1] == 126 && bs[p + 2] == 126)
+            {
+                return true
+            }
+        }
+        if le == n { break }
+        ls = le + 1
+    }
+    false
+}
+
+priv fn is_empty_bq_line(line: str) -> bool {
+    let t = trim_js(line)
+    if t.is_empty() {
+        return false
+    }
+    let bs: [u8] = t
+    for i in 0..bs.len {
+        if bs[i] != 62 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn splice_str(text: str, a_end: u64, mid: str, b_start: u64) -> str {
+    let pre: view str = text[0..a_end]
+    let post: view str = text[b_start..text.len()]
+    let out = std.bytes.Bytes.with_capacity(pre.len() + mid.len() + post.len())
+    out.push_str(pre)
+    out.push_str(mid)
+    out.push_str(post)
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+priv fn ensure_empty_line_before_plain(text: str, start_of_content: u64) -> str {
+    if start_of_content == 0 {
+        return text.clone()
+    }
+    let bs: [u8] = text
+    let idx = if start_of_content >= bs.len { bs.len - 1 } else { start_of_content }
+    let start_new = start_of_content
+    let hit_non_ws = false
+    loop {
+        let ds = text.floor_char_boundary(idx)
+        let d = std.text.decode_char(text, ds)
+        let cp = d.c
+        if !is_js_whitespace(cp) {
+            hit_non_ws = true
+            break
+        }
+        if cp == 0x0A {
+            start_new = ds
+        }
+        if ds == 0 {
+            break
+        }
+        idx = ds - 1
+    }
+    if !hit_non_ws || start_new == 0 {
+        let v: view str = text[(start_of_content + 1)..bs.len]
+        return v.to_owned()
+    }
+    splice_str(text, start_new, "\n", start_of_content)
+}
+
+priv fn ensure_empty_line_after_plain(text: str, end_of_content: u64) -> str {
+    let bs: [u8] = text
+    let n = bs.len
+    if n == 0 || end_of_content >= n - 1 {
+        return text.clone()
+    }
+    let idx = end_of_content
+    let end_new = end_of_content
+    let first_nl = true
+    while idx < n {
+        let d = std.text.decode_char(text, idx)
+        let cp = d.c
+        if !is_js_whitespace(cp) {
+            break
+        }
+        if cp == 0x0A {
+            if first_nl {
+                first_nl = false
+            } else {
+                end_new = idx
+            }
+        }
+        idx += d.len
+    }
+    if idx == n || end_new == n - 1 {
+        let v: view str = text[0..end_of_content]
+        return v.to_owned()
+    }
+    splice_str(text, end_of_content, "\n", end_new)
+}
+
+priv fn find_first_non_empty_bq_start(text: str, cur_start: u64, bq_level: u64) -> u64 {
+    let bs: [u8] = text
+    let n = bs.len
+    let actual = cur_start
+    let idx = cur_start + 1
+    let level: u64 = 0
+    while idx < n {
+        let d = std.text.decode_char(text, idx)
+        let cp = d.c
+        if !is_js_whitespace(cp) && cp != 62 {
+            return actual
+        }
+        if cp == 0x0A {
+            if level != bq_level {
+                break
+            }
+            level = 0
+            actual = idx
+        } else if cp == 62 {
+            level += 1
+        }
+        idx += d.len
+    }
+    cur_start
+}
+
+priv fn find_last_non_empty_bq_end(text: str, cur_end: u64, bq_level: u64) -> u64 {
+    if cur_end == 0 {
+        return 0
+    }
+    let bs: [u8] = text
+    let actual = cur_end
+    let _ = bs
+    let idx = cur_end - 1
+    let level: u64 = 0
+    loop {
+        let ds = text.floor_char_boundary(idx)
+        let d = std.text.decode_char(text, ds)
+        let cp = d.c
+        if !is_js_whitespace(cp) && cp != 62 {
+            return actual
+        }
+        if cp == 0x0A {
+            if level != bq_level {
+                break
+            }
+            level = 0
+            actual = ds
+        } else if cp == 62 {
+            level += 1
+        }
+        if ds == 0 {
+            break
+        }
+        idx = ds - 1
+    }
+    cur_end
+}
+
+priv fn ensure_empty_line_before_bq(text: str, start_of_line: str, start_of_content: u64) -> str {
+    let _ = start_of_line
+    if start_of_content == 0 {
+        return text.clone()
+    }
+    let bs: [u8] = text
+    let idx = if start_of_content >= bs.len { bs.len - 1 } else { start_of_content }
+    let start_new = start_of_content
+    let found_blank = false
+    let prev_nl = false
+    let hit_content = false
+    loop {
+        let ds = text.floor_char_boundary(idx)
+        let d = std.text.decode_char(text, ds)
+        let cp = d.c
+        if !is_js_whitespace(cp) && cp != 62 {
+            hit_content = true
+            break
+        }
+        if cp == 62 && found_blank {
+            hit_content = true
+            break
+        }
+        if cp == 0x0A {
+            start_new = ds
+            if prev_nl {
+                found_blank = true
+            }
+            prev_nl = true
+        } else {
+            prev_nl = false
+        }
+        if ds == 0 {
+            break
+        }
+        idx = ds - 1
+    }
+    if !hit_content || start_new == 0 {
+        let v: view str = text[(start_of_content + 1)..bs.len]
+        return v.to_owned()
+    }
+    let se_v: view str = text[start_new..start_of_content]
+    let se = se_v.to_owned()
+    if se == "\n" || se.starts_with("\n\n") {
+        return splice_str(text, start_new, "\n", start_of_content)
+    }
+    let prior_start = if start_new > 0 { line_start_of(bs, start_new) } else { 0 }
+    let prior_v: view str = text[prior_start..start_new]
+    let prior = prior_v.to_owned()
+    let fl_end = if start_of_content + 1 < bs.len { line_end_of(bs, start_of_content + 1) } else { bs.len }
+    let fl_v: view str = text[start_of_content..fl_end]
+    let fl = fl_v.to_owned()
+    let prior_bs: [u8] = prior
+    let empty_line = if count_byte(prior_bs, 0, prior_bs.len, 62) != 0
+        && !is_callout_text(prior)
+        && (is_code_block_bq_line(prior) || is_code_block_bq_line(fl))
+    {
+        trim_end_js(se)
+    } else {
+        get_empty_line_for(prior)
+    }
+    splice_str(text, start_new, empty_line, start_of_content)
+}
+
+priv fn ensure_empty_line_after_bq(text: str, start_of_line: str, end_in: u64) -> str {
+    let bs: [u8] = text
+    let n = bs.len
+    if n == 0 || end_in >= n - 1 {
+        return text.clone()
+    }
+    let end_of_content = end_in
+    if bs[end_of_content] == 62 && end_of_content > 0 && bs[end_of_content - 1] == 10 {
+        let prev_ls = line_start_of(bs, end_of_content - 1)
+        let prev_v: view str = text[prev_ls..(end_of_content - 1)]
+        if is_empty_bq_line(prev_v.to_owned()) {
+            end_of_content = if prev_ls > 0 { prev_ls - 1 } else { 0 }
+        }
+    }
+    let idx = end_of_content
+    let end_new = end_of_content
+    let first_nl = true
+    let found_blank = false
+    let prev_nl = false
+    while idx < n {
+        let d = std.text.decode_char(text, idx)
+        let cp = d.c
+        if !is_js_whitespace(cp) && cp != 62 {
+            break
+        }
+        if cp == 62 && found_blank {
+            break
+        }
+        if cp == 0x0A {
+            if first_nl {
+                first_nl = false
+            } else {
+                end_new = idx
+            }
+            if prev_nl {
+                found_blank = true
+            }
+            prev_nl = true
+        } else {
+            prev_nl = false
+        }
+        idx += d.len
+    }
+    if idx == n || end_new == n - 1 {
+        let v: view str = text[0..end_of_content]
+        return v.to_owned()
+    }
+    let ee_v: view str = text[end_of_content..end_new]
+    let ee = ee_v.to_owned()
+    if ee == "\n" || ee.ends_with("\n\n") {
+        return splice_str(text, end_of_content, "\n", end_new)
+    }
+    let next_start = if end_new + 1 < n { end_new + 1 } else { end_new }
+    let next_end = if end_new + 1 < n { line_end_of(bs, end_new + 1) } else { n }
+    let next_v: view str = text[next_start..next_end]
+    let next_line = next_v.to_owned()
+    let last_ls = if end_of_content > 0 { line_start_of(bs, end_of_content) } else { 0 }
+    let last_end = if end_of_content > 0 { end_of_content } else { end_new }
+    let last_v: view str = text[last_ls..last_end]
+    let last_line = last_v.to_owned()
+    let empty_line = if end_of_content != end_new && (is_code_block_bq_line(next_line) || is_code_block_bq_line(last_line)) {
+        trim_end_js(ee)
+    } else {
+        let ind = if next_line.contains(">") { start_of_line.clone() } else { next_line }
+        get_empty_line_for(ind)
+    }
+    splice_str(text, end_of_content, empty_line, end_new)
+}
+
+priv fn make_empty_lines_around(text: str, start: u64, end: u64) -> str {
+    let (sol, sol_idx) = get_start_ws_or_bq_level(text, start)
+    if !trim_js(sol).is_empty() {
+        let sb: [u8] = sol
+        let level = count_byte(sb, 0, sb.len, 62)
+        let new_end = find_last_non_empty_bq_end(text, end, level)
+        let t1 = ensure_empty_line_after_bq(text, sol, new_end)
+        let si = find_first_non_empty_bq_start(t1, sol_idx, level)
+        return ensure_empty_line_before_bq(t1, sol, si)
+    }
+    let t1 = ensure_empty_line_after_plain(text, end)
+    ensure_empty_line_before_plain(t1, sol_idx)
+}
+
+priv fn get_projected_ranges(ranges: Vec<TextRange>, proj: Projection) -> Vec<TextRange> {
+    let out: Vec<TextRange> = []
+    for r in ranges {
+        if (proj.source_to_proj(r.start)) is .Some(ps) {
+            if (proj.source_to_proj(r.end)) is .Some(pe) {
+                if !proj.is_token(ps) {
+                    out.push(TextRange { start: ps, end: pe })
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---------- Rule 16: empty-line-around-code-fences ----------
+
+pub fn apply_empty_line_around_code_fences(text: str, doc: ParsedDoc) -> str {
+    let proj = doc.projection_for(text, IG_CUSTOM_IGNORE)
+    let ptxt = proj.text.clone()
+    let positions = get_projected_ranges(doc.code, proj)
+    for pos in positions {
+        if pos.end <= ptxt.len() {
+            let v: view str = ptxt[pos.start..pos.end]
+            let s = v.to_owned()
+            if s.starts_with("```") || s.starts_with("~~~") {
+                ptxt = make_empty_lines_around(ptxt, pos.start, pos.end)
+            }
+        }
+    }
+    apply_projected_edits_preserving_tokens(proj, ptxt)
+}
+
+// ---------- Rule 17: empty-line-around-math-blocks ----------
+
+pub fn apply_empty_line_around_math_blocks(text: str, doc: ParsedDoc, min_dollars: u64) -> str {
+    let proj = doc.projection_for(text, IG_CUSTOM_IGNORE | IG_YAML | IG_CODE)
+    let ptxt = proj.text.clone()
+    let math_pos = get_projected_ranges(doc.math, proj)
+    for pos in math_pos {
+        ptxt = make_empty_lines_around(ptxt, pos.start, pos.end)
+    }
+    let edits = compute_diff_edits(proj.text, ptxt)
+    let marker = repeat_str("$", min_dollars)
+    let inline_pos = get_projected_ranges(doc.inline_math, proj)
+    for pos in inline_pos {
+        let ss = shift_offset_by_edits(edits, pos.start)
+        let se = shift_offset_by_edits(edits, pos.end)
+        if (ss) is .Some(s) {
+            if (se) is .Some(e) {
+                if e <= ptxt.len() {
+                    let v: view str = ptxt[s..e]
+                    if v.to_owned().starts_with(marker) {
+                        ptxt = make_empty_lines_around(ptxt, s, e)
+                    }
+                }
+            }
+        }
+    }
+    apply_projected_edits_preserving_tokens(proj, ptxt)
+}
+
+priv fn shift_offset_by_edits(edits: Vec<Replacement>, offset: u64) -> Option<u64> {
+    let shift: i64 = 0
+    for i in 0..edits.len() {
+        if (edits.get_view(i)) is .Some(ed) {
+            if ed.start > offset {
+                break
+            }
+            if ed.end > offset {
+                return .None
+            }
+            let diff = ed.value.len().to_i64() - (ed.end - ed.start).to_i64()
+            shift += diff
+        }
+    }
+    let res = offset.to_i64() + shift
+    if res < 0 { .None } else { .Some(res.to_u64()) }
+}
+
+// ---------- Rule 18: empty-line-around-tables ----------
+
+pub fn apply_empty_line_around_tables(text: str, doc: ParsedDoc) -> str {
+    let mask = IG_CUSTOM_IGNORE | IG_YAML | IG_CODE | IG_MATH | IG_INLINE_MATH | IG_WIKI_LINK | IG_LINK
+    let proj = doc.projection_for(text, mask)
+    let ptxt = proj.text.clone()
+    let tables = find_tables(ptxt)
+    // Reverse order (last to first) matching getAllTablesInText().reverse()
+    let i = tables.len()
+    while i > 0 {
+        i -= 1
+        ptxt = make_empty_lines_around(ptxt, tables[i].start, tables[i].end)
+    }
+    apply_projected_edits_preserving_tokens(proj, ptxt)
+}
+
+// ---------- Rule 19: heading-blank-lines ----------
+
+priv fn is_heading_line_start(bs: [u8], ls: u64, le: u64) -> bool {
+    let p = ls
+    while p < le && bs[p] == 35 {
+        p += 1
+    }
+    if p == ls || p >= le {
+        return false
+    }
+    // /\s/ (ASCII space/tab/cr/etc. or UTF-8 ws)
+    bs[p] == 32 || bs[p] == 9 || bs[p] == 13 || bs[p] == 11 || bs[p] == 12
+}
+
+priv fn heading_blank_lines_pass_bottom(text: str) -> str {
+    // 1. /^(#+\s.*)/gm -> "\n\n$1\n\n"
+    // 2. /\n+(#+\s.*)/g -> "\n\n$1"
+    // 3. /(^#+\s.*)\n+/gm -> "$1\n\n"
+    let bs: [u8] = text
+    let n = bs.len
+    let lines: Vec<TextRange> = []
+    let ls: u64 = 0
+    while ls <= n {
+        let le = line_end_of(bs, ls)
+        lines.push(TextRange { start: ls, end: le })
+        if le == n { break }
+        ls = le + 1
+    }
+    // Step 1: surround every heading line with \n\n ... \n\n (matching JS `.` excluding `\r`)
+    let out1 = std.bytes.Bytes.with_capacity(n + 64)
+    for i in 0..lines.len() {
+        let r = lines[i]
+        let is_h = is_heading_line_start(bs, r.start, r.end)
+        let h_end = r.end
+        if is_h && h_end > r.start && bs[h_end - 1] == 13 {
+            h_end -= 1
+        }
+        if is_h { out1.push_str("\n\n") }
+        out1.push_bytes(bs[r.start..h_end])
+        if is_h {
+            out1.push_str("\n\n")
+            if h_end < r.end {
+                out1.push_bytes(bs[h_end..r.end])
+            }
+        }
+        if i + 1 < lines.len() { out1.push_byte(10) }
+    }
+    let s1 = out1.to_str() catch { std.Malformed { .. } => text.clone() }
+    // Step 2: /\n+(#+\s.*)/g -> "\n\n$1"
+    let s2 = collapse_newlines_before_headings(s1)
+    // Step 3: /(^#+\s.*)\n+/gm -> "$1\n\n"
+    collapse_newlines_after_headings(s2)
+}
+
+priv fn collapse_newlines_before_headings(text: str) -> str {
+    let bs: [u8] = text
+    let n = bs.len
+    let reps: Vec<Replacement> = []
+    let i: u64 = 0
+    while i < n {
+        if bs[i] == 10 {
+            let p = i
+            while p < n && bs[p] == 10 {
+                p += 1
+            }
+            let le = line_end_of(bs, p)
+            if p < n && is_heading_line_start(bs, p, le) {
+                if p - i != 2 {
+                    reps.push(Replacement { start: i, end: p, value: "\n\n" })
+                }
+                i = le
+                continue
+            }
+            i = p
+            continue
+        }
+        i += 1
+    }
+    apply_replacements(text, reps)
+}
+
+priv fn collapse_newlines_after_headings(text: str) -> str {
+    let bs: [u8] = text
+    let n = bs.len
+    let reps: Vec<Replacement> = []
+    let ls: u64 = 0
+    while ls <= n {
+        let le = line_end_of(bs, ls)
+        if is_heading_line_start(bs, ls, le) && le < n && bs[le] == 10 {
+            let p = le
+            while p < n && bs[p] == 10 {
+                p += 1
+            }
+            if p - le != 2 {
+                reps.push(Replacement { start: le, end: p, value: "\n\n" })
+            }
+            ls = p
+            continue
+        }
+        if le == n { break }
+        ls = le + 1
+    }
+    apply_replacements(text, reps)
+}
+
+priv fn heading_blank_lines_pass_no_bottom(text: str) -> str {
+    // /^([^#\n][^\n]+)\n+(#+\s.*)/gm -> "$1\n\n$2"
+    let bs: [u8] = text
+    let n = bs.len
+    let reps: Vec<Replacement> = []
+    let ls: u64 = 0
+    while ls < n {
+        let le = line_end_of(bs, ls)
+        if le > ls && bs[ls] != 35 && le < n && bs[le] == 10 {
+            let p = le
+            while p < n && bs[p] == 10 {
+                p += 1
+            }
+            let nle = line_end_of(bs, p)
+            if p < n && is_heading_line_start(bs, p, nle) {
+                if p - le != 2 {
+                    reps.push(Replacement { start: le, end: p, value: "\n\n" })
+                }
+                ls = p
+                continue
+            }
+        }
+        if le == n { break }
+        ls = le + 1
+    }
+    apply_replacements(text, reps)
+}
+
+pub fn apply_heading_blank_lines(text: str, doc: ParsedDoc, bottom: bool, empty_after_yaml: bool) -> str {
+    let mask = IG_CUSTOM_IGNORE | IG_CODE | IG_MATH | IG_YAML | IG_LINK | IG_WIKI_LINK
+    let proj = doc.projection_for(text, mask)
+    let ptxt = proj.text.clone()
+    if !bottom {
+        ptxt = heading_blank_lines_pass_no_bottom(ptxt)
+    } else {
+        ptxt = heading_blank_lines_pass_bottom(ptxt)
+    }
+    // /^\n+(#+\s.*)/ -> "$1"
+    let b1: [u8] = ptxt
+    let p0: u64 = 0
+    while p0 < b1.len && b1[p0] == 10 {
+        p0 += 1
+    }
+    if p0 > 0 && p0 < b1.len && is_heading_line_start(b1, p0, line_end_of(b1, p0)) {
+        let tail: view str = ptxt[p0..b1.len]
+        ptxt = tail.to_owned()
+    }
+    // /(#+\s.*)\n+$/ -> "$1"
+    let b2: [u8] = ptxt
+    let e0 = b2.len
+    while e0 > 0 && b2[e0 - 1] == 10 {
+        e0 -= 1
+    }
+    if e0 < b2.len {
+        let last_ls = line_start_of(b2, e0)
+        if is_heading_line_start(b2, last_ls, e0) {
+            let head: view str = ptxt[0..e0]
+            ptxt = head.to_owned()
+        }
+    }
+    // if (!emptyAfterYaml): yaml\n+(#+\s.*) -> yaml\n$5
+    if !empty_after_yaml {
+        if (is_yaml_match_at_start(ptxt)) is .Some(ye) {
+            let b3: [u8] = ptxt
+            let q = ye
+            while q < b3.len && b3[q] == 10 {
+                q += 1
+            }
+            if q > ye + 1 && q < b3.len && is_heading_line_start(b3, q, line_end_of(b3, q)) {
+                ptxt = splice_str(ptxt, ye, "\n", q)
+            }
+        }
+    }
+    apply_projected_edits_preserving_tokens(proj, ptxt)
+}
+
+// ---------- Rule 20: line-break-at-document-end ----------
+
+pub fn apply_line_break_at_document_end(text: str) -> str {
+    let bs: [u8] = text
+    let n = bs.len
+    if n == 0 {
+        return text.clone()
+    }
+    let e = n
+    while e > 0 && bs[e - 1] == 10 {
+        e -= 1
+    }
+    if e + 1 == n && bs[n - 1] == 10 {
+        return text.clone()
+    }
+    let head: view str = text[0..e]
+    let out = std.bytes.Bytes.with_capacity(e + 1)
+    out.push_str(head)
+    out.push_byte(10)
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+// ---------- Rule 21: remove-empty-lines-between-list-markers-and-checklists ----------
+
+// marker_kind: 0=checkbox, 1=ordered, 2=plus, 3=dash(not checkbox), 4=star
+priv fn matches_list_kind_line(bs: [u8], ls: u64, le: u64, kind: u8) -> bool {
+    let p = ls
+    while p < le && (bs[p] == 32 || bs[p] == 9) {
+        p += 1
+    }
+    if p >= le {
+        return false
+    }
+    let after: u64 = p
+    if kind == 0 {
+        if p + 5 > le || bs[p] != 45 || bs[p + 1] != 32 || bs[p + 2] != 91 || bs[p + 3] == 10 || bs[p + 4] != 93 {
+            return false
+        }
+        after = p + 5
+    } else if kind == 1 {
+        let q = p
+        while q < le && is_ascii_digit(bs[q]) {
+            q += 1
+        }
+        if q == p || q >= le || bs[q] != 46 {
+            return false
+        }
+        after = q + 1
+    } else if kind == 2 {
+        if bs[p] != 43 { return false }
+        after = p + 1
+    } else if kind == 3 {
+        if bs[p] != 45 { return false }
+        if p + 4 < le && bs[p + 1] == 32 && bs[p + 2] == 91 && bs[p + 3] != 10 && bs[p + 4] == 93 {
+            return false
+        }
+        after = p + 1
+    } else {
+        if bs[p] != 42 { return false }
+        after = p + 1
+    }
+    let sp = after
+    while sp < le && (bs[sp] == 32 || bs[sp] == 9) {
+        sp += 1
+    }
+    sp > after && sp < le
+}
+
+priv fn remove_blanks_for_list_kind(text_in: str, kind: u8) -> str {
+    let cur = text_in.clone()
+    loop {
+        let bs: [u8] = cur
+        let n = bs.len
+        let reps: Vec<Replacement> = []
+        let ls: u64 = 0
+        while ls < n {
+            let le = line_end_of(bs, ls)
+            if matches_list_kind_line(bs, ls, le, kind) && le < n {
+                let p = le + 1
+                let blanks: u64 = 0
+                while p < n {
+                    let ple = line_end_of(bs, p)
+                    if is_blank_line_bytes(cur, p, ple) && ple < n {
+                        blanks += 1
+                        p = ple + 1
+                    } else {
+                        break
+                    }
+                }
+                if blanks >= 1 && p < n {
+                    let nle = line_end_of(bs, p)
+                    if matches_list_kind_line(bs, p, nle, kind) {
+                        reps.push(Replacement { start: le, end: p, value: "\n" })
+                        ls = nle + 1
+                        continue
+                    }
+                }
+            }
+            if le == n { break }
+            ls = le + 1
+        }
+        if reps.is_empty() {
+            return cur
+        }
+        cur = apply_replacements(cur, reps)
+    }
+}
+
+pub fn apply_remove_empty_lines_between_lists(text: str, doc: ParsedDoc) -> str {
+    let mask = IG_CUSTOM_IGNORE | IG_CODE | IG_MATH | IG_YAML | IG_LINK | IG_WIKI_LINK | IG_TAG | IG_THEMATIC_BREAK
+    let proj = doc.projection_for(text, mask)
+    let ptxt = proj.text.clone()
+    for kind in 0u8..5u8 {
+        ptxt = remove_blanks_for_list_kind(ptxt, kind)
+    }
+    apply_projected_edits_preserving_tokens(proj, ptxt)
+}
+
+// ---------- Rule 22: remove-link-spacing ----------
+
+pub fn apply_remove_link_spacing(text: str, doc: ParsedDoc) -> str {
+    let prot = doc.protected_for(IG_CUSTOM_IGNORE)
+    let reps: Vec<Replacement> = []
+    for pos in doc.links {
+        if prot.is_protected(pos.start, pos.end) {
+            continue
+        }
+        let lv: view str = text[pos.start..pos.end]
+        let link = lv.to_owned()
+        if (try link.find("]")) is .Ok(rb) {
+            if rb >= 1 {
+                let inner_v: view str = link[1..rb]
+                let trimmed = trim_js(inner_v.to_owned())
+                let rest_v: view str = link[rb..link.len()]
+                let new_link = "[${trimmed}${rest_v.to_owned()}"
+                if new_link != link {
+                    reps.push(Replacement { start: pos.start, end: pos.end, value: new_link })
+                }
+            }
+        }
+    }
+    let after_md = apply_replacements(text, reps)
+    // Remove spaces around wiki link display text (after '|')
+    let wiki_reps: Vec<Replacement> = []
+    let wlinks = find_wiki_links(after_md)
+    for wr in wlinks {
+        let wv: view str = after_md[wr.start..wr.end]
+        let w = wv.to_owned()
+        if (try w.find("|")) is .Ok(pipe) {
+            if w.len() >= pipe + 3 {
+                let inner_v: view str = w[(pipe + 1)..(w.len() - 2)]
+                let inner = inner_v.to_owned()
+                let trimmed = trim_js(inner)
+                if trimmed != inner {
+                    let pre_v: view str = w[0..(pipe + 1)]
+                    let nw = "${pre_v.to_owned()}${trimmed}]]"
+                    wiki_reps.push(Replacement { start: wr.start, end: wr.end, value: nw })
+                }
+            }
+        }
+    }
+    apply_replacements(after_md, wiki_reps)
+}
+
+// ---------- Rule 23: remove-space-around-characters ----------
+
+priv fn is_rsac_target(cp: u32, cfg: Config) -> bool {
+    if cfg.rsac_fullwidth_forms && cp >= 0xFF01 && cp <= 0xFF5E {
+        return true
+    }
+    if cfg.rsac_cjk_symbols && cp >= 0x3000 && cp <= 0x303F {
+        return true
+    }
+    if cfg.rsac_dashes && (cp == 0x2013 || cp == 0x2014) {
+        return true
+    }
+    if !cfg.rsac_other_symbols.is_empty() {
+        let i: u64 = 0
+        while i < cfg.rsac_other_symbols.len() {
+            let d = std.text.decode_char(cfg.rsac_other_symbols, i)
+            if d.c == cp {
+                return true
+            }
+            i += d.len
+        }
+    }
+    false
+}
+
+priv fn collect_rsac_deletions(text: str, start: u64, end: u64, prot: ProtectedRanges, cfg: Config, mut del: Vec<TextRange>) {
+    let bs: [u8] = text
+    let i = start
+    while i < end {
+        let d = std.text.decode_char(text, i)
+        if is_rsac_target(d.c, cfg) {
+            // Check spaces/tabs before
+            let sp_s = i
+            while sp_s > start && (bs[sp_s - 1] == 32 || bs[sp_s - 1] == 9) {
+                sp_s -= 1
+            }
+            if sp_s < i && !prot.is_protected(sp_s, i + d.len) {
+                del.push(TextRange { start: sp_s, end: i })
+            }
+            // Check spaces/tabs after
+            let ch_end = i + d.len
+            let sp_e = ch_end
+            while sp_e < end && (bs[sp_e] == 32 || bs[sp_e] == 9) {
+                sp_e += 1
+            }
+            if sp_e > ch_end && !prot.is_protected(i, sp_e) {
+                del.push(TextRange { start: ch_end, end: sp_e })
+            }
+        }
+        i += d.len
+    }
+}
+
+pub fn apply_remove_space_around_characters(text: str, doc: ParsedDoc, cfg: Config) -> str {
+    if !cfg.rsac_fullwidth_forms && !cfg.rsac_cjk_symbols && !cfg.rsac_dashes && cfg.rsac_other_symbols.is_empty() {
+        return text.clone()
+    }
+    let mask = IG_CUSTOM_IGNORE | IG_CODE | IG_INLINE_CODE | IG_MATH | IG_YAML | IG_LINK | IG_WIKI_LINK | IG_TAG
+    let prot = doc.protected_for(mask)
+    let prot_outer = doc.protected_for(mask | IG_LIST | IG_HEADING)
+    let del: Vec<TextRange> = []
+    collect_rsac_deletions(text, 0, text.len(), prot_outer, cfg, mut del)
+    for it in doc.list_item_texts {
+        if !it.is_empty {
+            let s = find_list_item_text_start(text, it.start, it.end, false)
+            collect_rsac_deletions(text, s, it.end, prot, cfg, mut del)
+        }
+    }
+    for ht in doc.header_texts {
+        collect_rsac_deletions(text, ht.start, ht.end, prot, cfg, mut del)
+    }
+    apply_merged_deletions(text, del)
+}
+
+// ---------- Rule 24: space-after-list-markers ----------
+
+pub fn apply_space_after_list_markers(text: str, doc: ParsedDoc) -> str {
+    let mask = IG_CUSTOM_IGNORE | IG_CODE | IG_MATH | IG_YAML | IG_LINK | IG_WIKI_LINK | IG_TAG
+    let prot = doc.protected_for(mask)
+    let bs: [u8] = text
+    let n = bs.len
+    let reps: Vec<Replacement> = []
+    let ls: u64 = 0
+    while ls <= n {
+        let le = line_end_of(bs, ls)
+        let p = ls
+        while p < le {
+            let d = std.text.decode_char(text, p)
+            if !is_non_nl_ws(d.c) {
+                break
+            }
+            p += d.len
+        }
+        let marker_end: Option<u64> = .None
+        if p < le && (bs[p] == 45 || bs[p] == 43 || bs[p] == 42) {
+            marker_end = .Some(p + 1)
+        } else if p < le && is_ascii_digit(bs[p]) {
+            let q = p
+            while q < le && is_ascii_digit(bs[q]) {
+                q += 1
+            }
+            if q < le && bs[q] == 46 {
+                marker_end = .Some(q + 1)
+            }
+        }
+        if (marker_end) is .Some(me) {
+            let ws_e = me
+            while ws_e < le {
+                let d = std.text.decode_char(text, ws_e)
+                let cp = d.c
+                if is_non_nl_ws(cp) && cp != 0x0D {
+                    ws_e += d.len
+                } else {
+                    break
+                }
+            }
+            if ws_e > me {
+                if !prot.is_protected(ls, ws_e) {
+                    reps.push(Replacement { start: me, end: ws_e, value: " " })
+                }
+                // Check checkbox after `[-+*]\s+\[[ xX]\][^\S\r\n]+`
+                if (bs[p] == 45 || bs[p] == 43 || bs[p] == 42)
+                    && ws_e + 3 <= le
+                    && bs[ws_e] == 91
+                    && (bs[ws_e + 1] == 32 || bs[ws_e + 1] == 120 || bs[ws_e + 1] == 88)
+                    && bs[ws_e + 2] == 93
+                {
+                    let cb_end = ws_e + 3
+                    let cws_e = cb_end
+                    while cws_e < le {
+                        let d = std.text.decode_char(text, cws_e)
+                        let cp = d.c
+                        if is_non_nl_ws(cp) && cp != 0x0D {
+                            cws_e += d.len
+                        } else {
+                            break
+                        }
+                    }
+                    if cws_e > cb_end && !prot.is_protected(ls, cws_e) {
+                        reps.push(Replacement { start: cb_end, end: cws_e, value: " " })
+                    }
+                }
+            }
+        }
+        if le == n { break }
+        ls = le + 1
+    }
+    apply_replacements(text, reps)
+}
+
+// ---------- Rule 25: trailing-spaces (post-rule) ----------
+
+priv fn collect_trailing_ws_on_slice(text: str, start: u64, end: u64, prot: ProtectedRanges, two_space: bool, mut del: Vec<TextRange>) {
+    let bs: [u8] = text
+    let ls = start
+    while ls <= end {
+        let raw_le = ls
+        while raw_le < end && bs[raw_le] != 10 {
+            raw_le += 1
+        }
+        // JS multiline `$` matches before `\r` as well as `\n` and EOF
+        let le = if raw_le > ls && bs[raw_le - 1] == 13 { raw_le - 1 } else { raw_le }
+        let ws_s = le
+        while ws_s > ls && (bs[ws_s - 1] == 32 || bs[ws_s - 1] == 9) {
+            ws_s -= 1
+        }
+        if ws_s < le {
+            if !two_space {
+                if !prot.is_protected(ws_s, le) {
+                    del.push(TextRange { start: ws_s, end: le })
+                }
+            } else if ws_s > ls {
+                // Non-empty line ending in [ \t]+
+                let d_prev = std.text.decode_char(text, text.floor_char_boundary(ws_s - 1))
+                if !is_js_whitespace(d_prev.c) {
+                    let wlen = le - ws_s
+                    let remove = false
+                    if wlen == 1 || wlen >= 3 {
+                        remove = true
+                    } else if wlen == 2 {
+                        // /( ?\t\t? ?)$/ — remove if any tab in the 2-char suffix
+                        if bs[ws_s] == 9 || bs[ws_s + 1] == 9 {
+                            remove = true
+                        }
+                    }
+                    if remove && !prot.is_protected(ws_s, le) {
+                        del.push(TextRange { start: ws_s, end: le })
+                    }
+                }
+            }
+        }
+        if raw_le == end { break }
+        ls = raw_le + 1
+    }
+}
+
+pub fn apply_trailing_spaces(text: str, doc: ParsedDoc, two_space: bool) -> str {
+    let mask = IG_CUSTOM_IGNORE | IG_CODE | IG_MATH | IG_YAML | IG_LINK | IG_WIKI_LINK | IG_TAG
+    let prot = doc.protected_for(mask)
+    let prot_non_list = doc.protected_for(mask | IG_LIST)
+    let del: Vec<TextRange> = []
+    let bs: [u8] = text
+    let n = bs.len
+
+    collect_trailing_ws_on_slice(text, 0, n, prot_non_list, two_space, mut del)
+
+    for it in doc.list_item_texts {
+        let s = find_list_item_text_start(text, it.start, it.end, it.is_empty)
+        collect_trailing_ws_on_slice(text, s, it.end, prot, two_space, mut del)
+    }
+
+    // Empty lines pass: /^[ \t]+$/gm (or /^[ \t]$/gm | /^[ \t]{3,}$/gm)
+    let ls: u64 = 0
+    while ls <= n {
+        let le = line_end_of(bs, ls)
+        if le > ls {
+            let all_st = true
+            for i in ls..le {
+                if bs[i] != 32 && bs[i] != 9 {
+                    all_st = false
+                    break
+                }
+            }
+            if all_st {
+                let wlen = le - ls
+                let remove = if two_space { wlen == 1 || wlen >= 3 } else { true }
+                if remove && !prot.is_protected(ls, le) {
+                    del.push(TextRange { start: ls, end: le })
+                }
+            }
+        }
+        if le == n { break }
+        ls = le + 1
+    }
+
+    apply_merged_deletions(text, del)
+}
+
+// ---------- Rule 26: consecutive-blank-lines (post-rule) ----------
+
+pub fn apply_consecutive_blank_lines(text: str, doc: ParsedDoc) -> str {
+    let mask = IG_CUSTOM_IGNORE | IG_CODE | IG_MATH | IG_YAML | IG_LINK | IG_WIKI_LINK | IG_TAG
+    let proj = doc.projection_for(text, mask)
+    let ptxt = proj.text.clone()
+    let bs: [u8] = ptxt
+    let n = bs.len
+    let reps: Vec<Replacement> = []
+    let i: u64 = 0
+    while i < n {
+        if bs[i] == 10 {
+            let p = i + 1
+            let count: u64 = 1
+            loop {
+                let ws_end = p
+                while ws_end < n && bs[ws_end] != 10 {
+                    let d = std.text.decode_char(ptxt, ws_end)
+                    if !is_blank_line_ws(d.c) {
+                        break
+                    }
+                    ws_end += d.len
+                }
+                if ws_end < n && bs[ws_end] == 10 {
+                    count += 1
+                    p = ws_end + 1
+                    continue
+                }
+                break
+            }
+            if count >= 2 {
+                if (proj.edit_range_to_source(i, p)) is .Some(sr) {
+                    reps.push(Replacement { start: sr.start, end: sr.end, value: "\n\n" })
+                }
+                i = p - 1
+                continue
+            }
+        }
+        i += 1
+    }
+    apply_replacements(text, reps)
+}

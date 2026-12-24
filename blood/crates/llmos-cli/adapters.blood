@@ -192,3 +192,39 @@ pub layer QmdDocumentVectors: llmos_vault.DocumentVectors needs { std.sys.Env, s
         }
     }
 }
+
+/// Real `llmos_sources.FrontmatterEmitter` backed by `llmos_frontmatter` (canonical failsafe YAML).
+pub layer RealSourcesFrontmatter: llmos_sources.FrontmatterEmitter {
+    fn emit(props: Vec<llmos_sources.ManifestProp>, body: str) -> str {
+        let entries: Vec<llmos_frontmatter.PropertyEntry> = []
+        for p in props {
+            entries.push(llmos_frontmatter.PropertyEntry {
+                key: p.key.clone()
+                value: llmos_frontmatter.PropertyValue.Str(p.value.clone())
+            })
+        }
+        let fm_props = llmos_frontmatter.Properties.from_entries(move entries)
+        let fm = llmos_frontmatter.Frontmatter.create(fm_props, body)
+        match (try fm.to_string()) {
+            .Ok(rendered) => rendered
+            .Err(_) => llmos_sources.default_emit_frontmatter(props, body)
+        }
+    }
+    fn read_prop(note: str, key: str) -> Option<str> {
+        let parsed = llmos_frontmatter.read_lenient(note)
+        match parsed.properties.get_view(key) {
+            .Some(.Str(s)) => .Some(s.clone())
+            _ => .None
+        }
+    }
+    fn body_of(note: str) -> str {
+        llmos_frontmatter.read_lenient(note).body
+    }
+}
+
+/// Real `llmos_sources.PdfConverter` invoking `cmd` (resolved from `LLMOS_MINERU` or `"mineru-kit"`).
+pub layer LiveMineruPdfConverter(cmd: str): llmos_sources.PdfConverter needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    fn convert(pdf: Vec<u8>) -> llmos_sources.PdfConversion fails { llmos_sources.SourceRefused } {
+        llmos_sources.mineru_convert(cmd, pdf)?
+    }
+}

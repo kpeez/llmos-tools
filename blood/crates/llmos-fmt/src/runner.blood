@@ -1,0 +1,216 @@
+namespace llmos_fmt
+
+pub const MAX_PASSES: u64 = 5
+
+priv fn run_if_enabled(enabled: bool, disabled: Vec<str>, alias: str) -> bool {
+    enabled && !is_rule_disabled(disabled, alias)
+}
+
+pub fn lint_text(text: str, cfg: Config) -> str fails { LintError } {
+    let (disabled, skip_file) = get_disabled_rules(text)
+    if skip_file {
+        return text.clone()
+    }
+
+    let cur = text.clone()
+
+    // --- Pre-rules (runBeforeRegularRules) ---
+    if run_if_enabled(cfg.format_tags_in_yaml, disabled, "format-tags-in-yaml") {
+        cur = apply_format_tags_in_yaml(cur)
+    }
+
+    // --- Regular rules (sorted by RuleType then settingsKey, matching RulesRunner) ---
+    // YAML
+    if run_if_enabled(cfg.dedupe_yaml_array_values, disabled, "dedupe-yaml-array-values") {
+        cur = apply_dedupe_yaml_array_values(cur, cfg)?
+    }
+
+    // Parse doc once and only re-parse when a rule actually modifies `cur`.
+    let doc = parse_doc(cur)
+
+    // Heading
+    if run_if_enabled(cfg.header_increment, disabled, "header-increment") {
+        let next = apply_header_increment(cur, doc, cfg.header_increment_start_at_h2)
+        if next != cur {
+            cur = next
+            doc = parse_doc(cur)
+        }
+    }
+    if run_if_enabled(cfg.remove_trailing_punctuation_in_heading, disabled, "remove-trailing-punctuation-in-heading") {
+        let next = apply_remove_trailing_punctuation_in_heading(cur, doc, cfg.heading_punctuation_to_remove)
+        if next != cur {
+            cur = next
+            doc = parse_doc(cur)
+        }
+    }
+
+    // Content
+    if run_if_enabled(cfg.convert_bullet_list_markers, disabled, "convert-bullet-list-markers") {
+        let next = apply_convert_bullet_list_markers(cur, doc)
+        if next != cur {
+            cur = next
+            doc = parse_doc(cur)
+        }
+    }
+    if run_if_enabled(cfg.emphasis_style, disabled, "emphasis-style") {
+        let next = apply_emphasis_style(cur, doc, cfg.emphasis_style_value)
+        if next != cur {
+            cur = next
+            doc = parse_doc(cur)
+        }
+    }
+    if run_if_enabled(cfg.quote_style, disabled, "quote-style") {
+        let next = apply_quote_style(cur, doc, cfg)
+        if next != cur {
+            cur = next
+            doc = parse_doc(cur)
+        }
+    }
+    if run_if_enabled(cfg.remove_consecutive_list_markers, disabled, "remove-consecutive-list-markers") {
+        let next = apply_remove_consecutive_list_markers(cur, doc)
+        if next != cur {
+            cur = next
+            doc = parse_doc(cur)
+        }
+    }
+    if run_if_enabled(cfg.remove_empty_list_markers, disabled, "remove-empty-list-markers") {
+        let next = apply_remove_empty_list_markers(cur, doc)
+        if next != cur {
+            cur = next
+            doc = parse_doc(cur)
+        }
+    }
+    if run_if_enabled(cfg.remove_multiple_spaces, disabled, "remove-multiple-spaces") {
+        let next = apply_remove_multiple_spaces(cur, doc)
+        if next != cur {
+            cur = next
+            doc = parse_doc(cur)
+        }
+    }
+    if run_if_enabled(cfg.strong_style, disabled, "strong-style") {
+        let next = apply_strong_style(cur, doc, cfg.strong_style_value)
+        if next != cur {
+            cur = next
+            doc = parse_doc(cur)
+        }
+    }
+    if run_if_enabled(cfg.unordered_list_style, disabled, "unordered-list-style") {
+        let next = apply_unordered_list_style(cur, doc, cfg.unordered_list_style_value)
+        if next != cur {
+            cur = next
+            doc = parse_doc(cur)
+        }
+    }
+
+    // Spacing
+    if run_if_enabled(cfg.compact_yaml, disabled, "compact-yaml") {
+        let next = apply_compact_yaml(cur, cfg.compact_yaml_inner_new_lines)
+        if next != cur {
+            cur = next
+            doc = parse_doc(cur)
+        }
+    }
+    if run_if_enabled(cfg.empty_line_around_code_fences, disabled, "empty-line-around-code-fences") {
+        let next = apply_empty_line_around_code_fences(cur, doc)
+        if next != cur {
+            cur = next
+            doc = parse_doc(cur)
+        }
+    }
+    if run_if_enabled(cfg.empty_line_around_math_blocks, disabled, "empty-line-around-math-blocks") {
+        let next = apply_empty_line_around_math_blocks(cur, doc, cfg.common.min_dollar_math_block)
+        if next != cur {
+            cur = next
+            doc = parse_doc(cur)
+        }
+    }
+    if run_if_enabled(cfg.empty_line_around_tables, disabled, "empty-line-around-tables") {
+        let next = apply_empty_line_around_tables(cur, doc)
+        if next != cur {
+            cur = next
+            doc = parse_doc(cur)
+        }
+    }
+    if run_if_enabled(cfg.heading_blank_lines, disabled, "heading-blank-lines") {
+        let next = apply_heading_blank_lines(cur, doc, cfg.heading_blank_lines_bottom, cfg.heading_blank_lines_empty_after_yaml)
+        if next != cur {
+            cur = next
+            doc = parse_doc(cur)
+        }
+    }
+    if run_if_enabled(cfg.line_break_at_document_end, disabled, "line-break-at-document-end") {
+        let next = apply_line_break_at_document_end(cur)
+        if next != cur {
+            cur = next
+            doc = parse_doc(cur)
+        }
+    }
+    if run_if_enabled(cfg.remove_empty_lines_between_lists, disabled, "remove-empty-lines-between-list-markers-and-checklists") {
+        let next = apply_remove_empty_lines_between_lists(cur, doc)
+        if next != cur {
+            cur = next
+            doc = parse_doc(cur)
+        }
+    }
+    if run_if_enabled(cfg.remove_link_spacing, disabled, "remove-link-spacing") {
+        let next = apply_remove_link_spacing(cur, doc)
+        if next != cur {
+            cur = next
+            doc = parse_doc(cur)
+        }
+    }
+    if run_if_enabled(cfg.remove_space_around_characters, disabled, "remove-space-around-characters") {
+        let next = apply_remove_space_around_characters(cur, doc, cfg)
+        if next != cur {
+            cur = next
+            doc = parse_doc(cur)
+        }
+    }
+    if run_if_enabled(cfg.space_after_list_markers, disabled, "space-after-list-markers") {
+        let next = apply_space_after_list_markers(cur, doc)
+        if next != cur {
+            cur = next
+            doc = parse_doc(cur)
+        }
+    }
+
+    // --- Post-rules (runAfterRegularRules) ---
+    if run_if_enabled(cfg.blockquote_style, disabled, "blockquote-style") {
+        let next = apply_blockquote_style(cur, doc, cfg.blockquote_style_value)
+        if next != cur {
+            cur = next
+            doc = parse_doc(cur)
+        }
+    }
+    if run_if_enabled(cfg.trailing_spaces, disabled, "trailing-spaces") {
+        let next = apply_trailing_spaces(cur, doc, cfg.trailing_spaces_two_space_break)
+        if next != cur {
+            cur = next
+            doc = parse_doc(cur)
+        }
+    }
+    if run_if_enabled(cfg.consecutive_blank_lines, disabled, "consecutive-blank-lines") {
+        let next = apply_consecutive_blank_lines(cur, doc)
+        if next != cur {
+            cur = next
+            doc = parse_doc(cur)
+        }
+    }
+    if run_if_enabled(cfg.add_blank_line_after_yaml, disabled, "add-blank-line-after-yaml") {
+        cur = apply_add_blank_line_after_yaml(cur)
+    }
+
+    cur
+}
+
+pub fn settle(text: str, cfg: Config) -> str fails { LintError } {
+    let current = text.clone()
+    for _ in 0..MAX_PASSES {
+        let next = lint_text(current, cfg)?
+        if next == current {
+            return current
+        }
+        current = next
+    }
+    fail LintError { msg: "Linter output did not settle after $MAX_PASSES passes" }
+}

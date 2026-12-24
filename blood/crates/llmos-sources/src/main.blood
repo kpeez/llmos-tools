@@ -1,0 +1,350 @@
+namespace llmos_sources
+
+priv fn write_err(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(msg)
+}
+
+priv fn read_stdin_text() -> str needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.new()
+    while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    buf.to_str()?
+}
+
+// Replays recorded files under `fixtures_root/<host>/<path>` (with optional `.html` fallback)
+priv fn replay_fetch(fixtures_root: str, url: str) -> Fetched needs { std.sys.Fs } {
+    let .Some(u) = parse_url(url) else {
+        return Fetched { status: 404, url: url.clone(), content_type: "text/html", body: [] }
+    }
+    let rel_host = u.host
+    let rel_path = if u.path.starts_with("/") {
+        let pv: view str = u.path[1..u.path.len()]
+        pv.to_owned()
+    } else {
+        u.path
+    }
+    let base = std.path.join(fixtures_root, rel_host)
+    let c1 = std.path.join(base, rel_path)
+    let c2 = "$c1.html"
+    let chosen: Option<str> = .None
+    if has_ext(c1) && (std.sys.Fs.exists(c1) catch { std.sys.IoError { .. } => false }) {
+        chosen = .Some(c1)
+    } else if std.sys.Fs.exists(c2) catch { std.sys.IoError { .. } => false } {
+        chosen = .Some(c2)
+    }
+    let .Some(file) = chosen else {
+        return Fetched { status: 404, url: url.clone(), content_type: "text/html", body: [] }
+    }
+    let body = std.sys.Fs.read(file) catch {
+        std.sys.IoError { .. } => return Fetched { status: 404, url: url.clone(), content_type: "text/html", body: [] },
+    }
+    let ct = if file.ends_with(".html") {
+        "text/html; charset=utf-8"
+    } else if file.ends_with(".jpg") || file.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if file.ends_with(".png") {
+        "image/png"
+    } else if file.ends_with(".pdf") {
+        "application/pdf"
+    } else {
+        "application/octet-stream"
+    }
+    Fetched { status: 200, url: url.clone(), content_type: ct, body }
+}
+
+priv fn has_ext(p: str) -> bool {
+    let leaf = path_leaf(p)
+    leaf.contains(".")
+}
+
+priv fn cmd_check_url(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if args.len() < 2 {
+        write_err("usage: sources-oracle check-url <url> [--ips ip1,ip2]")
+        return 2
+    }
+    let url = args[1].clone()
+    let ips_csv = ""
+    if args.len() >= 4 && args[2] == "--ips" {
+        ips_csv = args[3].clone()
+    }
+    let ips: Vec<str> = []
+    if !ips_csv.is_empty() {
+        for part in ips_csv.split(",") {
+            ips.push(part.trim())
+        }
+    }
+    let host_for_dns = match parse_url(url) {
+        .Some(u) => u.host,
+        .None => "",
+    }
+    let ok = true
+    let err_msg = ""
+    provide { std.sys.Dns.Memory } {
+        if !host_for_dns.is_empty() && !ips.is_empty() {
+            std.sys.DnsTable.set(host_for_dns, ips)
+        }
+        let _ = assert_public_url(url) catch {
+            BlockedUrl { msg } => {
+                ok = false
+                err_msg = msg
+                let empty: Vec<str> = []
+                empty
+            },
+        }
+    }
+    let w = std.json.Writer.new()
+    w.object({ w =>
+        w.field_bool("ok", ok)
+        w.field_str("error", err_msg)
+    })
+    std.sys.Stdio.write_out("${w.finish()}\n") catch { std.sys.IoError { .. } => return 1 }
+    if ok { 0 } else { 1 }
+}
+
+priv fn cmd_html_info(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let base = ""
+    let file = ""
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--base" && i + 1 < args.len() {
+            base = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--file" && i + 1 < args.len() {
+            file = args[i + 1].clone()
+            i += 2
+        } else {
+            write_err("usage: sources-oracle html-info --base URL --file PATH")
+            return 2
+        }
+    }
+    if base.is_empty() || file.is_empty() {
+        write_err("usage: sources-oracle html-info --base URL --file PATH")
+        return 2
+    }
+    let raw = std.sys.Fs.read(file) catch {
+        std.sys.IoError { path, .. } => {
+            write_err("cannot read $path")
+            return 1
+        },
+    }
+    let html = decode_page(raw.view_of(), "text/html")
+    let figs = captioned_figures(html, base)
+    let wlic = web_licence(html, base)
+    let alic = arxiv_licence(html, base)
+    let sver = shown_version(html)
+    let vwords = visible_words(html)
+    let sels = [".article.fulltext-view", "[role=main]", "main", "article"]
+    let w = std.json.Writer.new()
+    w.object({ w =>
+        w.field_u64("visible_words", vwords)
+        w.field_str("web_licence", wlic)
+        w.field_str("arxiv_licence", alic)
+        match sver {
+            .Some(v) => w.field_str("shown_version", v),
+            .None => { w.key("shown_version"); w.null() },
+        }
+        w.key("figures")
+        w.array({ w =>
+            for f in figs {
+                w.object({ w =>
+                    w.field_str("caption", f.caption)
+                    w.key("images")
+                    w.array({ w =>
+                        for img in f.images { w.str(img) }
+                    })
+                })
+            }
+        })
+        w.key("containers")
+        w.array({ w =>
+            for s in sels {
+                if extract_container_html(html, s).is_some() {
+                    w.str(s)
+                }
+            }
+        })
+    })
+    std.sys.Stdio.write_out("${w.finish()}\n") catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+priv fn cmd_rewrite_images(args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if args.len() < 3 || args[1] != "--assets" {
+        write_err("usage: sources-oracle rewrite-images --assets JSON < TEXT")
+        return 2
+    }
+    let assets: Map<str, str> = Map.new()
+    let jbs: [u8] = args[2]
+    let cur = std.json.Cursor.new(jbs)
+    loop {
+        let nxt = cur.next_field() catch {
+            std.json.Bad { .. } => {
+                write_err("invalid --assets JSON")
+                return 2
+            },
+        }
+        let .Some(f) = nxt else { break }
+        let k = f.key_str() catch { std.json.Bad { .. } => return 2 }
+        let v = f.value.as_str() catch { std.json.Bad { .. } => return 2 }
+        assets.insert(k, v)
+    }
+    let text = read_stdin_text() catch {
+        std.sys.IoError { .. } => { write_err("stdin io error"); return 1 },
+        std.Malformed { .. } => { write_err("stdin invalid utf-8"); return 1 },
+    }
+    let out = point_images_at_assets(unwrap_bracketed_alts(text), assets)
+    std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+priv fn cmd_pdf_text(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let sid = ""
+    let jpath = ""
+    let mpath = ""
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--source-id" && i + 1 < args.len() {
+            sid = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--json" && i + 1 < args.len() {
+            jpath = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--markdown" && i + 1 < args.len() {
+            mpath = args[i + 1].clone()
+            i += 2
+        } else {
+            write_err("usage: sources-oracle pdf-text --source-id ID --json PATH --markdown PATH")
+            return 2
+        }
+    }
+    if sid.is_empty() || jpath.is_empty() || mpath.is_empty() {
+        write_err("usage: sources-oracle pdf-text --source-id ID --json PATH --markdown PATH")
+        return 2
+    }
+    let sc_text = std.sys.Fs.read_text(jpath) catch {
+        std.sys.IoError { .. } => { write_err("cannot read $jpath"); return 1 },
+        std.Malformed { .. } => { write_err("invalid utf-8 in $jpath"); return 1 },
+    }
+    let md = std.sys.Fs.read_text(mpath) catch {
+        std.sys.IoError { .. } => { write_err("cannot read $mpath"); return 1 },
+        std.Malformed { .. } => { write_err("invalid utf-8 in $mpath"); return 1 },
+    }
+    let structured = parse_structured_json(sc_text) catch {
+        SourceRefused { msg } => { write_err(msg)
+        return 1 },
+    }
+    let images: Vec<PdfImageEntry> = []
+    for p in structured.pages {
+        for b in p.blocks {
+            if b.image_source is .Some(src) {
+                images.push(PdfImageEntry { path: src.clone(), bytes: [] })
+            }
+        }
+    }
+    let conv_name = mineru_name(structured)
+    let pt = pdf_text(PdfConversion { markdown: md, structured, images }, sid)
+    let w = std.json.Writer.new()
+    w.object({ w =>
+        w.field_str("converter", conv_name)
+        w.field_u64("figures", pt.figures)
+        w.field_str("text", pt.text)
+        w.key("assets")
+        w.array({ w => for a in pt.assets { w.str(a.name) } })
+        w.key("skipped")
+        w.array({ w => for s in pt.skipped { w.str(s) } })
+    })
+    std.sys.Stdio.write_out("${w.finish()}\n") catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+priv layer ReplayFetcher(fixtures: str): Fetcher needs { std.sys.Fs } {
+    fn fetch(url: str) -> Fetched fails { BlockedUrl, SourceRefused } {
+        replay_fetch(fixtures, url)
+    }
+}
+
+priv layer StubPdf: PdfConverter {
+    fn convert(_pdf: Vec<u8>) -> PdfConversion fails { SourceRefused } {
+        fail SourceRefused { msg: "stub pdf converter" }
+    }
+}
+
+priv fn cmd_replay(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let vault = ""
+    let fixtures = ""
+    let target = ""
+    let today = "2026-10-01"
+    let i: u64 = 1
+    while i < args.len() {
+        if args[i] == "--vault" && i + 1 < args.len() {
+            vault = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--fixtures" && i + 1 < args.len() {
+            fixtures = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--target" && i + 1 < args.len() {
+            target = args[i + 1].clone()
+            i += 2
+        } else if args[i] == "--today" && i + 1 < args.len() {
+            today = args[i + 1].clone()
+            i += 2
+        } else {
+            write_err("usage: sources-oracle replay --vault DIR --fixtures DIR --target ARG [--today YYYY-MM-DD]")
+            return 2
+        }
+    }
+    if vault.is_empty() || fixtures.is_empty() || target.is_empty() {
+        write_err("usage: sources-oracle replay --vault DIR --fixtures DIR --target ARG [--today YYYY-MM-DD]")
+        return 2
+    }
+    let res_opt: Option<CaptureResult> = .None
+    let err_msg = ""
+    provide { ReplayFetcher(fixtures), HtmlExtractor.Live, StubPdf, FrontmatterEmitter.Default } {
+        try {
+            let r = capture_source(vault, target, CaptureOptions { origin: .None, licence: .None }, today, "defuddle@oracle")?
+            res_opt = .Some(r)
+        } catch {
+            BlockedUrl { msg } => { err_msg = msg },
+            SourceRefused { msg } => { err_msg = msg },
+        }
+    }
+    let .Some(res) = res_opt else {
+        write_err(err_msg)
+        return 1
+    }
+    let w = std.json.Writer.new()
+    w.object({ w =>
+        w.field_str("status", res.status)
+        w.field_str("folder", res.folder)
+        w.field_str("source_id", res.source_id)
+        w.field_u64("figures", res.figures)
+        w.key("skipped")
+        w.array({ w => for s in res.skipped { w.str(s) } })
+        w.key("warnings")
+        w.array({ w => for wn in res.warnings { w.str(wn) } })
+    })
+    std.sys.Stdio.write_out("${w.finish()}\n") catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let args = std.os.args()
+    if args.is_empty() {
+        write_err("usage: sources-oracle <check-url|html-info|rewrite-images|pdf-text|replay> ...")
+        return 2
+    }
+    let cmd = args[0]
+    if cmd == "check-url" {
+        cmd_check_url(args)
+    } else if cmd == "html-info" {
+        cmd_html_info(args)
+    } else if cmd == "rewrite-images" {
+        cmd_rewrite_images(args)
+    } else if cmd == "pdf-text" {
+        cmd_pdf_text(args)
+    } else if cmd == "replay" {
+        cmd_replay(args)
+    } else {
+        write_err("unknown command '$cmd'")
+        2
+    }
+}

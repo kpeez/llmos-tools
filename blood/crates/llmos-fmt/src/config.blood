@@ -1,0 +1,414 @@
+namespace llmos_fmt
+
+@derive(std.Eq, std.Show)
+pub struct ConfigError {
+    pub msg: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct LintError {
+    pub msg: str,
+}
+
+pub struct FileIgnorePattern {
+    pub match_pat: str,
+    pub flags: str,
+}
+
+pub struct CommonStyles {
+    pub alias_array_style: str,
+    pub tag_array_style: str,
+    pub default_array_style: str,
+    pub min_dollar_math_block: u64,
+    pub escape_character: str,
+    pub remove_unnecessary_escape_multi: bool,
+}
+
+pub struct Config {
+    pub folders_to_ignore: Vec<str>,
+    pub files_to_ignore: Vec<FileIgnorePattern>,
+    pub common: CommonStyles,
+
+    // YAML rules
+    pub add_blank_line_after_yaml: bool,
+    pub dedupe_yaml_array_values: bool,
+    pub dedupe_alias_key: bool,
+    pub dedupe_tag_key: bool,
+    pub dedupe_array_keys: bool,
+    pub dedupe_ignore_keys: Vec<str>,
+    pub format_tags_in_yaml: bool,
+    pub compact_yaml: bool,
+    pub compact_yaml_inner_new_lines: bool,
+
+    // Heading rules
+    pub header_increment: bool,
+    pub header_increment_start_at_h2: bool,
+    pub remove_trailing_punctuation_in_heading: bool,
+    pub heading_punctuation_to_remove: str,
+
+    // Content rules
+    pub blockquote_style: bool,
+    pub blockquote_style_value: str,
+    pub convert_bullet_list_markers: bool,
+    pub emphasis_style: bool,
+    pub emphasis_style_value: str,
+    pub quote_style: bool,
+    pub single_quote_enabled: bool,
+    pub single_quote_style: str,
+    pub double_quote_enabled: bool,
+    pub double_quote_style: str,
+    pub remove_consecutive_list_markers: bool,
+    pub remove_empty_list_markers: bool,
+    pub remove_multiple_spaces: bool,
+    pub strong_style: bool,
+    pub strong_style_value: str,
+    pub unordered_list_style: bool,
+    pub unordered_list_style_value: str,
+
+    // Spacing rules
+    pub consecutive_blank_lines: bool,
+    pub empty_line_around_code_fences: bool,
+    pub empty_line_around_math_blocks: bool,
+    pub empty_line_around_tables: bool,
+    pub heading_blank_lines: bool,
+    pub heading_blank_lines_bottom: bool,
+    pub heading_blank_lines_empty_after_yaml: bool,
+    pub line_break_at_document_end: bool,
+    pub remove_empty_lines_between_lists: bool,
+    pub remove_link_spacing: bool,
+    pub remove_space_around_characters: bool,
+    pub rsac_fullwidth_forms: bool,
+    pub rsac_cjk_symbols: bool,
+    pub rsac_dashes: bool,
+    pub rsac_other_symbols: str,
+    pub space_after_list_markers: bool,
+    pub trailing_spaces: bool,
+    pub trailing_spaces_two_space_break: bool,
+}
+
+pub fn default_config() -> Config {
+    Config {
+        folders_to_ignore: [],
+        files_to_ignore: [],
+        common: CommonStyles {
+            alias_array_style: "single-line",
+            tag_array_style: "single-line",
+            default_array_style: "single-line",
+            min_dollar_math_block: 2,
+            escape_character: "\"",
+            remove_unnecessary_escape_multi: false,
+        },
+        add_blank_line_after_yaml: false,
+        dedupe_yaml_array_values: false,
+        dedupe_alias_key: true,
+        dedupe_tag_key: true,
+        dedupe_array_keys: true,
+        dedupe_ignore_keys: [],
+        format_tags_in_yaml: false,
+        compact_yaml: false,
+        compact_yaml_inner_new_lines: false,
+        header_increment: false,
+        header_increment_start_at_h2: false,
+        remove_trailing_punctuation_in_heading: false,
+        heading_punctuation_to_remove: ".,;:!。，；：！",
+        blockquote_style: false,
+        blockquote_style_value: "space",
+        convert_bullet_list_markers: false,
+        emphasis_style: false,
+        emphasis_style_value: "consistent",
+        quote_style: false,
+        single_quote_enabled: true,
+        single_quote_style: "''",
+        double_quote_enabled: true,
+        double_quote_style: "\"\"",
+        remove_consecutive_list_markers: false,
+        remove_empty_list_markers: false,
+        remove_multiple_spaces: false,
+        strong_style: false,
+        strong_style_value: "consistent",
+        unordered_list_style: false,
+        unordered_list_style_value: "consistent",
+        consecutive_blank_lines: false,
+        empty_line_around_code_fences: false,
+        empty_line_around_math_blocks: false,
+        empty_line_around_tables: false,
+        heading_blank_lines: false,
+        heading_blank_lines_bottom: true,
+        heading_blank_lines_empty_after_yaml: true,
+        line_break_at_document_end: false,
+        remove_empty_lines_between_lists: false,
+        remove_link_spacing: false,
+        remove_space_around_characters: false,
+        rsac_fullwidth_forms: true,
+        rsac_cjk_symbols: true,
+        rsac_dashes: true,
+        rsac_other_symbols: "",
+        space_after_list_markers: false,
+        trailing_spaces: false,
+        trailing_spaces_two_space_break: false,
+    }
+}
+
+priv fn is_paste_only_rule(alias: str) -> bool {
+    alias == "add-blockquote-indentation-on-paste"
+        || alias == "prevent-double-checklist-indicator-on-paste"
+        || alias == "prevent-double-list-item-indicator-on-paste"
+        || alias == "proper-ellipsis-on-paste"
+        || alias == "remove-hyphens-on-paste"
+        || alias == "remove-leading-or-trailing-whitespace-on-paste"
+        || alias == "remove-leftover-footnotes-from-quote-on-paste"
+        || alias == "remove-multiple-blank-lines-on-paste"
+}
+
+priv fn read_str_array(c: std.json.Cursor, label: str) -> Vec<str> fails { ConfigError } {
+    let cur = c
+    let out: Vec<str> = []
+    loop {
+        let nxt = cur.next_elem() catch { std.json.Bad { .. } => fail ConfigError { msg: "invalid array for $label" } }
+        let .Some(elem) = nxt else { break }
+        let s = elem.as_str() catch { std.json.Bad { .. } => fail ConfigError { msg: "expected string in $label" } }
+        out.push(s)
+    }
+    out
+}
+
+priv fn req_bool(c: std.json.Cursor, key: str, rule: str) -> bool fails { ConfigError } {
+    let f = c.get_field(key) catch { std.json.Bad { .. } => fail ConfigError { msg: "invalid JSON in rule '$rule'" } }
+    let .Some(v) = f else { fail ConfigError { msg: "missing option '$key' in rule '$rule'" } }
+    v.as_bool() catch { std.json.Bad { .. } => fail ConfigError { msg: "expected bool for '$key' in rule '$rule'" } }
+}
+
+priv fn req_str(c: std.json.Cursor, key: str, rule: str) -> str fails { ConfigError } {
+    let f = c.get_field(key) catch { std.json.Bad { .. } => fail ConfigError { msg: "invalid JSON in rule '$rule'" } }
+    let .Some(v) = f else { fail ConfigError { msg: "missing option '$key' in rule '$rule'" } }
+    v.as_str() catch { std.json.Bad { .. } => fail ConfigError { msg: "expected string for '$key' in rule '$rule'" } }
+}
+
+priv fn req_str_array(c: std.json.Cursor, key: str, rule: str) -> Vec<str> fails { ConfigError } {
+    let f = c.get_field(key) catch { std.json.Bad { .. } => fail ConfigError { msg: "invalid JSON in rule '$rule'" } }
+    let .Some(v) = f else { fail ConfigError { msg: "missing option '$key' in rule '$rule'" } }
+    read_str_array(v, "$rule.$key")?
+}
+
+pub fn load_config_json(json_text: str) -> Config fails { ConfigError } {
+    let bs: [u8] = json_text
+    let root = std.json.Cursor.new(bs)
+    let root_kind = root.kind() catch { std.json.Bad { .. } => fail ConfigError { msg: "data.json is not valid JSON" } }
+    if root_kind != .Object {
+        fail ConfigError { msg: "data.json is not a JSON object" }
+    }
+
+    let cfg = default_config()
+
+    // foldersToIgnore
+    let f_folders = root.get_field("foldersToIgnore") catch { std.json.Bad { .. } => fail ConfigError { msg: "invalid foldersToIgnore" } }
+    if (f_folders) is .Some(v) {
+        cfg.folders_to_ignore = read_str_array(v, "foldersToIgnore")?
+    }
+
+    // filesToIgnore
+    let f_files = root.get_field("filesToIgnore") catch { std.json.Bad { .. } => fail ConfigError { msg: "invalid filesToIgnore" } }
+    if (f_files) is .Some(v) {
+        let cur = v
+        loop {
+            let nxt = cur.next_elem() catch { std.json.Bad { .. } => fail ConfigError { msg: "invalid filesToIgnore entry" } }
+            let .Some(elem) = nxt else { break }
+            let m = elem.opt_str("match") catch { std.json.Bad { .. } => fail ConfigError { msg: "invalid filesToIgnore.match" } }
+            let fl = elem.opt_str("flags") catch { std.json.Bad { .. } => fail ConfigError { msg: "invalid filesToIgnore.flags" } }
+            if m is .Some(mp) {
+                if !mp.is_empty() {
+                    fail ConfigError { msg: "unsupported filesToIgnore regex pattern '$mp'" }
+                }
+                let _ = fl
+            }
+        }
+    }
+
+    // customRegexes
+    let f_custom = root.get_field("customRegexes") catch { std.json.Bad { .. } => fail ConfigError { msg: "invalid customRegexes" } }
+    if (f_custom) is .Some(v) {
+        let cur = v
+        loop {
+            let nxt = cur.next_elem() catch { std.json.Bad { .. } => fail ConfigError { msg: "invalid customRegexes entry" } }
+            let .Some(elem) = nxt else { break }
+            let en = elem.bool_or("enabled", false) catch { std.json.Bad { .. } => fail ConfigError { msg: "invalid customRegexes.enabled" } }
+            if en {
+                fail ConfigError { msg: "unsupported enabled customRegexes entry in data.json" }
+            }
+        }
+    }
+
+    // commonStyles
+    let f_common = root.get_field("commonStyles") catch { std.json.Bad { .. } => fail ConfigError { msg: "invalid commonStyles" } }
+    if (f_common) is .Some(cs) {
+        cfg.common.alias_array_style = cs.str_or("aliasArrayStyle", "single-line") catch { std.json.Bad { .. } => fail ConfigError { msg: "invalid commonStyles.aliasArrayStyle" } }
+        cfg.common.tag_array_style = cs.str_or("tagArrayStyle", "single-line") catch { std.json.Bad { .. } => fail ConfigError { msg: "invalid commonStyles.tagArrayStyle" } }
+        cfg.common.default_array_style = cs.str_or("defaultArrayStyle", "single-line") catch { std.json.Bad { .. } => fail ConfigError { msg: "invalid commonStyles.defaultArrayStyle" } }
+        cfg.common.min_dollar_math_block = cs.u64_or("minimumNumberOfDollarSignsToBeAMathBlock", 2) catch { std.json.Bad { .. } => fail ConfigError { msg: "invalid commonStyles.minimumNumberOfDollarSignsToBeAMathBlock" } }
+        cfg.common.escape_character = cs.str_or("escapeCharacter", "\"") catch { std.json.Bad { .. } => fail ConfigError { msg: "invalid commonStyles.escapeCharacter" } }
+        cfg.common.remove_unnecessary_escape_multi = cs.bool_or("removeUnnecessaryEscapeCharsForMultiLineArrays", false) catch { std.json.Bad { .. } => fail ConfigError { msg: "invalid commonStyles.removeUnnecessaryEscapeCharsForMultiLineArrays" } }
+    }
+
+    // ruleConfigs
+    let f_rules = root.get_field("ruleConfigs") catch { std.json.Bad { .. } => fail ConfigError { msg: "invalid ruleConfigs" } }
+    let .Some(rc) = f_rules else {
+        fail ConfigError { msg: "data.json has no ruleConfigs object" }
+    }
+    let rc_kind = rc.kind() catch { std.json.Bad { .. } => fail ConfigError { msg: "ruleConfigs is not valid JSON" } }
+    if rc_kind != .Object {
+        fail ConfigError { msg: "ruleConfigs is not a JSON object" }
+    }
+
+    let rcur = rc
+    loop {
+        let nxt = rcur.next_field() catch { std.json.Bad { .. } => fail ConfigError { msg: "invalid entry in ruleConfigs" } }
+        let .Some(field) = nxt else { break }
+        let alias = field.key_str() catch { std.json.Bad { .. } => fail ConfigError { msg: "invalid rule key in ruleConfigs" } }
+        let val = field.value
+        let val_kind = val.kind() catch { std.json.Bad { .. } => fail ConfigError { msg: "invalid rule config for '$alias'" } }
+        if val_kind != .Object {
+            fail ConfigError { msg: "rule config for '$alias' is not an object" }
+        }
+        let enabled = val.bool_or("enabled", false) catch { std.json.Bad { .. } => fail ConfigError { msg: "invalid enabled flag for '$alias'" } }
+        if !enabled {
+            continue
+        }
+        if is_paste_only_rule(alias) {
+            continue
+        }
+        if alias == "add-blank-line-after-yaml" {
+            cfg.add_blank_line_after_yaml = true
+        } else if alias == "dedupe-yaml-array-values" {
+            cfg.dedupe_yaml_array_values = true
+            cfg.dedupe_alias_key = req_bool(val, "dedupe-alias-key", alias)?
+            cfg.dedupe_tag_key = req_bool(val, "dedupe-tag-key", alias)?
+            cfg.dedupe_array_keys = req_bool(val, "dedupe-array-keys", alias)?
+            cfg.dedupe_ignore_keys = req_str_array(val, "ignore-keys", alias)?
+        } else if alias == "format-tags-in-yaml" {
+            cfg.format_tags_in_yaml = true
+        } else if alias == "compact-yaml" {
+            cfg.compact_yaml = true
+            cfg.compact_yaml_inner_new_lines = req_bool(val, "inner-new-lines", alias)?
+        } else if alias == "header-increment" {
+            cfg.header_increment = true
+            cfg.header_increment_start_at_h2 = req_bool(val, "start-at-h2", alias)?
+        } else if alias == "remove-trailing-punctuation-in-heading" {
+            cfg.remove_trailing_punctuation_in_heading = true
+            cfg.heading_punctuation_to_remove = req_str(val, "punctuation-to-remove", alias)?
+        } else if alias == "blockquote-style" {
+            cfg.blockquote_style = true
+            let s = req_str(val, "style", alias)?
+            if s != "space" && s != "no space" {
+                fail ConfigError { msg: "invalid style '$s' for rule '$alias' (expected 'space' or 'no space')" }
+            }
+            cfg.blockquote_style_value = s
+        } else if alias == "convert-bullet-list-markers" {
+            cfg.convert_bullet_list_markers = true
+        } else if alias == "emphasis-style" {
+            cfg.emphasis_style = true
+            let s = req_str(val, "style", alias)?
+            if s != "consistent" && s != "asterisk" && s != "underscore" {
+                fail ConfigError { msg: "invalid style '$s' for rule '$alias' (expected 'consistent', 'asterisk', or 'underscore')" }
+            }
+            cfg.emphasis_style_value = s
+        } else if alias == "quote-style" {
+            cfg.quote_style = true
+            cfg.single_quote_enabled = req_bool(val, "single-quote-enabled", alias)?
+            let sq = req_str(val, "single-quote-style", alias)?
+            if sq != "''" && sq != "‘’" {
+                fail ConfigError { msg: "invalid single-quote-style '$sq' for rule '$alias'" }
+            }
+            cfg.single_quote_style = sq
+            cfg.double_quote_enabled = req_bool(val, "double-quote-enabled", alias)?
+            let dq = req_str(val, "double-quote-style", alias)?
+            if dq != "\"\"" && dq != "“”" {
+                fail ConfigError { msg: "invalid double-quote-style '$dq' for rule '$alias'" }
+            }
+            cfg.double_quote_style = dq
+        } else if alias == "remove-consecutive-list-markers" {
+            cfg.remove_consecutive_list_markers = true
+        } else if alias == "remove-empty-list-markers" {
+            cfg.remove_empty_list_markers = true
+        } else if alias == "remove-multiple-spaces" {
+            cfg.remove_multiple_spaces = true
+        } else if alias == "strong-style" {
+            cfg.strong_style = true
+            let s = req_str(val, "style", alias)?
+            if s != "consistent" && s != "asterisk" && s != "underscore" {
+                fail ConfigError { msg: "invalid style '$s' for rule '$alias' (expected 'consistent', 'asterisk', or 'underscore')" }
+            }
+            cfg.strong_style_value = s
+        } else if alias == "unordered-list-style" {
+            cfg.unordered_list_style = true
+            let s = req_str(val, "list-style", alias)?
+            if s != "-" && s != "*" && s != "+" && s != "consistent" {
+                fail ConfigError { msg: "invalid list-style '$s' for rule '$alias' (expected '-', '*', '+', or 'consistent')" }
+            }
+            cfg.unordered_list_style_value = s
+        } else if alias == "consecutive-blank-lines" {
+            cfg.consecutive_blank_lines = true
+        } else if alias == "empty-line-around-code-fences" {
+            cfg.empty_line_around_code_fences = true
+        } else if alias == "empty-line-around-math-blocks" {
+            cfg.empty_line_around_math_blocks = true
+        } else if alias == "empty-line-around-tables" {
+            cfg.empty_line_around_tables = true
+        } else if alias == "heading-blank-lines" {
+            cfg.heading_blank_lines = true
+            cfg.heading_blank_lines_bottom = req_bool(val, "bottom", alias)?
+            cfg.heading_blank_lines_empty_after_yaml = req_bool(val, "empty-line-after-yaml", alias)?
+        } else if alias == "line-break-at-document-end" {
+            cfg.line_break_at_document_end = true
+        } else if alias == "remove-empty-lines-between-list-markers-and-checklists" {
+            cfg.remove_empty_lines_between_lists = true
+        } else if alias == "remove-link-spacing" {
+            cfg.remove_link_spacing = true
+        } else if alias == "remove-space-around-characters" {
+            cfg.remove_space_around_characters = true
+            cfg.rsac_fullwidth_forms = req_bool(val, "include-fullwidth-forms", alias)?
+            cfg.rsac_cjk_symbols = req_bool(val, "include-cjk-symbols-and-punctuation", alias)?
+            cfg.rsac_dashes = req_bool(val, "include-dashes", alias)?
+            cfg.rsac_other_symbols = req_str(val, "other-symbols", alias)?
+        } else if alias == "space-after-list-markers" {
+            cfg.space_after_list_markers = true
+        } else if alias == "trailing-spaces" {
+            cfg.trailing_spaces = true
+            cfg.trailing_spaces_two_space_break = req_bool(val, "two-space-line-break", alias)?
+        } else {
+            fail ConfigError { msg: "unsupported enabled rule '$alias' in obsidian-linter data.json" }
+        }
+    }
+
+    cfg
+}
+
+priv fn trim_slashes(s: str) -> str {
+    let bs: [u8] = s
+    let n: u64 = bs.len
+    let lo: u64 = 0
+    while lo < n && bs[lo] == 47 {
+        lo += 1
+    }
+    let hi: u64 = n
+    while hi > lo && bs[hi - 1] == 47 {
+        hi -= 1
+    }
+    let out: view str = s[lo..hi]
+    out.to_owned()
+}
+
+pub fn skip_reason(rel_path: str, cfg: Config) -> Option<str> {
+    if rel_path.starts_with("raw/") {
+        return .Some("captured source")
+    }
+    for folder in cfg.folders_to_ignore {
+        let trimmed = trim_slashes(folder)
+        if !trimmed.is_empty() {
+            let prefix = "$trimmed/"
+            if rel_path.starts_with(prefix) {
+                return .Some("in the Linter's folders to ignore")
+            }
+        }
+    }
+    .None
+}

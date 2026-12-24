@@ -1,0 +1,392 @@
+namespace llmos_sources
+
+pub struct StructuredBlock {
+    pub block_type: str,
+    pub captions: Vec<str>,
+    pub image_source: Option<str>,
+}
+
+pub struct StructuredPage {
+    pub page_idx: u64,
+    pub blocks: Vec<StructuredBlock>,
+}
+
+pub struct StructuredContent {
+    pub pages: Vec<StructuredPage>,
+    pub producer_version: str,
+    pub doc_title: Option<str>,
+    pub mineru_tier: str,
+}
+
+pub struct AssetEntry {
+    pub name: str,
+    pub bytes: Vec<u8>,
+}
+
+pub struct PdfImageEntry {
+    pub path: str,
+    pub bytes: Vec<u8>,
+}
+
+pub struct PdfConversion {
+    pub markdown: str,
+    pub structured: StructuredContent,
+    pub images: Vec<PdfImageEntry>,
+}
+
+pub struct PdfFigure {
+    pub caption: str,
+    pub images: Vec<str>,
+}
+
+pub struct PdfText {
+    pub text: str,
+    pub figures: u64,
+    pub assets: Vec<AssetEntry>,
+    pub skipped: Vec<str>,
+}
+
+pub shareable service PdfConverter {
+    fn convert(pdf: Vec<u8>) -> PdfConversion fails { SourceRefused };
+}
+
+pub const MINERU_TIMEOUT_NS: u64 = 1800000000000 // 30 minutes
+pub const UNZIP_TIMEOUT_NS: u64 = 60000000000    // 60 seconds
+
+pub fn parse_structured_json(json_text: str) -> StructuredContent fails { SourceRefused } {
+    let bs: [u8] = json_text
+    let root = std.json.Cursor.new(bs)
+    let root_kind = root.kind() catch {
+        std.json.Bad { .. } => fail SourceRefused { msg: "MinerU wrote a structured_content.json this version cannot read: invalid JSON" },
+    }
+    if root_kind != .Object {
+        fail SourceRefused { msg: "MinerU wrote a structured_content.json this version cannot read: expected object" }
+    }
+
+    // metadata.producer.version, metadata.document.title
+    let meta = root.field("metadata") catch {
+        std.json.Bad { .. } => fail SourceRefused { msg: "MinerU wrote a structured_content.json this version cannot read: missing metadata" },
+    }
+    let prod = meta.field("producer") catch {
+        std.json.Bad { .. } => fail SourceRefused { msg: "MinerU wrote a structured_content.json this version cannot read: missing metadata.producer" },
+    }
+    let producer_version = prod.field("version") catch {
+        std.json.Bad { .. } => fail SourceRefused { msg: "MinerU wrote a structured_content.json this version cannot read: missing metadata.producer.version" },
+    }
+    let pv_str = producer_version.as_str() catch {
+        std.json.Bad { .. } => fail SourceRefused { msg: "MinerU wrote a structured_content.json this version cannot read: invalid version" },
+    }
+    let doc_title: Option<str> = .None
+    let opt_doc = meta.get_field("document") catch {
+        std.json.Bad { .. } => fail SourceRefused { msg: "MinerU wrote a structured_content.json this version cannot read: invalid metadata.document" },
+    }
+    if opt_doc is .Some(dc) {
+        doc_title = dc.opt_str("title") catch {
+            std.json.Bad { .. } => fail SourceRefused { msg: "MinerU wrote a structured_content.json this version cannot read: invalid document.title" },
+        }
+    }
+
+    // extensions.mineru.tier
+    let ext = root.field("extensions") catch {
+        std.json.Bad { .. } => fail SourceRefused { msg: "MinerU wrote a structured_content.json this version cannot read: missing extensions" },
+    }
+    let mex = ext.field("mineru") catch {
+        std.json.Bad { .. } => fail SourceRefused { msg: "MinerU wrote a structured_content.json this version cannot read: missing extensions.mineru" },
+    }
+    let tier_cur = mex.field("tier") catch {
+        std.json.Bad { .. } => fail SourceRefused { msg: "MinerU wrote a structured_content.json this version cannot read: missing extensions.mineru.tier" },
+    }
+    let mineru_tier = tier_cur.as_str() catch {
+        std.json.Bad { .. } => fail SourceRefused { msg: "MinerU wrote a structured_content.json this version cannot read: invalid tier" },
+    }
+
+    // pages
+    let pages_cur = root.field("pages") catch {
+        std.json.Bad { .. } => fail SourceRefused { msg: "MinerU wrote a structured_content.json this version cannot read: missing pages" },
+    }
+    let pages: Vec<StructuredPage> = []
+    let pc = pages_cur
+    loop {
+        let nxt_p = pc.next_elem() catch {
+            std.json.Bad { .. } => fail SourceRefused { msg: "MinerU wrote a structured_content.json this version cannot read: invalid pages array" },
+        }
+        let .Some(page_c) = nxt_p else { break }
+        let idx_c = page_c.field("page_idx") catch {
+            std.json.Bad { .. } => fail SourceRefused { msg: "MinerU wrote a structured_content.json this version cannot read: missing page_idx" },
+        }
+        let page_idx = idx_c.as_u64() catch {
+            std.json.Bad { .. } => fail SourceRefused { msg: "MinerU wrote a structured_content.json this version cannot read: invalid page_idx" },
+        }
+        let blocks_c = page_c.field("blocks") catch {
+            std.json.Bad { .. } => fail SourceRefused { msg: "MinerU wrote a structured_content.json this version cannot read: missing blocks" },
+        }
+        let blocks: Vec<StructuredBlock> = []
+        let bc = blocks_c
+        loop {
+            let nxt_b = bc.next_elem() catch {
+                std.json.Bad { .. } => fail SourceRefused { msg: "MinerU wrote a structured_content.json this version cannot read: invalid blocks array" },
+            }
+            let .Some(blk) = nxt_b else { break }
+            let ty_c = blk.field("type") catch {
+                std.json.Bad { .. } => fail SourceRefused { msg: "MinerU wrote a structured_content.json this version cannot read: missing block.type" },
+            }
+            let block_type = ty_c.as_str() catch {
+                std.json.Bad { .. } => fail SourceRefused { msg: "MinerU wrote a structured_content.json this version cannot read: invalid block.type" },
+            }
+            let captions: Vec<str> = []
+            let opt_caps = blk.get_field("captions") catch {
+                std.json.Bad { .. } => fail SourceRefused { msg: "MinerU wrote a structured_content.json this version cannot read: invalid captions" },
+            }
+            if opt_caps is .Some(caps_c) {
+                let cc = caps_c
+                loop {
+                    let nxt_c = cc.next_elem() catch {
+                        std.json.Bad { .. } => fail SourceRefused { msg: "MinerU wrote a structured_content.json this version cannot read: invalid caption entry" },
+                    }
+                    let .Some(cap_obj) = nxt_c else { break }
+                    let ct = cap_obj.field("content") catch {
+                        std.json.Bad { .. } => fail SourceRefused { msg: "MinerU wrote a structured_content.json this version cannot read: missing caption.content" },
+                    }
+                    let cs = ct.as_str() catch {
+                        std.json.Bad { .. } => fail SourceRefused { msg: "MinerU wrote a structured_content.json this version cannot read: invalid caption.content" },
+                    }
+                    captions.push(cs)
+                }
+            }
+            let image_source = blk.opt_str("image_source") catch {
+                std.json.Bad { .. } => fail SourceRefused { msg: "MinerU wrote a structured_content.json this version cannot read: invalid image_source" },
+            }
+            blocks.push(StructuredBlock { block_type, captions, image_source })
+        }
+        pages.push(StructuredPage { page_idx, blocks })
+    }
+
+    StructuredContent { pages, producer_version: pv_str, doc_title, mineru_tier }
+}
+
+pub fn mineru_name(structured: StructuredContent) -> str {
+    "mineru@${structured.producer_version} --tier ${structured.mineru_tier} --disable-image-analysis"
+}
+
+// Matches /^(?:Fig\.?|Figure)\s*S?\d+/i
+priv fn is_figure_label(caption: str) -> bool {
+    let low = to_ascii_lower(caption)
+    let rest = if low.starts_with("figure") {
+        let rv: view str = low[6..low.len()]
+        rv.to_owned()
+    } else if low.starts_with("fig.") {
+        let rv: view str = low[4..low.len()]
+        rv.to_owned()
+    } else if low.starts_with("fig") {
+        let rv: view str = low[3..low.len()]
+        rv.to_owned()
+    } else {
+        return false
+    }
+    let bs: [u8] = rest
+    let p: u64 = 0
+    while p < bs.len && (bs[p] == 32 || bs[p] == 9 || bs[p] == 10 || bs[p] == 13) {
+        p += 1
+    }
+    if p < bs.len && bs[p] == 115 {
+        p += 1
+    }
+    p < bs.len && bs[p] >= 48 && bs[p] <= 57
+}
+
+// Matches /^\(?[a-z]\)?$/i
+priv fn is_panel_label(caption: str) -> bool {
+    let bs: [u8] = caption
+    if bs.len == 1 {
+        return is_ascii_alpha(bs[0])
+    }
+    if bs.len == 2 && bs[0] == 40 {
+        return is_ascii_alpha(bs[1])
+    }
+    if bs.len == 2 && bs[1] == 41 {
+        return is_ascii_alpha(bs[0])
+    }
+    if bs.len == 3 && bs[0] == 40 && bs[2] == 41 {
+        return is_ascii_alpha(bs[1])
+    }
+    false
+}
+
+pub fn pdf_figures(structured: StructuredContent) -> Vec<PdfFigure> {
+    let figures: Vec<PdfFigure> = []
+    for i in 0..structured.pages.len() {
+        if (structured.pages.get_view(i)) is .Some(page) {
+            let panels: Vec<str> = []
+            for j in 0..page.blocks.len() {
+                if (page.blocks.get_view(j)) is .Some(block) {
+                    if block.block_type != "image" && block.block_type != "chart" {
+                        continue
+                    }
+                    let raw_cap = if !block.captions.is_empty() {
+                        block.captions[0].clone()
+                    } else {
+                        ""
+                    }
+                    let caption = collapse_ws(raw_cap)
+                    if is_figure_label(caption) {
+                        let imgs: Vec<str> = []
+                        for p in panels {
+                            imgs.push(p.clone())
+                        }
+                        if block.image_source is .Some(src) {
+                            imgs.push(src.clone())
+                        }
+                        figures.push(PdfFigure { caption, images: imgs })
+                        panels = []
+                    } else if caption.is_empty() || is_panel_label(caption) {
+                        if block.image_source is .Some(src) {
+                            panels.push(src.clone())
+                        }
+                    }
+                }
+            }
+        }
+    }
+    figures
+}
+
+priv fn find_image_bytes(images: Vec<PdfImageEntry>, path: str) -> Option<Vec<u8>> {
+    for i in 0..images.len() {
+        if (images.get_view(i)) is .Some(entry) {
+            if entry.path == path {
+                return .Some(entry.bytes.clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn pdf_text(conversion: PdfConversion, source_id: str) -> PdfText {
+    let taken: Set<str> = Set.new()
+    let named: Map<str, str> = Map.new()
+    for i in 0..conversion.images.len() {
+        if (conversion.images.get_view(i)) is .Some(entry) {
+            let leaf = path_leaf(entry.path)
+            let safe_leaf = if leaf.is_empty() { "figure" } else { leaf }
+            let nm = unique_name(safe_leaf, mut taken)
+            named.insert(entry.path.clone(), nm)
+        }
+    }
+    let used: Vec<str> = []
+    let used_set: Set<str> = Set.new()
+    let md = point_images_at_assets_tracking(conversion.markdown.trim(), named, mut used, mut used_set)
+    if !md.starts_with("# ") {
+        let title = conversion.structured.doc_title ?? source_id
+        md = "# $title\n\n$md"
+    }
+    let sections: Vec<str> = [md]
+    let figures = pdf_figures(conversion.structured)
+    let skipped: Vec<str> = []
+    if !figures.is_empty() {
+        let entries: Vec<str> = []
+        for fig in figures {
+            let lines: Vec<str> = [fig.caption.clone()]
+            for path in fig.images {
+                if (named.get_view(path)) is .Some(aname) {
+                    let owned_name = aname.to_owned()
+                    if !used_set.contains(path) {
+                        used_set.insert(path.clone())
+                        used.push(path.clone())
+                    }
+                    lines.push("![](assets/$owned_name)")
+                } else {
+                    skipped.push("$path: MinerU wrote no such image")
+                }
+            }
+            entries.push(std.text.join(lines, "\n\n"))
+        }
+        sections.push("## Figures\n\n${std.text.join(entries, "\n\n")}")
+    }
+    let assets: Vec<AssetEntry> = []
+    for path in used {
+        if (named.get_view(path)) is .Some(aname) {
+            if (find_image_bytes(conversion.images, path)) is .Some(bytes) {
+                assets.push(AssetEntry { name: aname.to_owned(), bytes })
+            }
+        }
+    }
+    PdfText {
+        text: std.text.join(sections, "\n\n"),
+        figures: figures.len(),
+        assets,
+        skipped,
+    }
+}
+
+pub fn mineru_convert(command: str, pdf: Vec<u8>) -> PdfConversion needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { SourceRefused } {
+    let pid = std.sys.Process.pid()
+    let now = std.sys.Clock.now()
+    let work = "/tmp/llmos-mineru-$pid-$now"
+    std.sys.Fs.create_dir_mode(work, 448) catch {
+        std.sys.IoError { .. } => fail SourceRefused { msg: "could not create MinerU scratch directory" },
+    }
+    defer {
+        let _ = cleanup_tree(work)
+    }
+    let input = std.path.join(work, "source.pdf")
+    let zip_path = std.path.join(work, "out.zip")
+    let out_dir = std.path.join(work, "out")
+    std.sys.Fs.write(input, pdf) catch {
+        std.sys.IoError { .. } => fail SourceRefused { msg: "could not write PDF to scratch directory" },
+    }
+    let m_cmd = std.sys.Command {
+        program: command.clone(),
+        args: ["parse", input, "-o", zip_path.clone(), "-f", "zip", "--tier", "advanced", "--disable-image-analysis"],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: MINERU_TIMEOUT_NS,
+    }
+    let m_out = std.sys.Process.run_status(m_cmd) catch {
+        std.sys.IoError { .. } => fail SourceRefused {
+            msg: "MinerU ('$command') is not installed, so the PDF cannot be converted. Install it with `uv venv ~/.mineru` and `uv pip install --python ~/.mineru \"mineru>=4.0,<5\"`, then set LLMOS_MINERU to ~/.mineru/bin/mineru-kit.",
+        },
+    }
+    if m_out.status != .Code(0) {
+        let code = match m_out.status { .Code(c) => c.to_u64(), _ => 1 }
+        fail SourceRefused { msg: "MinerU exited with code $code; nothing was written." }
+    }
+    let u_cmd = std.sys.Command {
+        program: "/usr/bin/unzip",
+        args: ["-q", zip_path, "-d", out_dir.clone()],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: UNZIP_TIMEOUT_NS,
+    }
+    let u_out = std.sys.Process.run_status(u_cmd) catch {
+        std.sys.IoError { .. } => fail SourceRefused { msg: "unzip is not installed; it reads MinerU's output." },
+    }
+    if u_out.status != .Code(0) {
+        let code = match u_out.status { .Code(c) => c.to_u64(), _ => 1 }
+        fail SourceRefused { msg: "unzip could not read MinerU's output (exit $code)." }
+    }
+    let sc_text = std.sys.Fs.read_text(std.path.join(out_dir, "structured_content.json")) catch {
+        std.sys.IoError { .. } => fail SourceRefused { msg: "MinerU wrote no structured_content.json" },
+        std.Malformed { .. } => fail SourceRefused { msg: "MinerU wrote invalid UTF-8 in structured_content.json" },
+    }
+    let structured = parse_structured_json(sc_text)?
+    let markdown = std.sys.Fs.read_text(std.path.join(out_dir, "markdown.md")) catch {
+        std.sys.IoError { .. } => fail SourceRefused { msg: "MinerU wrote no markdown.md" },
+        std.Malformed { .. } => fail SourceRefused { msg: "MinerU wrote invalid UTF-8 in markdown.md" },
+    }
+    let img_dir = std.path.join(out_dir, "images")
+    let images: Vec<PdfImageEntry> = []
+    let entries = std.sys.Fs.list(img_dir) catch {
+        std.sys.IoError { .. } => [],
+    }
+    for e in entries {
+        if e.kind == .File {
+            let bytes = std.sys.Fs.read(std.path.join(img_dir, e.name)) catch {
+                std.sys.IoError { .. } => continue,
+            }
+            images.push(PdfImageEntry { path: "images/${e.name}", bytes })
+        }
+    }
+    PdfConversion { markdown, structured, images }
+}

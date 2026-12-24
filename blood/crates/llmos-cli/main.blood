@@ -1,9 +1,10 @@
 namespace llmos_cli
 
-/// Live CLI backend dispatching local, qmd, service, and MCP commands (`fmt`/`source add` plug in during PR-7).
+/// Unified backend dispatching all 30 registered llmOS CLI commands onto the 12 native Blood crates.
 pub layer LiveCliBackend: CliBackend needs {
     std.sys.Env,
     std.sys.Fs,
+    std.sys.Dns,
     std.sys.Process,
     std.sys.Stdio,
     std.sys.Clock,

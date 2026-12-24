@@ -1,0 +1,1244 @@
+namespace llmos_sources
+
+pub const RAW_DIR: str = "raw"
+pub const STAGING_MARKER: str = ".llmos-staging"
+pub const NOT_STATED: str = "not stated"
+
+pub struct CaptureOptions {
+    pub origin: Option<str>,
+    pub licence: Option<str>,
+}
+
+pub struct CaptureResult {
+    pub status: str, // "captured" | "unchanged"
+    pub folder: str,
+    pub source_id: str,
+    pub figures: u64,
+    pub skipped: Vec<str>,
+    pub warnings: Vec<str>,
+}
+
+pub struct ManifestProp {
+    pub key: str,
+    pub value: str,
+}
+
+// Frontmatter seam (integrates with `llmos-frontmatter` in PR-7)
+pub shareable service FrontmatterEmitter {
+    fn emit(props: Vec<ManifestProp>, body: str) -> str;
+    fn read_prop(note: str, key: str) -> Option<str>;
+    fn body_of(note: str) -> str;
+}
+
+// Default canonical emitter matching `cli/src/frontmatter.ts` for source.md manifests
+priv fn needs_fm_quote(v: str) -> bool {
+    if v.is_empty() { return true }
+    let bs: [u8] = v
+    let c0 = bs[0]
+    if c0 == 32 || c0 == 9 || bs[bs.len - 1] == 32 || bs[bs.len - 1] == 9 { return true }
+    if c0 == 91 || c0 == 93 || c0 == 123 || c0 == 125 || c0 == 42 || c0 == 38
+        || c0 == 33 || c0 == 124 || c0 == 62 || c0 == 39 || c0 == 34
+        || c0 == 37 || c0 == 64 || c0 == 96 || c0 == 44 || c0 == 35
+    {
+        return true
+    }
+    if v.contains(": ") || v.contains(" #") || v.contains("\n") || v.contains("\"") {
+        return true
+    }
+    if v == "true" || v == "false" || v == "null" || v == "~" {
+        return true
+    }
+    false
+}
+
+priv fn quote_fm_scalar(v: str) -> str {
+    if !needs_fm_quote(v) {
+        return v.clone()
+    }
+    let bs: [u8] = v
+    let out = std.bytes.Bytes.with_capacity(bs.len + 4)
+    out.push_byte(34)
+    for i in 0..bs.len {
+        let ch = bs[i]
+        if ch == 92 { out.push_str("\\\\") }
+        else if ch == 34 { out.push_str("\\\"") }
+        else if ch == 10 { out.push_str("\\n") }
+        else if ch == 13 { out.push_str("\\r") }
+        else { out.push_byte(ch) }
+    }
+    out.push_byte(34)
+    out.to_str() catch { std.Malformed { .. } => v.clone() }
+}
+
+priv fn unquote_fm_scalar(v: str) -> str {
+    let t = v.trim()
+    let bs: [u8] = t
+    if bs.len >= 2 && bs[0] == 34 && bs[bs.len - 1] == 34 {
+        let out = std.bytes.Bytes.with_capacity(bs.len)
+        let i: u64 = 1
+        while i + 1 < bs.len {
+            if bs[i] == 92 && i + 2 < bs.len {
+                let nxt = bs[i + 1]
+                if nxt == 34 { out.push_byte(34) }
+                else if nxt == 92 { out.push_byte(92) }
+                else if nxt == 110 { out.push_byte(10) }
+                else if nxt == 114 { out.push_byte(13) }
+                else { out.push_byte(nxt) }
+                i += 2
+                continue
+            }
+            out.push_byte(bs[i])
+            i += 1
+        }
+        return out.to_str() catch { std.Malformed { .. } => t }
+    }
+    if bs.len >= 2 && bs[0] == 39 && bs[bs.len - 1] == 39 {
+        let iv: view str = t[1..(bs.len - 1)]
+        return iv.to_owned().replace("''", "'")
+    }
+    t
+}
+
+pub fn default_emit_frontmatter(props: Vec<ManifestProp>, body: str) -> str {
+    let sorted = props.clone()
+    sorted.sort_by({ a, b => std.bytes.cmp(a.key, b.key) })
+    let out = std.bytes.Bytes.new()
+    out.push_str("---\n")
+    for p in sorted {
+        out.push_str(p.key)
+        out.push_str(": ")
+        out.push_str(quote_fm_scalar(p.value))
+        out.push_byte(10)
+    }
+    out.push_str("---\n")
+    if !body.is_empty() {
+        out.push_byte(10)
+        out.push_str(body)
+        if !body.ends_with("\n") {
+            out.push_byte(10)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => body.clone() }
+}
+
+priv fn split_frontmatter_raw(note: str) -> (str, str) {
+    if !note.starts_with("---\n") {
+        return ("", note.clone())
+    }
+    let bs: [u8] = note
+    let n = bs.len
+    let p: u64 = 4
+    while p < n {
+        let end = std.bytes.find_byte(bs, p, n, 10)
+        let lv: view str = note[p..end]
+        if lv.to_owned() == "---" {
+            let yv: view str = note[4..p]
+            let bs_start = if end < n { end + 1 } else { n }
+            let bv: view str = note[bs_start..n]
+            let b = bv.to_owned()
+            if b.starts_with("\n") {
+                let bv2: view str = b[1..b.len()]
+                b = bv2.to_owned()
+            }
+            return (yv.to_owned(), b)
+        }
+        if end == n { break }
+        p = end + 1
+    }
+    ("", note.clone())
+}
+
+pub fn default_read_prop(note: str, key: str) -> Option<str> {
+    let (yaml, _) = split_frontmatter_raw(note)
+    if yaml.is_empty() {
+        return .None
+    }
+    let prefix = "$key:"
+    let at: u64 = 0
+    while at < yaml.len() {
+        let s = at
+        let e = std.bytes.next_line(yaml, mut at)
+        let lv: view str = yaml[s..e]
+        let line = lv.to_owned()
+        if line.starts_with(prefix) {
+            let rv: view str = line[prefix.len()..line.len()]
+            return .Some(unquote_fm_scalar(rv.to_owned()))
+        }
+    }
+    .None
+}
+
+pub fn default_body_of(note: str) -> str {
+    let (_, body) = split_frontmatter_raw(note)
+    body
+}
+
+pub layer FrontmatterEmitter.Default: FrontmatterEmitter {
+    fn emit(props: Vec<ManifestProp>, body: str) -> str {
+        default_emit_frontmatter(props, body)
+    }
+    fn read_prop(note: str, key: str) -> Option<str> {
+        default_read_prop(note, key)
+    }
+    fn body_of(note: str) -> str {
+        default_body_of(note)
+    }
+}
+
+// ---------- Helpers ----------
+
+pub fn sha256_hex(data: [u8]) -> str {
+    std.enc.hex_32(std.crypto.sha256(data))
+}
+
+pub fn path_leaf(path: str) -> str {
+    let bs: [u8] = path
+    let last_slash: Option<u64> = .None
+    for i in 0..bs.len {
+        if bs[i] == 47 { last_slash = .Some(i) }
+    }
+    match last_slash {
+        .Some(k) => {
+            let lv: view str = path[(k + 1)..bs.len]
+            lv.to_owned()
+        },
+        .None => path.clone(),
+    }
+}
+
+// Matches `^(\d{4}\.\d{4,5})(v\d+)?$`
+priv fn parse_arxiv_id(s: str) -> Option<(str, Option<str>)> {
+    let bs: [u8] = s
+    if bs.len < 9 { return .None }
+    for i in 0..4 {
+        if bs[i] < 48 || bs[i] > 57 { return .None }
+    }
+    if bs[4] != 46 { return .None }
+    let p: u64 = 5
+    while p < bs.len && bs[p] >= 48 && bs[p] <= 57 {
+        p += 1
+    }
+    let frac = p - 5
+    if frac != 4 && frac != 5 { return .None }
+    let id_v: view str = s[0..p]
+    let id = id_v.to_owned()
+    if p == bs.len {
+        return .Some((id, .None))
+    }
+    if bs[p] == 118 && p + 1 < bs.len {
+        let q = p + 1
+        while q < bs.len && bs[q] >= 48 && bs[q] <= 57 {
+            q += 1
+        }
+        if q == bs.len {
+            let vv: view str = s[p..q]
+            return .Some((id, .Some(vv.to_owned())))
+        }
+    }
+    .None
+}
+
+// Matches old-style arXiv IDs like `hep-th/9901001` or `cs.LG/0102003v1`
+priv fn is_old_arxiv_id(s: str) -> bool {
+    let bs: [u8] = s
+    let slash: Option<u64> = .None
+    for i in 0..bs.len {
+        if bs[i] == 47 {
+            slash = .Some(i)
+            break
+        }
+    }
+    let .Some(sp) = slash else { return false }
+    if sp == 0 || bs.len < sp + 8 { return false }
+    // prefix: [a-z-]+(\.[A-Za-z]{2})?
+    let p: u64 = 0
+    while p < sp && ((bs[p] >= 97 && bs[p] <= 122) || (bs[p] >= 65 && bs[p] <= 90) || bs[p] == 45) {
+        p += 1
+    }
+    if p == 0 { return false }
+    if p < sp {
+        if bs[p] != 46 || p + 3 != sp { return false }
+        if !is_ascii_alpha(bs[p + 1]) || !is_ascii_alpha(bs[p + 2]) { return false }
+    }
+    // 7 digits + optional v\d+
+    let d0 = sp + 1
+    if d0 + 7 > bs.len { return false }
+    for i in 0..7 {
+        if bs[d0 + i] < 48 || bs[d0 + i] > 57 { return false }
+    }
+    let q = d0 + 7
+    if q == bs.len { return true }
+    if bs[q] == 118 && q + 1 < bs.len {
+        let r = q + 1
+        while r < bs.len && bs[r] >= 48 && bs[r] <= 57 {
+            r += 1
+        }
+        return r == bs.len
+    }
+    false
+}
+
+priv fn strip_arxiv_prefix(s: str) -> str {
+    let low = to_ascii_lower(s)
+    if low.starts_with("arxiv:") {
+        let rv: view str = s[6..s.len()]
+        rv.to_owned()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn strip_pdf_suffix(s: str) -> str {
+    let low = to_ascii_lower(s)
+    if low.ends_with(".pdf") && s.len() >= 4 {
+        let rv: view str = s[0..(s.len() - 4)]
+        rv.to_owned()
+    } else {
+        s.clone()
+    }
+}
+
+pub enum Target {
+    Arxiv { id: str, version: Option<str> },
+    Web { url: str },
+    File { path: str },
+}
+
+pub fn resolve_target(root: str, argument: str, from_note: bool) -> Target needs { std.sys.Fs, FrontmatterEmitter } fails { SourceRefused } {
+    let text = argument.trim()
+    let stripped = strip_arxiv_prefix(text)
+    if (parse_arxiv_id(stripped)) is .Some((id, version)) {
+        return .Arxiv { id, version }
+    }
+    if is_old_arxiv_id(stripped) {
+        fail SourceRefused { msg: "'$text' is an old-style arXiv ID; only IDs like 1811.00743 are supported. Left in place." }
+    }
+    let low = to_ascii_lower(text)
+    if low.starts_with("http://") || low.starts_with("https://") {
+        let .Some(cleaned) = clean_url(text) else {
+            fail SourceRefused { msg: "'$text' is not a valid URL." }
+        }
+        let .Some(url) = parse_url(cleaned) else {
+            fail SourceRefused { msg: "'$text' is not a valid URL." }
+        }
+        if url.host == "arxiv.org" || url.host == "www.arxiv.org" {
+            let p_low = to_ascii_lower(url.path)
+            let rest_opt: Option<str> = if p_low.starts_with("/abs/") {
+                let rv: view str = url.path[5..url.path.len()]
+                .Some(rv.to_owned())
+            } else if p_low.starts_with("/pdf/") {
+                let rv: view str = url.path[5..url.path.len()]
+                .Some(rv.to_owned())
+            } else if p_low.starts_with("/html/") {
+                let rv: view str = url.path[6..url.path.len()]
+                .Some(rv.to_owned())
+            } else {
+                .None
+            }
+            if rest_opt is .Some(rest0) {
+                let rest = rest0
+                if rest.ends_with("/") {
+                    let rv: view str = rest[0..(rest.len() - 1)]
+                    rest = rv.to_owned()
+                }
+                rest = strip_pdf_suffix(rest)
+                if (parse_arxiv_id(rest)) is .Some((id, version)) {
+                    return .Arxiv { id, version }
+                }
+                if is_old_arxiv_id(rest) {
+                    fail SourceRefused { msg: "'$rest' is an old-style arXiv ID; only IDs like 1811.00743 are supported. Left in place." }
+                }
+            }
+        }
+        return .Web { url: url.href }
+    }
+    if low.ends_with(".pdf") {
+        let candidate = if text.starts_with("/") {
+            text.clone()
+        } else {
+            let joined = std.path.join(root, text)
+            let ex = std.sys.Fs.exists(joined) catch { std.sys.IoError { .. } => false }
+            if ex { joined } else { std.sys.Fs.resolve(text) catch { std.sys.IoError { .. } => joined } }
+        }
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(candidate)) catch {
+            std.sys.IoError { .. } => fail SourceRefused { msg: "no PDF file at '$text'." },
+        }
+        if st.kind != .File {
+            fail SourceRefused { msg: "no PDF file at '$text'." }
+        }
+        if st.len > MAX_BODY_BYTES {
+            fail SourceRefused { msg: "'$text' is larger than $MAX_BODY_BYTES bytes." }
+        }
+        return .File { path: candidate }
+    }
+    let note_rel = if text.ends_with(".md") { text.clone() } else { "$text.md" }
+    let note_path = std.path.join(root, note_rel)
+    let note_exists = std.sys.Fs.exists(note_path) catch { std.sys.IoError { .. } => false }
+    if from_note || !note_exists {
+        fail SourceRefused { msg: "'$text' is not an arXiv ID, a URL, or an existing note that holds only a URL." }
+    }
+    let raw_note = std.sys.Fs.read_text(note_path) catch {
+        std.sys.IoError { .. } => fail SourceRefused { msg: "cannot read note '$note_rel'." },
+        std.Malformed { .. } => fail SourceRefused { msg: "note '$note_rel' is not valid UTF-8." },
+    }
+    let body = FrontmatterEmitter.body_of(raw_note).trim()
+    let link = body
+    if link.starts_with("<") && link.ends_with(">") && link.len() >= 2 {
+        let lv: view str = link[1..(link.len() - 1)]
+        link = lv.to_owned()
+    }
+    let llow = to_ascii_lower(link)
+    let has_ws = link.contains(" ") || link.contains("\t") || link.contains("\n") || link.contains("\r")
+    if has_ws || (!llow.starts_with("http://") && !llow.starts_with("https://")) {
+        fail SourceRefused { msg: "'$text' holds more than a bare URL, so it is not captured; run 'source add <url>' on the URL itself." }
+    }
+    resolve_target(root, link, true)?
+}
+
+pub fn slug_of(target: Target, source_id: str, origin: str) -> str {
+    if target is .Arxiv { .. } {
+        let rv: view str = source_id[6..source_id.len()]
+        return "arxiv-${rv.to_owned()}"
+    }
+    let named = match target {
+        .Web { url } => url,
+        _ => origin,
+    }
+    let text = if (parse_url(named)) is .Some(u) {
+        if u.scheme == "http" || u.scheme == "https" {
+            let h = if u.host.starts_with("www.") {
+                let hv: view str = u.host[4..u.host.len()]
+                hv.to_owned()
+            } else {
+                u.host
+            }
+            "$h${u.path}"
+        } else {
+            strip_pdf_suffix(path_leaf(u.path))
+        }
+    } else {
+        let f = if named.starts_with("file:") {
+            let fv: view str = named[5..named.len()]
+            fv.to_owned()
+        } else {
+            named
+        }
+        strip_pdf_suffix(path_leaf(f))
+    }
+    // Lowercase, replace runs of [^a-z0-9]+ with '-', trim dashes, cap at 60, trim trailing dashes
+    let low = to_ascii_lower(text)
+    let bs: [u8] = low
+    let out = std.bytes.Bytes.with_capacity(64)
+    let in_dash = true
+    for i in 0..bs.len {
+        let c = bs[i]
+        let is_ok = (c >= 97 && c <= 122) || (c >= 48 && c <= 57)
+        if is_ok {
+            out.push_byte(c)
+            in_dash = false
+        } else if !in_dash {
+            out.push_byte(45)
+            in_dash = true
+        }
+    }
+    let w = std.text.from_utf8_lossy(out.view_of())
+    let wbs: [u8] = w
+    let we = wbs.len
+    while we > 0 && wbs[we - 1] == 45 {
+        we -= 1
+    }
+    if we > 60 {
+        we = 60
+        while we > 0 && wbs[we - 1] == 45 {
+            we -= 1
+        }
+    }
+    let words_v: view str = w[0..we]
+    let sid_b: [u8] = source_id
+    let h = sha256_hex(sid_b)
+    let h8: view str = h[0..8]
+    "${words_v.to_owned()}-${h8.to_owned()}"
+}
+
+pub fn unique_name(name: str, mut taken: Set<str>) -> str {
+    let bs: [u8] = name
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for i in 0..bs.len {
+        let c = bs[i]
+        let ok = is_ascii_alnum(c) || c == 46 || c == 95 || c == 45
+        out.push_byte(if ok { c } else { 95 })
+    }
+    let base = out.to_str() catch { std.Malformed { .. } => "figure" }
+    let unique = base.clone()
+    let n: u64 = 2
+    while taken.contains(to_ascii_lower(unique)) {
+        unique = "$n-$base"
+        n += 1
+    }
+    taken.insert(to_ascii_lower(unique))
+    unique
+}
+
+priv fn asset_name_for_url(url: str, mut taken: Set<str>) -> str {
+    let leaf = match parse_url(url) {
+        .Some(u) => path_leaf(u.path),
+        .None => "figure",
+    }
+    unique_name(if leaf.is_empty() { "figure" } else { leaf }, mut taken)
+}
+
+// ---------- Linear-time image rewriting (exact port of sources.ts:469-540) ----------
+
+// Replaces `![[alt]](` (no nested `[`, `]`, or `\n`) with `![alt](` in a single linear pass.
+pub fn unwrap_bracketed_alts(text: str) -> str {
+    let bs: [u8] = text
+    let n = bs.len
+    if n < 6 {
+        return text.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if i + 5 < n && bs[i] == 33 && bs[i + 1] == 91 && bs[i + 2] == 91 {
+            let p = i + 3
+            while p < n && bs[p] != 91 && bs[p] != 93 && bs[p] != 10 {
+                p += 1
+            }
+            if p + 2 < n && bs[p] == 93 && bs[p + 1] == 93 && bs[p + 2] == 40 {
+                out.push_str("![")
+                out.push_bytes(bs[(i + 3)..p])
+                out.push_str("](")
+                i = p + 3
+                continue
+            }
+        }
+        out.push_byte(bs[i])
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+priv fn is_target_end(b: u8) -> bool {
+    is_html_ws(b) || b == 60 || b == 62 || b == 41
+}
+
+pub fn point_images_at_assets_tracking(
+    text: str,
+    assets: Map<str, str>,
+    mut used: Vec<str>,
+    mut used_set: Set<str>,
+) -> str {
+    if assets.len() == 0 {
+        return text.clone()
+    }
+    let longest: u64 = 0
+    for k in assets.keys_view() {
+        if k.len() > longest { longest = k.len() }
+    }
+    let bs: [u8] = text
+    let n = bs.len
+    let out = std.bytes.Bytes.with_capacity(n)
+    let copied: u64 = 0
+    let from: u64 = 0
+    let label: Option<u64> = .None
+    let i: u64 = 0
+    while i < n {
+        let ch = bs[i]
+        if ch == 91 {
+            if i > 0 && bs[i - 1] == 33 && i - 1 >= from {
+                label = .Some(i - 1)
+            }
+            i += 1
+            continue
+        }
+        if ch != 93 {
+            i += 1
+            continue
+        }
+        let open = label
+        label = .None
+        if open.is_none() || i + 1 >= n || bs[i + 1] != 40 {
+            i += 1
+            continue
+        }
+        let at = i + 2
+        while at < n && is_html_ws(bs[at]) {
+            at += 1
+        }
+        if at < n && bs[at] == 60 {
+            at += 1
+        }
+        let url_start = at
+        while at < n && at - url_start <= longest && !is_target_end(bs[at]) {
+            at += 1
+        }
+        let uv: view str = text[url_start..at]
+        let url = uv.to_owned()
+        let hit = assets.get_view(url)
+        let .Some(aname) = hit else {
+            i += 1
+            continue
+        }
+        let owned_name = aname.to_owned()
+        if at < n && bs[at] == 62 {
+            at += 1
+        }
+        let close = at
+        while close < n && is_html_ws(bs[close]) {
+            close += 1
+        }
+        if close > at && close < n && bs[close] == 34 {
+            let q = std.bytes.find_byte(bs, close + 1, n, 34)
+            if q < n {
+                close = q + 1
+                while close < n && is_html_ws(bs[close]) {
+                    close += 1
+                }
+            }
+        }
+        if close >= n || bs[close] != 41 {
+            i += 1
+            continue
+        }
+        out.push_bytes(bs[copied..url_start])
+        out.push_str("assets/")
+        out.push_str(owned_name)
+        if !used_set.contains(url) {
+            used_set.insert(url.clone())
+            used.push(url.clone())
+        }
+        copied = at
+        if at > url_start && bs[at - 1] == 62 {
+            copied = url_start + url.len()
+        }
+        from = close + 1
+        i = close + 1
+    }
+    if copied < n {
+        out.push_bytes(bs[copied..n])
+    }
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+pub fn point_images_at_assets(text: str, assets: Map<str, str>) -> str {
+    let used: Vec<str> = []
+    let used_set: Set<str> = Set.new()
+    point_images_at_assets_tracking(text, assets, mut used, mut used_set)
+}
+
+// ---------- Dead staging cleanup & durable atomic staging ----------
+
+// Matches `^\.(.+)-(\d+)-[A-Za-z0-9]{6}$` and returns the pid.
+priv fn parse_staging_pid(name: str) -> Option<u64> {
+    let bs: [u8] = name
+    if bs.len < 11 || bs[0] != 46 {
+        return .None
+    }
+    let rand_start = bs.len - 6
+    for i in rand_start..bs.len {
+        if !is_ascii_alnum(bs[i]) {
+            return .None
+        }
+    }
+    if bs[rand_start - 1] != 45 {
+        return .None
+    }
+    let p = rand_start - 1
+    while p > 1 && bs[p - 1] >= 48 && bs[p - 1] <= 57 {
+        p -= 1
+    }
+    if p == rand_start - 1 || p <= 1 || bs[p - 1] != 45 {
+        return .None
+    }
+    let pv: view str = name[p..(rand_start - 1)]
+    let pid = std.num.parse_u64(pv.to_owned()) catch {
+        std.Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(pid)
+}
+
+priv fn process_exists(pid: u64) -> bool needs { std.sys.Process } {
+    if pid == 0 {
+        return false
+    }
+    std.sys.Process.kill(pid, 0) catch {
+        e => return e.code != std.os.ESRCH,
+    }
+    true
+}
+
+priv fn is_marked_staging(folder: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(std.path.join(folder, STAGING_MARKER)) catch {
+        std.sys.IoError { .. } => return false,
+    }
+    st.kind == .File
+}
+
+pub fn cleanup_tree(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.remove_tree(path)).is_ok()
+}
+
+pub fn cleanup_empty_dir(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.remove(path)).is_ok()
+}
+
+pub fn remove_dead_staging(sources: str) needs { std.sys.Fs, std.sys.Process } {
+    let entries = std.sys.Fs.list(sources) catch {
+        std.sys.IoError { .. } => return,
+    }
+    for e in entries {
+        if e.kind != .Dir { continue }
+        let .Some(pid) = parse_staging_pid(e.name) else { continue }
+        if process_exists(pid) { continue }
+        let folder = std.path.join(sources, e.name)
+        if is_marked_staging(folder) {
+            let _ = cleanup_tree(folder)
+        } else {
+            // Only remove unmarked folder if completely empty
+            let inner = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => continue }
+            if inner.is_empty() {
+                let _ = cleanup_empty_dir(folder)
+            }
+        }
+    }
+}
+
+priv fn write_synced(path: str, data: [u8]) needs { std.sys.Fs } fails { SourceRefused } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 420) catch {
+        std.sys.IoError { .. } => fail SourceRefused { msg: "could not create '$path'" },
+    }
+    std.sys.Fs.write_all(fd, data) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail SourceRefused { msg: "could not write '$path'" }
+        },
+    }
+    std.sys.Fs.sync(fd, .Stable) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            fail SourceRefused { msg: "could not sync '$path'" }
+        },
+    }
+    std.sys.Fs.close(move fd) catch {
+        std.sys.IoError { .. } => fail SourceRefused { msg: "could not close '$path'" },
+    }
+}
+
+@overflow(wrap)
+priv fn rand_tag6(seed: u64) -> str {
+    let alpha = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+    let ab: [u8] = alpha
+    let x = seed ^ (seed >> 17) ^ 0x9E3779B97F4A7C15u64
+    let out = std.bytes.Bytes.with_capacity(6)
+    for _ in 0..6 {
+        x = x * 6364136223846793005u64 + 1442695040888963407u64
+        let idx = (x >> 33) % ab.len
+        out.push_byte(ab[idx])
+    }
+    out.to_str() catch { std.Malformed { .. } => "000000" }
+}
+
+// ---------- Existing folder lookup ----------
+
+priv fn existing_folder(sources: str, target: Target, source_id: Option<str>) -> Option<str> needs { std.sys.Fs, FrontmatterEmitter } {
+    let entries = std.sys.Fs.list(sources) catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    if source_id.is_none() {
+        if target is .Arxiv { id, .. } {
+            let prefix = "arxiv-${id}v"
+            for e in entries {
+                if !e.name.starts_with(".") && e.name.starts_with(prefix) {
+                    return .Some(e.name.clone())
+                }
+            }
+            return .None
+        }
+    }
+    let .Some(sid) = source_id else { return .None }
+    for e in entries {
+        if e.name.starts_with(".") { continue }
+        let note = std.sys.Fs.read_text(std.path.join(std.path.join(sources, e.name), "source.md")) catch {
+            std.sys.IoError { .. } => continue,
+            std.Malformed { .. } => continue,
+        }
+        if (FrontmatterEmitter.read_prop(note, "source_id")) is .Some(found) {
+            if found == sid {
+                return .Some(e.name.clone())
+            }
+        }
+    }
+    .None
+}
+
+// ---------- Locate & convert ----------
+
+priv fn is_html_content_type(ct: str) -> bool {
+    let low = to_ascii_lower(ct.trim())
+    low.starts_with("text/html") || low.starts_with("application/xhtml+xml")
+}
+
+priv fn is_pdf_response(resp: Fetched) -> bool {
+    if to_ascii_lower(resp.content_type).contains("pdf") {
+        return true
+    }
+    if !is_html_content_type(resp.content_type) {
+        if (parse_url(resp.url)) is .Some(u) {
+            return to_ascii_lower(u.path).ends_with(".pdf")
+        }
+    }
+    false
+}
+
+priv fn check_http_200(label: str, resp: Fetched) -> Vec<u8> fails { SourceRefused } {
+    if resp.status != 200 {
+        fail SourceRefused { msg: "$label answered HTTP ${resp.status.to_u64()}." }
+    }
+    resp.body.clone()
+}
+
+priv fn html_of(url: str, resp: Fetched) -> str fails { SourceRefused } {
+    if !is_html_content_type(resp.content_type) {
+        let ct = if resp.content_type.is_empty() { "of unknown type" } else { resp.content_type }
+        fail SourceRefused { msg: "$url is $ct, not an HTML page." }
+    }
+    decode_page(resp.body.view_of(), resp.content_type)
+}
+
+priv struct LocatedSource {
+    pub kind: str,
+    pub format: str, // "html" | "pdf"
+    pub source_id: str,
+    pub origin: str,
+    pub licence: str,
+    pub raw: Vec<u8>,
+    pub html: str,
+}
+
+priv fn locate_arxiv_pdf(id: str, version_opt: Option<str>, sources: str) -> Option<LocatedSource> needs { std.sys.Fs, Fetcher, FrontmatterEmitter } fails { BlockedUrl, SourceRefused } {
+    let asked = match version_opt {
+        .Some(v) => "$id$v",
+        .None => id.clone(),
+    }
+    let abs_url = "https://arxiv.org/abs/$asked"
+    let abs_resp = Fetcher.fetch(abs_url)?
+    let abs_bytes = check_http_200(abs_url, abs_resp)?
+    let abs_html = decode_page(abs_bytes.view_of(), "text/html")
+    let .Some(version) = shown_version(abs_html) else {
+        fail SourceRefused { msg: "cannot tell which version of $id $abs_url shows." }
+    }
+    if version_opt is .Some(want) {
+        if want != version {
+            fail SourceRefused { msg: "$abs_url shows $version, not $want." }
+        }
+    }
+    let source_id = "arxiv:$id$version"
+    if existing_folder(sources, .Arxiv { id: id.clone(), version: .Some(version.clone()) }, .Some(source_id.clone())).is_some() {
+        return .None
+    }
+    let pdf_url = "https://arxiv.org/pdf/$id$version"
+    let pdf_resp = Fetcher.fetch(pdf_url)?
+    let pdf_ct = pdf_resp.content_type.clone()
+    let raw = check_http_200(pdf_url, pdf_resp)?
+    if !to_ascii_lower(pdf_ct).contains("pdf") {
+        let show_ct = if pdf_ct.is_empty() { "of unknown type" } else { pdf_ct }
+        fail SourceRefused { msg: "$pdf_url is $show_ct, not a PDF." }
+    }
+    .Some(LocatedSource {
+        kind: "arXiv PDF",
+        format: "pdf",
+        source_id,
+        origin: pdf_url,
+        licence: arxiv_licence(abs_html, abs_url),
+        raw,
+        html: "",
+    })
+}
+
+priv fn locate_arxiv(id: str, version_opt: Option<str>, sources: str) -> (Option<StringMatch>, Option<LocatedSource>) needs { std.sys.Fs, Fetcher, FrontmatterEmitter } fails { BlockedUrl, SourceRefused } {
+    let asked_id: Option<str> = match version_opt {
+        .Some(v) => .Some("arxiv:$id$v"),
+        .None => .None,
+    }
+    if (existing_folder(sources, .Arxiv { id: id.clone(), version: version_opt.clone() }, asked_id)) is .Some(found) {
+        return (.Some(StringMatch { folder: found }), .None)
+    }
+    let v_suf = version_opt ?? ""
+    let page_url = "https://arxiv.org/html/$id$v_suf"
+    let page_resp = Fetcher.fetch(page_url)?
+    if page_resp.status == 404 {
+        let loc_opt = locate_arxiv_pdf(id, version_opt, sources)?
+        if loc_opt is .Some(loc) {
+            return (.None, .Some(loc))
+        }
+        // Already captured once version resolved
+        let asked_abs = "https://arxiv.org/abs/$id$v_suf"
+        let abs_r = Fetcher.fetch(asked_abs)?
+        let abs_h = decode_page(abs_r.body.view_of(), "text/html")
+        let v = shown_version(abs_h) ?? ""
+        return (.Some(StringMatch { folder: "arxiv-$id$v" }), .None)
+    }
+    let page_ct = page_resp.content_type.clone()
+    let raw = check_http_200(page_url, page_resp)?
+    let html = html_of(page_url, Fetched { status: 200, url: page_url.clone(), content_type: page_ct, body: raw.clone() })?
+    let .Some(version) = arxiv_html_version(html, id) else {
+        fail SourceRefused { msg: "cannot tell which version of $id $page_url served." }
+    }
+    if version_opt is .Some(want) {
+        if want != version {
+            fail SourceRefused { msg: "$page_url served $version, not $want." }
+        }
+    }
+    let source_id = "arxiv:$id$version"
+    if (existing_folder(sources, .Arxiv { id: id.clone(), version: .Some(version.clone()) }, .Some(source_id.clone()))) is .Some(found) {
+        return (.Some(StringMatch { folder: found }), .None)
+    }
+    let abs_url = "https://arxiv.org/abs/$id$version"
+    let abs_resp = Fetcher.fetch(abs_url)?
+    let abs_bytes = check_http_200(abs_url, abs_resp)?
+    let abs_html = decode_page(abs_bytes.view_of(), "text/html")
+    (.None, .Some(LocatedSource {
+        kind: "arXiv HTML",
+        format: "html",
+        source_id,
+        origin: "https://arxiv.org/html/$id$version",
+        licence: arxiv_licence(abs_html, abs_url),
+        raw,
+        html,
+    }))
+}
+
+priv struct StringMatch {
+    pub folder: str,
+}
+
+priv struct PageInput {
+    html: str,
+    origin: str,
+    source_id: str,
+    converter_label: str,
+}
+
+priv fn convert_page(inp: PageInput) -> (str, str, u64, Vec<AssetEntry>, Vec<str>, Vec<str>) needs { Fetcher, HtmlExtractor } fails { SourceRefused } {
+    let html = inp.html
+    let origin = inp.origin
+    let source_id = inp.source_id
+    let converter_label = inp.converter_label
+    let figures = captioned_figures(html, origin)
+    let taken: Set<str> = Set.new()
+    let asset_names: Map<str, str> = Map.new()
+    let assets: Vec<AssetEntry> = []
+    let skipped: Vec<str> = []
+    let seen_skip: Set<str> = Set.new()
+
+    for fig in figures {
+        for url in fig.images {
+            if asset_names.contains(url) || seen_skip.contains(url) {
+                continue
+            }
+            let resp = Fetcher.fetch(url) catch {
+                BlockedUrl { msg } => {
+                    seen_skip.insert(url.clone())
+                    skipped.push("$url: $msg")
+                    continue
+                },
+                SourceRefused { msg } => fail SourceRefused { msg },
+            }
+            if resp.status != 200 {
+                seen_skip.insert(url.clone())
+                skipped.push("$url: HTTP ${resp.status.to_u64()}")
+            } else if !to_ascii_lower(resp.content_type).starts_with("image/") {
+                let ct = if resp.content_type.is_empty() { "unknown" } else { resp.content_type }
+                seen_skip.insert(url.clone())
+                skipped.push("$url: content type $ct is not an image")
+            } else {
+                let nm = asset_name_for_url(url, mut taken)
+                asset_names.insert(url.clone(), nm.clone())
+                assets.push(AssetEntry { name: nm, bytes: resp.body })
+            }
+        }
+    }
+
+    // HTML->Markdown extraction with <10% visible-word-share article-container retry
+    let page_words = visible_words(html)
+    let first = HtmlExtractor.extract(html, origin, "")?
+    let chosen_title = first.title
+    let chosen_content = first.content
+    let chosen_conv = converter_label.clone()
+    let warnings: Vec<str> = []
+
+    let enough = page_words < 500 || word_count(chosen_content) * 10 >= page_words
+    if !enough {
+        let selectors = [".article.fulltext-view", "[role=main]", "main", "article"]
+        let rescued = for sel in selectors {
+            if (extract_container_html(html, sel)) is .Some(slice_html) {
+                let retry = HtmlExtractor.extract(slice_html, origin, sel)?
+                if word_count(retry.content) * 10 >= page_words {
+                    chosen_title = if retry.title.is_empty() { chosen_title } else { retry.title }
+                    chosen_content = retry.content
+                    chosen_conv = "$converter_label contentSelector=$sel"
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if !rescued {
+            let kept = word_count(chosen_content)
+            warnings.push("defuddle kept $kept of the page's $page_words visible words and no article container held more; check that source.md holds the text.")
+        }
+    }
+
+    let content = point_images_at_assets(unwrap_bracketed_alts(chosen_content.trim()), asset_names)
+    let heading = if chosen_title.is_empty() { source_id } else { chosen_title }
+    let sections: Vec<str> = ["# $heading", content]
+    if !figures.is_empty() {
+        let entries: Vec<str> = []
+        for fig in figures {
+            let lines: Vec<str> = [fig.caption.clone()]
+            for url in fig.images {
+                if (asset_names.get_view(url)) is .Some(aname) {
+                    let owned_name = aname.to_owned()
+                    lines.push("![](assets/$owned_name)")
+                }
+            }
+            entries.push(std.text.join(lines, "\n\n"))
+        }
+        sections.push("## Figures\n\n${std.text.join(entries, "\n\n")}")
+    }
+    (std.text.join(sections, "\n\n"), chosen_conv, figures.len(), assets, skipped, warnings)
+}
+
+pub fn capture_source(
+    root: str,
+    argument: str,
+    opts: CaptureOptions,
+    today: str,
+    converter_label: str,
+) -> CaptureResult needs { std.sys.Fs, std.sys.Process, std.sys.Clock, Fetcher, HtmlExtractor, PdfConverter, FrontmatterEmitter } fails { BlockedUrl, SourceRefused } {
+    let target = resolve_target(root, argument, false)?
+    let sources = std.path.join(root, RAW_DIR)
+
+    let located_opt: Option<LocatedSource> = .None
+    let existing_opt: Option<str> = .None
+
+    if target is .File { path } {
+        let raw = std.sys.Fs.read(path) catch {
+            std.sys.IoError { .. } => fail SourceRefused { msg: "could not read PDF file '$path'" },
+        }
+        let sid = "sha256:${sha256_hex(raw.view_of())}"
+        if (existing_folder(sources, target, .Some(sid.clone()))) is .Some(found) {
+            existing_opt = .Some(found)
+        } else {
+            let origin = match opts.origin {
+                .Some(o) => {
+                    let .Some(c) = clean_url(o) else {
+                        fail SourceRefused { msg: "--origin must be an http or https URL, not '$o'." }
+                    }
+                    let l = to_ascii_lower(c)
+                    if !l.starts_with("http://") && !l.starts_with("https://") {
+                        fail SourceRefused { msg: "--origin must be an http or https URL, not '$o'." }
+                    }
+                    c
+                },
+                .None => "file:${path_leaf(path)}",
+            }
+            let licence = match opts.licence {
+                .Some(l) => l.clone(),
+                .None => NOT_STATED,
+            }
+            located_opt = .Some(LocatedSource {
+                kind: "PDF file",
+                format: "pdf",
+                source_id: sid,
+                origin,
+                licence,
+                raw,
+                html: "",
+            })
+        }
+    } else if target is .Arxiv { id, version } {
+        let (ex, loc) = locate_arxiv(id, version, sources)?
+        if ex is .Some(m) { existing_opt = .Some(m.folder) }
+        located_opt = loc
+    } else if target is .Web { url } {
+        let sid = "web:$url"
+        if (existing_folder(sources, target, .Some(sid.clone()))) is .Some(found) {
+            existing_opt = .Some(found)
+        } else {
+            let resp = Fetcher.fetch(url)?
+            let f_url = resp.url.clone()
+            let f_ct = resp.content_type.clone()
+            let raw = check_http_200(url, resp)?
+            let origin = match clean_url(f_url) {
+                .Some(c) => c,
+                .None => url.clone(),
+            }
+            let resp_meta = Fetched { status: 200, url: f_url, content_type: f_ct, body: [] }
+            if is_pdf_response(resp_meta) {
+                let licence = match opts.licence {
+                    .Some(l) => l.clone(),
+                    .None => NOT_STATED,
+                }
+                located_opt = .Some(LocatedSource {
+                    kind: "web PDF",
+                    format: "pdf",
+                    source_id: sid,
+                    origin,
+                    licence,
+                    raw,
+                    html: "",
+                })
+            } else {
+                let html = html_of(url, Fetched { status: 200, url: resp_meta.url, content_type: resp_meta.content_type, body: raw.clone() })?
+                let licence = web_licence(html, origin)
+                located_opt = .Some(LocatedSource {
+                    kind: "web page",
+                    format: "html",
+                    source_id: sid,
+                    origin,
+                    licence,
+                    raw,
+                    html,
+                })
+            }
+        }
+    }
+
+    if existing_opt is .Some(found) {
+        let note_path = std.path.join(std.path.join(sources, found), "source.md")
+        let note = std.sys.Fs.read_text(note_path) catch {
+            std.sys.IoError { .. } => fail SourceRefused { msg: "could not read existing $RAW_DIR/$found/source.md" },
+            std.Malformed { .. } => fail SourceRefused { msg: "existing $RAW_DIR/$found/source.md is not valid UTF-8" },
+        }
+        let sid = FrontmatterEmitter.read_prop(note, "source_id") ?? ""
+        let fig_s = FrontmatterEmitter.read_prop(note, "figures") ?? "0"
+        let figs = std.num.parse_u64(fig_s) catch {
+            std.Malformed { .. } => 0,
+            std.Overflow { .. } => 0,
+        }
+        return CaptureResult {
+            status: "unchanged",
+            folder: "$RAW_DIR/$found",
+            source_id: sid,
+            figures: figs,
+            skipped: [],
+            warnings: [],
+        }
+    }
+
+    let .Some(loc) = located_opt else {
+        fail SourceRefused { msg: "internal error: no located source" }
+    }
+
+    // Validate --origin / --licence applicability per capture kind
+    let takes_origin = loc.kind == "PDF file"
+    let takes_licence = loc.kind == "PDF file" || loc.kind == "web PDF"
+    if opts.origin.is_some() && !takes_origin {
+        fail SourceRefused { msg: "--origin is only for a PDF; a ${loc.kind} capture reads its origin from the source. Nothing was written." }
+    }
+    if opts.licence.is_some() && !takes_licence {
+        fail SourceRefused { msg: "--licence is only for a PDF; a ${loc.kind} capture reads its licence from the source. Nothing was written." }
+    }
+
+    let (text, conv_name, fig_count, assets, skipped, warnings) = if loc.format == "pdf" {
+        let pc = PdfConverter.convert(loc.raw.clone())?
+        let pt = pdf_text(pc, loc.source_id)
+        let cname = mineru_name(pc.structured)
+        let empty_warn: Vec<str> = []
+        (pt.text, cname, pt.figures, pt.assets, pt.skipped, empty_warn)
+    } else {
+        convert_page(PageInput { html: loc.html.clone(), origin: loc.origin.clone(), source_id: loc.source_id.clone(), converter_label: converter_label.clone() })?
+    }
+
+    let canonical_body = FrontmatterEmitter.body_of(FrontmatterEmitter.emit([], text))
+    let slug = slug_of(target, loc.source_id, loc.origin)
+    let raw_sha = sha256_hex(loc.raw.view_of())
+    let cb: [u8] = canonical_body
+    let text_sha = sha256_hex(cb)
+
+    let props: Vec<ManifestProp> = [
+        ManifestProp { key: "created", value: today.clone() },
+        ManifestProp { key: "origin", value: loc.origin },
+        ManifestProp { key: "source_id", value: loc.source_id.clone() },
+        ManifestProp { key: "retrieved", value: today.clone() },
+        ManifestProp { key: "licence", value: loc.licence },
+        ManifestProp { key: "converter", value: conv_name },
+        ManifestProp { key: "sha256_raw", value: raw_sha },
+        ManifestProp { key: "sha256_text", value: text_sha },
+        ManifestProp { key: "figures", value: "$fig_count" },
+    ]
+    let note = FrontmatterEmitter.emit(props, canonical_body)
+    if FrontmatterEmitter.body_of(note) != canonical_body {
+        fail SourceRefused { msg: "source note body drifted during frontmatter serialization; nothing was written." }
+    }
+
+    let folder = std.path.join(sources, slug)
+    if (std.sys.Fs.exists(folder) catch { std.sys.IoError { .. } => false }) {
+        fail SourceRefused { msg: "$RAW_DIR/$slug holds another source; nothing was written." }
+    }
+    let made_sources = !(std.sys.Fs.exists(sources) catch { std.sys.IoError { .. } => false })
+    std.sys.Fs.make_dir_all(sources) catch {
+        std.sys.IoError { .. } => fail SourceRefused { msg: "could not create $RAW_DIR/" },
+    }
+    remove_dead_staging(sources)
+
+    let pid = std.sys.Process.pid()
+    let tag = rand_tag6(std.sys.Clock.now() ^ pid.to_u64())
+    let staging = std.path.join(sources, ".$slug-$pid-$tag")
+    std.sys.Fs.create_dir_mode(staging, 493) catch { // 0o755
+        std.sys.IoError { .. } => fail SourceRefused { msg: "could not create staging directory" },
+    }
+    let committed = false
+    defer {
+        if !committed {
+            let _ = cleanup_tree(staging)
+            if made_sources {
+                let inner = std.sys.Fs.list(sources) catch { std.sys.IoError { .. } => [] }
+                if inner.is_empty() {
+                    let _ = cleanup_empty_dir(sources)
+                }
+            }
+        }
+    }
+
+    let empty_b: [u8] = []
+    write_synced(std.path.join(staging, STAGING_MARKER), empty_b)?
+    let assets_dir = std.path.join(staging, "assets")
+    std.sys.Fs.create_dir_mode(assets_dir, 493) catch {
+        std.sys.IoError { .. } => fail SourceRefused { msg: "could not create staging assets directory" },
+    }
+    write_synced(std.path.join(staging, "raw.${loc.format}"), loc.raw.view_of())?
+    for a in assets {
+        write_synced(std.path.join(assets_dir, a.name), a.bytes.view_of())?
+    }
+    let nb: [u8] = note
+    write_synced(std.path.join(staging, "source.md"), nb)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(assets_dir)) catch {
+        std.sys.IoError { .. } => fail SourceRefused { msg: "could not sync staging assets directory" },
+    }
+    std.sys.Fs.remove(std.path.join(staging, STAGING_MARKER)) catch {
+        std.sys.IoError { .. } => fail SourceRefused { msg: "could not remove staging marker" },
+    }
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(staging)) catch {
+        std.sys.IoError { .. } => fail SourceRefused { msg: "could not sync staging directory" },
+    }
+    std.sys.Fs.rename(staging, folder) catch {
+        std.sys.IoError { .. } => fail SourceRefused { msg: "could not move staging folder into place" },
+    }
+    committed = true
+
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(sources)) catch {
+        std.sys.IoError { .. } => warnings.push("could not flush $RAW_DIR/ to disk"),
+    }
+
+    CaptureResult {
+        status: "captured",
+        folder: "$RAW_DIR/$slug",
+        source_id: loc.source_id,
+        figures: fig_count,
+        skipped,
+        warnings,
+    }
+}

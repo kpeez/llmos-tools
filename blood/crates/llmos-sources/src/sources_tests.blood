@@ -1,0 +1,198 @@
+namespace llmos_sources
+
+test "is_local_address matches sources.ts IPv4 and IPv6 allowlist" {
+    let local = [
+        "127.0.0.1", "127.8.8.8", "0.1.2.3", "10.1.2.3",
+        "172.16.0.1", "172.31.255.255", "192.168.1.1", "169.254.169.254",
+        "100.64.0.1", "100.127.255.255", "::1", "::",
+        "fe80::1", "fc00::1", "fd12:3456::1", "::ffff:127.0.0.1",
+        "::ffff:7f00:1", "::127.0.0.1", "64:ff9b::7f00:1", "64:ff9b::127.0.0.1",
+        "2002:7f00:1::", "2001:db8::1", "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+        "224.0.0.1", "239.255.255.250", "240.0.0.1", "255.255.255.255",
+        "198.18.0.1", "198.19.255.255", "not-an-ip",
+    ]
+    for a in local {
+        assert is_local_address(a)
+    }
+    let pub_addrs = [
+        "172.15.0.1", "172.32.0.1", "100.128.0.1", "198.17.255.255",
+        "198.20.0.1", "223.255.255.255", "93.184.216.34", "2606:4700::1",
+    ]
+    for a in pub_addrs {
+        assert !is_local_address(a)
+    }
+}
+
+test "assert_public_url uses std.sys.Dns.Memory and rejects bad schemes, literals, and mixed DNS" {
+    provide { std.sys.Dns.Memory } {
+        std.sys.DnsTable.set("public.example", ["93.184.216.34"])
+        std.sys.DnsTable.set("mixed.example", ["93.184.216.34", "10.0.0.5"])
+
+        let ok = assert_public_url("https://public.example/page")?
+        assert ok.len() == 1
+        assert ok[0] == "93.184.216.34"
+
+        let bad_urls = [
+            "file:///etc/passwd",
+            "ftp://public.example/x",
+            "http://127.0.0.1/",
+            "http://[::1]/",
+            "http://2130706433/",
+            "http://0x7f000001/",
+            "http://0x7f.0.0.1/",
+            "http://0x7f.1/",
+            "http://0177.0.0.1/",
+            "http://127.1/",
+            "http://mixed.example/",
+            "http://nowhere.example/",
+        ]
+        for u in bad_urls {
+            assert (try assert_public_url(u)).is_err()
+        }
+    }
+}
+
+test "clean_url and resolve_url handle fragments, credentials, and relative paths" {
+    assert clean_url("https://reader:secret@example.org/a#one") == .Some("https://example.org/a")
+    assert resolve_url("/licenses/by", "https://example.org/papers/open-study.html") == .Some("https://example.org/licenses/by")
+    assert resolve_url("img/pool.jpg", "https://example.org/papers/open-study.html") == .Some("https://example.org/papers/img/pool.jpg")
+    assert resolve_url("../fig.png", "https://example.org/papers/sub/page.html") == .Some("https://example.org/papers/fig.png")
+}
+
+test "slug_of and unique_name match sources.ts" {
+    let target = Target.Web { url: "https://example.org/a" }
+    assert slug_of(target, "web:https://example.org/a", "https://example.org/a") == "example-org-a-3b3bbbea"
+    let taken: Set<str> = Set.new()
+    assert unique_name("Fig 1.png", mut taken) == "Fig_1.png"
+    assert unique_name("fig_1.png", mut taken) == "2-fig_1.png"
+    assert unique_name("FIG_1.png", mut taken) == "3-FIG_1.png"
+}
+
+test "unwrap_bracketed_alts and point_images_at_assets rewrite exact image URLs only" {
+    let assets: Map<str, str> = Map.new()
+    assets.insert("https://example.org/a.png", "a.png")
+    let input = "[the file](https://example.org/a.png)\n![[Uncaptioned image]](https://example.org/u.png)\n![cap](https://example.org/a.png)\n![q](<https://example.org/a.png> \"t\")\n![other](https://example.org/a.png?download=1)\n"
+    let got = point_images_at_assets(unwrap_bracketed_alts(input), assets)
+    assert got.contains("[the file](https://example.org/a.png)")
+    assert got.contains("![Uncaptioned image](https://example.org/u.png)")
+    assert got.contains("![cap](assets/a.png)")
+    assert got.contains("![q](<assets/a.png> \"t\")")
+    assert got.contains("![other](https://example.org/a.png?download=1)")
+    assert !got.contains("[[")
+}
+
+test "captioned_figures filters nested panels, listings, and tables" {
+    let html = "<html><body><article><figure class=\"ltx_figure\"><figure class=\"ltx_figure ltx_figure_panel\"><img src=\"p.png\"><figcaption>(a) panel</figcaption></figure><figcaption>Figure 1: whole</figcaption></figure><figure class=\"ltx_figure\"><figure class=\"ltx_figure_panel\"><figcaption>(a) only panel</figcaption></figure></figure><figure class=\"ltx_figure ltx_lstlisting\"><figcaption>Figure 2: code</figcaption></figure><figure class=\"ltx_table\"><figcaption>Table 1: numbers</figcaption></figure></article></body></html>"
+    let figs = captioned_figures(html, "https://example.org/a")
+    assert figs.len() == 1
+    assert figs[0].caption == "Figure 1: whole"
+    assert figs[0].images.len() == 1
+    assert figs[0].images[0] == "https://example.org/p.png"
+}
+
+test "web_licence, arxiv_licence, shown_version, and decode_page" {
+    let html = "<html><head><meta charset=\"iso-8859-1\"><link rel=\"license\" href=\"/licenses/by\"></head><body><p>ok</p></body></html>"
+    assert web_licence(html, "https://example.org/a") == "https://example.org/licenses/by"
+    let meta = "<html><head><meta name=\"dc.rights\" content=\"CC-BY-4.0\"></head><body></body></html>"
+    assert web_licence(meta, "https://example.org/a") == "CC-BY-4.0"
+    let abs = "<html><body><div class=\"abs-license\"><a href=\"http://arxiv.org/licenses/nonexclusive-distrib/1.0/\">lic</a></div><div class=\"submission-history\"><strong><a href=\"/abs/1811.00743v1\">[v1]</a></strong><strong>[v2]</strong></div></body></html>"
+    assert arxiv_licence(abs, "https://arxiv.org/abs/1811.00743") == "http://arxiv.org/licenses/nonexclusive-distrib/1.0/"
+    assert shown_version(abs) == .Some("v2")
+
+    // latin-1 0xe9 -> 'é'
+    let raw: Vec<u8> = [60, 109, 101, 116, 97, 32, 99, 104, 97, 114, 115, 101, 116, 61, 34, 105, 115, 111, 45, 56, 56, 53, 57, 45, 49, 34, 62, 99, 97, 102, 233]
+    assert decode_page(raw.view_of(), "").contains("café")
+}
+
+test "pdf_figures and pdf_text group panels and skip missing images" {
+    let sc_json = "{\"pages\":[{\"page_idx\":0,\"blocks\":[{\"type\":\"text\",\"captions\":[]},{\"type\":\"image\",\"captions\":[{\"content\":\"a\"}],\"image_source\":\"images/p1.jpg\"},{\"type\":\"image\",\"captions\":[],\"image_source\":\"images/p2.jpg\"},{\"type\":\"image\",\"captions\":[{\"content\":\"Fig. 1 | Whole figure.\"}],\"image_source\":\"images/p3.jpg\"}]}],\"metadata\":{\"producer\":{\"version\":\"4.0.12\"},\"document\":{\"title\":\"A study\"}},\"extensions\":{\"mineru\":{\"tier\":\"advanced\"}}}"
+    let structured = parse_structured_json(sc_json)?
+    assert mineru_name(structured) == "mineru@4.0.12 --tier advanced --disable-image-analysis"
+    let conv = PdfConversion {
+        markdown: "Intro.\n\n![](images/p1.jpg)\n",
+        structured,
+        images: [
+            PdfImageEntry { path: "images/p1.jpg", bytes: [1] },
+            PdfImageEntry { path: "images/p2.jpg", bytes: [2] },
+            PdfImageEntry { path: "images/unused.jpg", bytes: [9] },
+        ],
+    }
+    let pt = pdf_text(conv, "sha256:abc")
+    assert pt.figures == 1
+    assert pt.assets.len() == 2
+    assert pt.skipped.len() == 1
+    assert pt.skipped[0] == "images/p3.jpg: MinerU wrote no such image"
+    assert pt.text.starts_with("# A study\n\nIntro.\n\n![](assets/p1.jpg)")
+    assert pt.text.contains("## Figures\n\nFig. 1 | Whole figure.\n\n![](assets/p1.jpg)\n\n![](assets/p2.jpg)")
+}
+
+test "captioned_figures skips file:// and non-http image URLs" {
+    let html = "<html><body><figure><img src=\"img/pool.jpg\"><img src=\"file:///etc/passwd\"><figcaption>Figure 1: Pool</figcaption></figure></body></html>"
+    let figs = captioned_figures(html, "https://example.org/papers/open-study.html")
+    assert figs.len() == 1
+    assert figs[0].images.len() == 1
+    assert figs[0].images[0] == "https://example.org/papers/img/pool.jpg"
+    let parsed_file = parse_url("file:///etc/passwd")
+    assert parsed_file.is_some()
+    let resolved = resolve_url("file:///etc/passwd", "https://example.org/papers/open-study.html")
+    assert resolved == .Some("file:///etc/passwd")
+}
+
+test "extract_container_html slices matching container and ignores missing" {
+    let html = "<html><body><div class=\"refs\">x</div><div class=\"article fulltext-view\"><p>Main body</p></div></body></html>"
+    let hit = extract_container_html(html, ".article.fulltext-view")
+    assert hit == .Some("<div class=\"article fulltext-view\"><p>Main body</p></div>")
+    assert extract_container_html(html, "article").is_none()
+}
+
+test "remove_dead_staging keeps live PID and unmarked non-empty dirs" {
+    provide { std.sys.Host } {
+        let dir_handle = std.r#test.TempDir.with_prefix("llmos_staging_test_") catch { std.sys.IoError { .. } => { assert false
+            return } }
+        defer {
+            let _ = (try std.r#test.TempDir.close(move dir_handle)).is_ok()
+        }
+        let dir = dir_handle.path()
+        let live_pid = std.sys.Process.pid()
+        let live_dir = std.path.join(dir, ".a-$live_pid-abc123")
+        let dead_marked = std.path.join(dir, ".b-99999999-def456")
+        let dead_empty = std.path.join(dir, ".c-99999998-ghi789")
+        let dead_nonempty = std.path.join(dir, ".d-99999997-jkl012")
+        let empty_b: [u8] = []
+        let note_b: [u8] = "keep"
+        std.sys.Fs.create_dir_mode(live_dir, 493) catch { std.sys.IoError { .. } => assert false }
+        std.sys.Fs.write(std.path.join(live_dir, STAGING_MARKER), empty_b.to_vec()) catch { std.sys.IoError { .. } => assert false }
+        std.sys.Fs.create_dir_mode(dead_marked, 493) catch { std.sys.IoError { .. } => assert false }
+        std.sys.Fs.write(std.path.join(dead_marked, STAGING_MARKER), empty_b.to_vec()) catch { std.sys.IoError { .. } => assert false }
+        std.sys.Fs.create_dir_mode(dead_empty, 493) catch { std.sys.IoError { .. } => assert false }
+        std.sys.Fs.create_dir_mode(dead_nonempty, 493) catch { std.sys.IoError { .. } => assert false }
+        std.sys.Fs.write(std.path.join(dead_nonempty, "user.txt"), note_b.to_vec()) catch { std.sys.IoError { .. } => assert false }
+        remove_dead_staging(dir)
+        assert (std.sys.Fs.exists(live_dir) catch { std.sys.IoError { .. } => false })
+        assert !(std.sys.Fs.exists(dead_marked) catch { std.sys.IoError { .. } => true })
+        assert !(std.sys.Fs.exists(dead_empty) catch { std.sys.IoError { .. } => true })
+        assert (std.sys.Fs.exists(dead_nonempty) catch { std.sys.IoError { .. } => false })
+    }
+}
+
+test "fuzz ssrf url and ip parser never panic" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let s = t.utf8(64)
+    let _ = is_local_address(s)
+    let _ = parse_url(s)
+    let _ = clean_url(s)
+    assert true
+}
+
+test "fuzz html scanner and image rewriter never panic" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let s = t.utf8(128)
+    let _ = captioned_figures(s, "https://example.org/p")
+    let _ = web_licence(s, "https://example.org/p")
+    let _ = shown_version(s)
+    let _ = visible_words(s)
+    let assets: Map<str, str> = Map.new()
+    assets.insert("https://x.example/a.png", "a.png")
+    let _ = point_images_at_assets(unwrap_bracketed_alts(s), assets)
+    assert true
+}
