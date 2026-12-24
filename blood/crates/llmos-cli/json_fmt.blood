@@ -1,0 +1,224 @@
+namespace llmos_cli
+
+// Shared canonical JSON serializers matching `cli/src/commands.ts` & `cli/src/qmd.ts`.
+// Produces compact JSON (MCP emits compact directly; `run_cli` pretty-prints with 2-space indent).
+
+pub fn write_str_array_json(mut w: std.json.Writer, xs: [str]) {
+    w.begin_array()
+    for x in xs {
+        w.str(x)
+    }
+    w.end_array()
+}
+
+pub fn write_prop_value_json(mut w: std.json.Writer, v: llmos_frontmatter.PropertyValue) {
+    match v {
+        .Str(s) => w.str(s)
+        .List(items) => {
+            w.begin_array()
+            for item in items {
+                write_prop_value_json(mut w, item)
+            }
+            w.end_array()
+        }
+        .Map(entries) => {
+            w.begin_object()
+            for entry in entries {
+                w.key(entry.key)
+                write_prop_value_json(mut w, entry.value)
+            }
+            w.end_object()
+        }
+    }
+}
+
+pub fn write_properties_json(mut w: std.json.Writer, props: llmos_frontmatter.Properties) {
+    w.begin_object()
+    for entry in props.entries {
+        w.key(entry.key)
+        write_prop_value_json(mut w, entry.value)
+    }
+    w.end_object()
+}
+
+pub fn write_note_record_json(
+    mut w: std.json.Writer,
+    rec: llmos_vault.NoteRecord,
+    properties_only: bool,
+    section: Option<(str, str)>,
+) {
+    w.begin_object()
+    w.field_str("name", rec.name)
+    w.field_str("path", rec.path)
+    w.key("properties")
+    write_properties_json(mut w, rec.properties)
+    match section {
+        .Some((heading, sec_body)) => {
+            w.field_str("body", sec_body)
+            w.field_str("section", heading)
+        }
+        .None => {
+            if !properties_only {
+                w.field_str("body", rec.body)
+            }
+        }
+    }
+    w.end_object()
+}
+
+pub fn encode_note_record(
+    rec: llmos_vault.NoteRecord,
+    properties_only: bool,
+    section: Option<(str, str)>,
+) -> str {
+    let w = std.json.Writer.new()
+    write_note_record_json(mut w, rec, properties_only, section)
+    w.finish()
+}
+
+pub fn encode_note_records(recs: [llmos_vault.NoteRecord], properties_only: bool) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for rec in recs {
+        write_note_record_json(mut w, rec, properties_only, .None)
+    }
+    w.end_array()
+    w.finish()
+}
+
+pub fn encode_neighbors(nb: llmos_vault.Neighbors) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("note", nb.note)
+    w.key("outgoing")
+    write_str_array_json(mut w, nb.outgoing.view_of())
+    w.key("unresolved_outgoing")
+    write_str_array_json(mut w, nb.unresolved_outgoing.view_of())
+    w.key("backlinks")
+    write_str_array_json(mut w, nb.backlinks.view_of())
+    w.key("topic_siblings")
+    write_str_array_json(mut w, nb.topic_siblings.view_of())
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_subgraph(sg: llmos_vault.Subgraph) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("root", sg.root)
+    w.key("nodes")
+    write_str_array_json(mut w, sg.nodes.view_of())
+    w.key("unresolved")
+    write_str_array_json(mut w, sg.unresolved.view_of())
+    w.key("edges")
+    w.begin_array()
+    for e in sg.edges {
+        w.begin_array()
+        w.str(e.from)
+        w.str(e.to)
+        w.str(e.kind.as_str())
+        w.end_array()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+pub fn write_authoring_finding_json(mut w: std.json.Writer, f: llmos_vault.AuthoringFinding) {
+    w.begin_object()
+    w.field_str("code", f.code)
+    w.field_u64("line", f.line)
+    w.field_str("message", f.message)
+    w.field_str("target", f.target)
+    w.end_object()
+}
+
+pub fn encode_note_check(nc: llmos_vault.NoteCheck) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("path", nc.path)
+    w.key("body_links")
+    write_str_array_json(mut w, nc.body_links.view_of())
+    w.key("property_links")
+    write_str_array_json(mut w, nc.property_links.view_of())
+    w.key("findings")
+    w.begin_array()
+    for f in nc.findings {
+        write_authoring_finding_json(mut w, f)
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}
+
+pub fn encode_invalid_frontmatter_entries(entries: [llmos_vault.InvalidFrontmatterEntry]) -> str {
+    let w = std.json.Writer.new()
+    w.begin_array()
+    for e in entries {
+        w.begin_object()
+        w.field_str("path", e.path)
+        w.key("findings")
+        w.begin_array()
+        for f in e.findings {
+            write_authoring_finding_json(mut w, f)
+        }
+        w.end_array()
+        w.end_object()
+    }
+    w.end_array()
+    w.finish()
+}
+
+pub fn encode_health_report(h: llmos_vault.VaultHealth, qmd: llmos_vault.QmdSection) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.key("orphans")
+    write_str_array_json(mut w, h.orphans.view_of())
+    w.key("dead_ends")
+    write_str_array_json(mut w, h.dead_ends.view_of())
+    w.key("unresolved_links")
+    w.begin_array()
+    for u in h.unresolved_links {
+        w.begin_object()
+        w.field_str("referrer", u.referrer)
+        w.field_str("target", u.target)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("schema_violations")
+    w.begin_array()
+    for sv in h.schema_violations {
+        w.begin_object()
+        w.field_str("path", sv.path)
+        w.field_str("message", sv.message)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("stale_inbox")
+    write_str_array_json(mut w, h.stale_inbox.view_of())
+    w.key("overdue_jobs")
+    w.begin_array()
+    for j in h.overdue_jobs {
+        w.begin_object()
+        w.field_str("job", j.job)
+        match j.last_success {
+            .Some(s) => w.field_str("last_success", s)
+            .None => w.field_null("last_success")
+        }
+        w.field_i64("max_age_days", j.max_age_days)
+        w.end_object()
+    }
+    w.end_array()
+    w.key("qmd_gaps")
+    write_str_array_json(mut w, qmd.qmd_gaps.view_of())
+    match qmd.qmd_unembedded {
+        .Some(n) => w.field_u64("qmd_unembedded", n)
+        .None => w.field_null("qmd_unembedded")
+    }
+    match qmd.qmd_notice {
+        .Some(s) => w.field_str("qmd_notice", s)
+        .None => w.field_null("qmd_notice")
+    }
+    w.end_object()
+    w.finish()
+}

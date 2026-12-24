@@ -490,7 +490,7 @@ fn hex_of_32(bytes: [u8; 32]) -> str {
 }
 
 fn host_is_file(path: str) -> bool needs { std.sys.Fs } {
-    let st = std.sys.Fs.lstat(path) catch {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
         std.sys.IoError { .. } => return false
     }
     match st.kind {
@@ -500,12 +500,25 @@ fn host_is_file(path: str) -> bool needs { std.sys.Fs } {
 }
 
 fn host_is_dir(path: str) -> bool needs { std.sys.Fs } {
-    let st = std.sys.Fs.lstat(path) catch {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
         std.sys.IoError { .. } => return false
     }
     match st.kind {
         .Dir => true
         _ => false
+    }
+}
+
+fn host_path_entry_exists(path: str) -> bool needs { std.sys.Fs } {
+    let _ = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { .. } => return false
+    }
+    true
+}
+
+fn host_real_or_self(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.resolve(path) catch {
+        std.sys.IoError { .. } => path.clone()
     }
 }
 
@@ -537,6 +550,16 @@ fn host_configured_root() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if s.is_empty() { .None } else { .Some(s) }
 }
 
+fn host_is_executable_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return false
+    }
+    if !(st.kind is .File) {
+        return false
+    }
+    st.mode == 0u16 || (st.mode & 0o111u16) != 0u16
+}
+
 fn host_which_all(name: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
     let out: Vec<str> = []
     let path_env = std.sys.Env.var("PATH") ?? ""
@@ -545,7 +568,7 @@ fn host_which_all(name: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
             continue
         }
         let cand = std.path.join(dir, name)
-        if host_is_file(cand) {
+        if host_is_executable_file(cand) {
             out.push(cand)
         }
     }
@@ -565,16 +588,20 @@ fn host_run_probe(program: str, args: [str], timeout_secs: u64) -> ProbeOutput n
         stderr: .Capture
         timeout_ns: timeout_secs * 1_000_000_000
     }
-    let out = std.sys.Process.run(cmd) catch {
-        std.sys.IoError { .. } => return ProbeOutput {
-            exit_code: 1
-            output: "failed to run $program"
-            timed_out: false
-        }
-        std.sys.Nonzero { .. } => return ProbeOutput {
-            exit_code: 1
-            output: "$program exited non-zero"
-            timed_out: false
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => {
+            if kind == std.sys.IoKind.TimedOut {
+                return ProbeOutput {
+                    exit_code: 124
+                    output: "${basename_of(program)} timed out after ${timeout_secs}s"
+                    timed_out: true
+                }
+            }
+            return ProbeOutput {
+                exit_code: 1
+                output: "failed to run $program"
+                timed_out: false
+            }
         }
     }
     if out.timed_out {
@@ -585,7 +612,7 @@ fn host_run_probe(program: str, args: [str], timeout_secs: u64) -> ProbeOutput n
         }
     }
     let code: i64 = match out.status {
-        .Code(c) => c.to_i64()
+        .Code { code: c } => c.to_i64()
         _ => 1
     }
     let combined = trim_trailing_newlines("${out.stdout}${out.stderr}")
@@ -593,47 +620,554 @@ fn host_run_probe(program: str, args: [str], timeout_secs: u64) -> ProbeOutput n
 }
 
 fn host_heartbeat_path() -> str needs { std.sys.Env } {
-    let state = match std.sys.Env.var("XDG_STATE_HOME") {
-        .Some(v) => if v.is_empty() { "" } else { v }
-        .None => ""
-    }
-    let base = if !state.is_empty() {
-        state
-    } else {
-        let home = std.sys.Env.var("HOME") ?? ""
-        std.path.join(home, ".local/state")
-    }
-    std.path.join(base, "llmos/hooks.json")
+    llmos_core.heartbeat.heartbeat_path(host_env_map(), "")
 }
 
-fn optional_json_str(entry: std.json.Cursor, key: str, fallback: str) -> str {
-    let field = entry.field(key) catch {
-        std.json.Bad { .. } => return fallback.clone()
-    }
-    field.as_str() catch {
-        std.json.Bad { .. } => fallback.clone()
-    }
-}
+const DAY_NS: i64 = 86_400_000_000_000
 
-fn host_heartbeat(agent_key: str) -> Option<HeartbeatInfo> needs { std.sys.Env, std.sys.Fs } {
-    let path = host_heartbeat_path()
-    let text = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { .. } => return .None
+fn host_heartbeat_age_days(time_str: str) -> Option<i64> needs { std.sys.Clock } {
+    let ts = std.time.parse_rfc3339(time_str) catch {
         std.Malformed { .. } => return .None
     }
-    let cur = std.json.Cursor.new(std.bytes.of_str(text).view_of())
-    let entry = cur.field(agent_key) catch {
-        std.json.Bad { .. } => return .None
+    let now_ns = std.sys.Clock.wall().ns
+    let diff = now_ns - ts.ns
+    let days = if diff >= 0 {
+        diff / DAY_NS
+    } else {
+        (diff - (DAY_NS - 1)) / DAY_NS
     }
-    let t = (entry.field("time") catch { std.json.Bad { .. } => return .None }).as_str() catch { std.json.Bad { .. } => return .None }
-    let sha = (entry.field("bundleSha256") catch { std.json.Bad { .. } => return .None }).as_str() catch { std.json.Bad { .. } => return .None }
-    let rt = optional_json_str(entry, "bun", "blood")
-    .Some(HeartbeatInfo { time: t, runtime: rt, bundle_sha256: sha, age_days: .Some(0) })
+    .Some(days)
 }
 
-/// Live `DoctorHost` layer reading host env, filesystem, and subprocess probes.
-/// qmd SQLite, service socket, and MCP probe hooks plug in during PR-6 integration.
-pub layer LiveDoctorHost: DoctorHost needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+fn host_heartbeat(agent_key: str) -> Option<HeartbeatInfo> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let beats = llmos_core.heartbeat.read_heartbeats(host_env_map(), "")
+    let .Some(hb) = beats.get_view(agent_key) else { return .None }
+    let rt = if hb.bun.starts_with("blood") || hb.bun.starts_with("bun ") {
+        hb.bun.clone()
+    } else {
+        "bun ${hb.bun}"
+    }
+    let age = host_heartbeat_age_days(hb.time)
+    .Some(HeartbeatInfo {
+        time: hb.time.clone()
+        runtime: rt
+        bundle_sha256: hb.bundle_sha256.clone()
+        age_days: age
+    })
+}
+
+fn host_unknown_heartbeat_time() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let beats = llmos_core.heartbeat.read_heartbeats(host_env_map(), "")
+    match beats.get_view("unknown") {
+        .Some(hb) => .Some(hb.time.clone())
+        .None => .None
+    }
+}
+
+fn env_non_empty(name: str) -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(name) {
+        .Some(v) if !v.is_empty() => .Some(v)
+        _ => .None
+    }
+}
+
+fn synced_claude_install(config: str) -> AgentInstall needs { std.sys.Fs } {
+    let synced = std.path.join(config, "plugins/synced")
+    let buckets = std.sys.Fs.list(synced) catch {
+        std.sys.IoError { .. } => return .NotInstalled
+    }
+    for bucket in buckets {
+        let bdir = std.path.join(synced, bucket.name)
+        let mpath = std.path.join(bdir, "manifest.json")
+        let raw = std.sys.Fs.read_text(mpath) catch {
+            std.sys.IoError { .. } => continue
+            std.Malformed { .. } => continue
+        }
+        let doc = std.json.Value.parse(raw) catch {
+            std.json.Bad { .. } => continue
+        }
+        let .Some(plugins_val) = doc.get_view("plugins") else { continue }
+        match plugins_val {
+            .List { items } => {
+                for i in 0u64..items.len() {
+                    let plugin = items[i]
+                    let mkt = match plugin.get_view("marketplaceName") {
+                        .Some(v) => v.as_str() ?? ""
+                        .None => ""
+                    }
+                    let pname = match plugin.get_view("name") {
+                        .Some(v) => v.as_str() ?? ""
+                        .None => ""
+                    }
+                    if mkt != "llmos-tools" || pname.is_empty() {
+                        continue
+                    }
+                    let folder = std.path.join(bdir, pname)
+                    let pjson_path = std.path.join(folder, ".claude-plugin/plugin.json")
+                    let ptext = std.sys.Fs.read_text(pjson_path) catch {
+                        std.sys.IoError { .. } => continue
+                        std.Malformed { .. } => continue
+                    }
+                    let pdoc = std.json.Value.parse(ptext) catch {
+                        std.json.Bad { .. } => continue
+                    }
+                    let actual_name = match pdoc.get_view("name") {
+                        .Some(v) => v.as_str() ?? ""
+                        .None => ""
+                    }
+                    if actual_name == "llmos" {
+                        return .Installed { path: folder }
+                    }
+                }
+            }
+            _ => ()
+        }
+    }
+    .NotInstalled
+}
+
+fn host_claude_install() -> AgentInstall needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let config = env_non_empty("CLAUDE_CONFIG_DIR") ?? std.path.join(home, ".claude")
+    let raw = std.sys.Fs.read_text(std.path.join(config, "plugins/installed_plugins.json")) catch {
+        std.sys.IoError { .. } => return synced_claude_install(config)
+        std.Malformed { .. } => return synced_claude_install(config)
+    }
+    let doc = std.json.Value.parse(raw) catch {
+        std.json.Bad { .. } => return synced_claude_install(config)
+    }
+    let .Some(plugins) = doc.get_view("plugins") else {
+        return synced_claude_install(config)
+    }
+    let .Some(entries) = plugins.get_view(PLUGIN_ID) else {
+        return synced_claude_install(config)
+    }
+    match entries {
+        .List { items } => {
+            if items.len() == 0 {
+                return synced_claude_install(config)
+            }
+            match items[0].get_view("installPath") {
+                .Some(v) => match v.as_str() {
+                    .Some(p) => .Installed { path: p }
+                    .None => .MissingCopy
+                }
+                .None => .MissingCopy
+            }
+        }
+        _ => synced_claude_install(config)
+    }
+}
+
+fn parse_version_parts(name: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for part in name.split(".") {
+        let num = std.num.parse_u64(part) catch {
+            std.Malformed { .. } => 0
+            std.Overflow { .. } => 0
+        }
+        out.push(num)
+    }
+    out
+}
+
+fn cmp_versions_desc(a: str, b: str) -> Ordering {
+    let va = parse_version_parts(a)
+    let vb = parse_version_parts(b)
+    let n = if va.len() > vb.len() { va.len() } else { vb.len() }
+    for i in 0u64..n {
+        let xa = if i < va.len() { va[i] } else { 0 }
+        let xb = if i < vb.len() { vb[i] } else { 0 }
+        if xa != xb {
+            return if xb < xa { Ordering.Less } else { Ordering.Greater }
+        }
+    }
+    Ordering.Equal
+}
+
+fn is_toml_enabled_false(line: str) -> bool {
+    let t = line.trim()
+    let eq = t.find("=") catch { NotFound => return false }
+    let lhs = t[0..eq].trim()
+    let rhs = t[(eq + 1)..t.len()].trim()
+    lhs == "enabled" && rhs == "false"
+}
+
+fn host_codex_install() -> AgentInstall needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let codex = env_non_empty("CODEX_HOME") ?? std.path.join(home, ".codex")
+    let raw = std.sys.Fs.read_text(std.path.join(codex, "config.toml")) catch {
+        std.sys.IoError { .. } => return .NotInstalled
+        std.Malformed { .. } => return .NotInstalled
+    }
+    let lines = raw.split("\n")
+    let want_hdr = "[plugins.\"$PLUGIN_ID\"]"
+    let start_opt: Option<u64> = .None
+    for i in 0u64..lines.len() {
+        if lines[i].trim() == want_hdr {
+            start_opt = .Some(i)
+            break
+        }
+    }
+    let .Some(start) = start_opt else { return .NotInstalled }
+    for i in (start + 1)..lines.len() {
+        let t = lines[i].trim()
+        if t.starts_with("[") {
+            break
+        }
+        if is_toml_enabled_false(t) {
+            return .NotInstalled
+        }
+    }
+    let cache = std.path.join(codex, "plugins/cache/llmos-tools/llmos")
+    let entries = std.sys.Fs.list(cache) catch {
+        std.sys.IoError { .. } => return .MissingCopy
+    }
+    let versions: Vec<str> = []
+    for e in entries {
+        if host_is_dir(std.path.join(cache, e.name)) {
+            versions.push(e.name.clone())
+        }
+    }
+    if versions.is_empty() {
+        return .MissingCopy
+    }
+    versions.sort_by { a, b => cmp_versions_desc(a, b) }
+    .Installed { path: std.path.join(cache, versions[0]) }
+}
+
+fn host_agy_install() -> AgentInstall needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let gemini_cfg = std.path.join(home, ".gemini/config")
+    let plugin_dir = std.path.join(gemini_cfg, "plugins/llmos")
+    if !host_is_dir(plugin_dir) {
+        return .NotInstalled
+    }
+    let raw_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(std.path.join(gemini_cfg, "config.json"))?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    if raw_opt is .Some(raw) {
+        if (try std.json.Value.parse(raw)) is .Ok(doc) {
+            if doc.get_view("plugins") is .Some(plugins) {
+                if plugins.get_view("llmos") is .Some(llmos) {
+                    if llmos.get_view("enabled") is .Some(en) {
+                        if en.as_bool() == .Some(false) {
+                            return .NotInstalled
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Installed { path: plugin_dir }
+}
+
+fn host_hermes_install() -> AgentInstall needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let plugin_dir = std.path.join(home, ".hermes/plugins/llmos")
+    if !host_path_entry_exists(plugin_dir) {
+        return .NotInstalled
+    }
+    if !host_is_dir(plugin_dir) {
+        return .MissingCopy
+    }
+    let real = host_real_or_self(plugin_dir)
+    let parent = std.path.parent(real) catch {
+        NotFound => real.clone()
+    }
+    .Installed { path: parent }
+}
+
+fn host_opencode_install() -> AgentInstall needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let cfg = env_non_empty("XDG_CONFIG_HOME") ?? std.path.join(home, ".config")
+    if !host_is_file(std.path.join(cfg, "opencode/plugins/llmos.ts")) {
+        return .NotInstalled
+    }
+    let root = env_non_empty("LLMOS_PLUGIN_ROOT") ?? std.path.join(home, ".local/share/llmos/current")
+    if host_is_dir(root) {
+        .Installed { path: host_real_or_self(root) }
+    } else {
+        .MissingCopy
+    }
+}
+
+fn host_agent_install(agent_key: str) -> AgentInstall needs { std.sys.Env, std.sys.Fs } {
+    if agent_key == "claude" {
+        host_claude_install()
+    } else if agent_key == "codex" {
+        host_codex_install()
+    } else if agent_key == "agy" {
+        host_agy_install()
+    } else if agent_key == "hermes" {
+        host_hermes_install()
+    } else if agent_key == "opencode" {
+        host_opencode_install()
+    } else {
+        .NotInstalled
+    }
+}
+
+const HERMES_INSTALLS: str = "~/.local/share/llmos"
+
+fn is_env_word_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// Expand `${VAR}` and leading `~` / `~/` the way Hermes expands `skills.external_dirs`.
+fn expand_hermes_path(path: str, home: str, env: Map<str, str>) -> str {
+    let out = std.text.Builder.new()
+    let n = path.len()
+    let i: u64 = 0
+    while i < n {
+        if i + 2 < n && path.byte(i) == '$' && path.byte(i + 1) == '{' {
+            let j = i + 2
+            while j < n && is_env_word_byte(path.byte(j)) {
+                j += 1
+            }
+            if j > i + 2 && j < n && path.byte(j) == '}' {
+                let var_name = path[(i + 2)..j].clone()
+                if env.get_view(var_name) is .Some(v) {
+                    out.push_str(v)
+                }
+                i = j + 1
+                continue
+            }
+        }
+        i = llmos_vault.push_char_at(mut out, path, i)
+    }
+    let expanded = out.finish()
+    if expanded == "~" {
+        home.clone()
+    } else if expanded.starts_with("~/") {
+        "$home${expanded[1..expanded.len()]}"
+    } else {
+        expanded
+    }
+}
+
+fn inside_llmos_installs(path: str, home: str) -> bool needs { std.sys.Fs } {
+    let root = std.path.join(home, ".local/share/llmos")
+    let real_root = std.sys.Fs.resolve(root) catch {
+        std.sys.IoError { .. } => return false
+    }
+    let real_path = std.sys.Fs.resolve(path) catch {
+        std.sys.IoError { .. } => return false
+    }
+    real_path.starts_with("$real_root/")
+}
+
+fn yaml_resolve_node(doc: yaml.Doc, id: yaml.NodeId) -> Option<yaml.NodeId> {
+    if doc.kind(id) == .Alias {
+        doc.resolve(id)
+    } else {
+        .Some(id)
+    }
+}
+
+fn yaml_map_get(doc: yaml.Doc, map_id: yaml.NodeId, key: str) -> Option<yaml.NodeId> {
+    let .Some(resolved_map) = yaml_resolve_node(doc, map_id) else { return .None }
+    if doc.kind(resolved_map) != .Map {
+        return .None
+    }
+    let .Some(child) = doc.get(resolved_map, key) else { return .None }
+    yaml_resolve_node(doc, child)
+}
+
+fn yaml_str_list(doc: yaml.Doc, id: yaml.NodeId) -> Vec<str> {
+    let out: Vec<str> = []
+    if doc.kind(id) != .Seq {
+        return out
+    }
+    let n = doc.child_count(id)
+    for i in 0u64..n {
+        let .Some(cid) = doc.at(id, i) else { continue }
+        let .Some(res) = yaml_resolve_node(doc, cid) else { continue }
+        if doc.kind(res) == .Scalar {
+            if doc.as_str(res) is .Some(s) {
+                out.push(s)
+            }
+        }
+    }
+    out
+}
+
+fn resolve_under_home(profile_home: str, p: str) -> str {
+    if std.path.is_abs(p) {
+        std.path.normalize(p)
+    } else {
+        std.path.normalize(std.path.join(profile_home, p))
+    }
+}
+
+fn hermes_profile_gaps(profile_home: str, home: str, env: Map<str, str>) -> Vec<str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read_text(std.path.join(profile_home, "config.yaml")) catch {
+        std.sys.IoError { .. } => return ["a readable config.yaml"]
+        std.Malformed { .. } => return ["a readable config.yaml"]
+    }
+    let doc = yaml.Doc.parse(raw) catch {
+        yaml.Error { .. } => return ["a readable config.yaml"]
+    }
+    let root_opt: Option<yaml.NodeId> = match doc.root_id() {
+        .Some(rid) => yaml_resolve_node(doc, rid)
+        .None => .None
+    }
+    let gaps: Vec<str> = []
+
+    let has_mcp = match root_opt {
+        .Some(rid) => match yaml_map_get(doc, rid, "mcp_servers") {
+            .Some(servers) => yaml_map_get(doc, servers, "llmos").is_some()
+            .None => false
+        }
+        .None => false
+    }
+    if !has_mcp {
+        gaps.push("the llmos MCP server (mcp_servers.llmos)")
+    }
+
+    let mem_provider = match root_opt {
+        .Some(rid) => match yaml_map_get(doc, rid, "memory") {
+            .Some(mem) => match yaml_map_get(doc, mem, "provider") {
+                .Some(pv) if doc.kind(pv) == .Scalar => doc.as_str(pv) ?? ""
+                _ => ""
+            }
+            .None => ""
+        }
+        .None => ""
+    }
+    if mem_provider != "llmos" {
+        gaps.push("the llmos memory provider (memory.provider: llmos)")
+    }
+
+    let raw_dirs: Vec<str> = match root_opt {
+        .Some(rid) => match yaml_map_get(doc, rid, "skills") {
+            .Some(sk) => match yaml_map_get(doc, sk, "external_dirs") {
+                .Some(ed) => {
+                    if doc.kind(ed) == .Scalar {
+                        match doc.as_str(ed) {
+                            .Some(s) => [s]
+                            .None => []
+                        }
+                    } else {
+                        yaml_str_list(doc, ed)
+                    }
+                }
+                .None => []
+            }
+            .None => []
+        }
+        .None => []
+    }
+    let llmos_skills: Vec<str> = []
+    for d in raw_dirs {
+        let full = resolve_under_home(profile_home, expand_hermes_path(d, home, env))
+        if host_is_file(std.path.join(full, "maintain-llmos/SKILL.md")) {
+            llmos_skills.push(full)
+        }
+    }
+    if llmos_skills.is_empty() {
+        gaps.push("the llmOS skills (skills.external_dirs)")
+    } else {
+        let any_inside = for d in llmos_skills {
+            if inside_llmos_installs(d, home) {
+                break true
+            }
+        } else { false }
+        if !any_inside {
+            gaps.push("skills.external_dirs inside $HERMES_INSTALLS (set it to $HERMES_INSTALLS/current/skills, not a checkout)")
+        }
+    }
+
+    let enabled_plugins: Vec<str> = match root_opt {
+        .Some(rid) => match yaml_map_get(doc, rid, "plugins") {
+            .Some(pl) => match yaml_map_get(doc, pl, "enabled") {
+                .Some(en) => yaml_str_list(doc, en)
+                .None => []
+            }
+            .None => []
+        }
+        .None => []
+    }
+    if !enabled_plugins.contains("llmos") {
+        gaps.push("the enabled llmos plugin (plugins.enabled)")
+    }
+
+    let plugin_path = std.path.join(profile_home, "plugins/llmos")
+    if !host_is_file(std.path.join(plugin_path, "__init__.py")) {
+        gaps.push("the plugin link (plugins/llmos)")
+    } else if !inside_llmos_installs(plugin_path, home) {
+        gaps.push("a plugins/llmos link inside $HERMES_INSTALLS (link it to $HERMES_INSTALLS/current/hermes, not a checkout)")
+    }
+
+    let soul_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(std.path.join(profile_home, "SOUL.md"))?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let has_soul_rules = match soul_opt {
+        .Some(soul) => soul.contains("llmOS vault")
+        .None => false
+    }
+    if !has_soul_rules {
+        gaps.push("the vault rules in SOUL.md")
+    }
+    gaps
+}
+
+fn host_hermes_profiles() -> Vec<HermesProfileStatus> needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? ""
+    let env = host_env_map()
+    let root = std.path.join(home, ".hermes")
+    let profiles: Vec<(str, str)> = [("default", root.clone())]
+    let profiles_dir = std.path.join(root, "profiles")
+    if host_is_dir(profiles_dir) {
+        let entries = std.sys.Fs.list(profiles_dir) catch {
+            std.sys.IoError { .. } => []
+        }
+        let names: Vec<str> = []
+        for e in entries {
+            names.push(e.name.clone())
+        }
+        names.sort()
+        for name in names {
+            let phome = std.path.join(profiles_dir, name)
+            if host_is_file(std.path.join(phome, "config.yaml")) {
+                profiles.push((name.clone(), phome))
+            }
+        }
+    }
+    let any_linked = for pair in profiles {
+        if host_path_entry_exists(std.path.join(pair.1, "plugins/llmos")) {
+            break true
+        }
+    } else { false }
+    if !any_linked {
+        return []
+    }
+    let out: Vec<HermesProfileStatus> = []
+    for pair in profiles {
+        let gaps = hermes_profile_gaps(pair.1, home, env)
+        out.push(HermesProfileStatus {
+            name: pair.0.clone()
+            home: pair.1.clone()
+            gaps
+        })
+    }
+    out
+}
+
+/// Live `DoctorHost` layer reading host env, filesystem, subprocesses, agent installs,
+/// heartbeats, and Hermes profiles. qmd/service/MCP probes plug in during PR-6 integration.
+pub layer LiveDoctorHost: DoctorHost needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+} {
     fn os_name() -> str {
         std.sys.Env.var("LLMOS_DOCTOR_OS") ?? "Darwin"
     }
@@ -655,7 +1189,7 @@ pub layer LiveDoctorHost: DoctorHost needs { std.sys.Env, std.sys.Fs, std.sys.Pr
         host_which_all(name)
     }
     fn real_path(path: str) -> str {
-        std.path.normalize(path)
+        host_real_or_self(path)
     }
     fn own_qmd_path() -> str {
         let home = std.sys.Env.var("HOME") ?? ""
@@ -682,14 +1216,14 @@ pub layer LiveDoctorHost: DoctorHost needs { std.sys.Env, std.sys.Fs, std.sys.Pr
         if (std.sys.Env.var("LLMOS_SERVICE") ?? "") == "off" {
             return .Disabled
         }
-        let state = std.sys.Env.var("XDG_STATE_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? "", ".local/state")
+        let state = env_non_empty("XDG_STATE_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? "", ".local/state")
         .NotRunning { socket: std.path.join(state, "llmos/service.sock") }
     }
     fn check_mcp(_timeout_secs: u64) -> McpCheckResult {
         McpCheckResult { ok: false, detail: "mcp probe pending PR-6 integration" }
     }
-    fn agent_install(_agent_key: str) -> AgentInstall {
-        .NotInstalled
+    fn agent_install(agent_key: str) -> AgentInstall {
+        host_agent_install(agent_key)
     }
     fn is_file(path: str) -> bool {
         host_is_file(path)
@@ -705,9 +1239,9 @@ pub layer LiveDoctorHost: DoctorHost needs { std.sys.Env, std.sys.Fs, std.sys.Pr
         host_heartbeat(agent_key)
     }
     fn unknown_heartbeat_time() -> Option<str> {
-        .None
+        host_unknown_heartbeat_time()
     }
     fn hermes_profiles() -> Vec<HermesProfileStatus> {
-        []
+        host_hermes_profiles()
     }
 }

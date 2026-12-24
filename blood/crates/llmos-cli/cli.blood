@@ -614,7 +614,12 @@ pub fn run_cli(argv: [str], cmds: [CommandSpec]) -> CliResult needs { CliBackend
                 }
             }
             let stdout = match outcome.json {
-                .Some(j) => "$j\n"
+                .Some(j) => {
+                    let pretty = std.json.format_pretty(j) catch {
+                        std.json.Bad { .. } => j.clone()
+                    }
+                    "$pretty\n"
+                }
                 .None => match outcome.text {
                     .Some(t) => "$t\n"
                     .None => ""

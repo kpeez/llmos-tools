@@ -1,0 +1,869 @@
+namespace llmos_cli
+
+// Real command handlers for all vault read/write/analysis/daily/workflow/fmt/source/config verbs
+// matching `cli/src/commands.ts` byte-for-byte.
+
+priv fn require_count(values: Values, name: str, min: i64) -> u64 fails { CliError } {
+    let .Some(n) = values.get_int(name) else {
+        fail CliError.Usage { message: "$name must be a whole number of at least $min" }
+    }
+    if n < min {
+        fail CliError.Usage { message: "$name must be a whole number of at least $min" }
+    }
+    n.to_u64()
+}
+
+priv fn require_llmos_only(vault: str) -> str needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    if vault != "llmos" {
+        fail CliError.Expected {
+            message: "daily helpers are an llmOS-profile feature; vault '$vault' has no daily-note contract"
+        }
+    }
+    resolve_cli_root(vault)?
+}
+
+priv fn run_record_refusal(rec: llmos_vault.RunRecord) -> str {
+    "'${rec.property}' on ${rec.note} is the run record of `${rec.job}`; only `${rec.command}` sets it"
+}
+
+/// Parameters for `refuse_run_record`.
+pub struct RunRecordCheck {
+    pub vault: str
+    pub root: str
+    pub path: str
+    pub key: str
+}
+
+/// Refuse mutating `discovered` on `categories/Knowledge.md` or `digested` on `categories/Reviews.md`
+/// in the `llmos` vault (also through symlinks).
+pub fn refuse_run_record(chk: RunRecordCheck) needs { std.sys.Fs } fails { CliError } {
+    if chk.vault != "llmos" {
+        return
+    }
+    for rec in llmos_vault.run_records() {
+        if chk.key != rec.property {
+            continue
+        }
+        let same = chk.path == rec.note
+        if !same {
+            let t1 = try llmos_vault.real_target(chk.root, chk.path)
+            let t2 = try llmos_vault.real_target(chk.root, rec.note)
+            if t1 is .Ok(r1) && t2 is .Ok(r2) && r1 == r2 {
+                same = true
+            }
+        }
+        if same {
+            fail CliError.Expected { message: run_record_refusal(rec) }
+        }
+    }
+}
+
+priv fn note_stem(relative: str) -> str {
+    let base = basename_of(relative)
+    if base.ends_with(".md") && base.len() >= 3 {
+        base[0..(base.len() - 3)].clone()
+    } else {
+        base
+    }
+}
+
+priv fn note_record_from_text(root: str, relative: str, text: str) -> llmos_vault.NoteRecord {
+    let src = llmos_vault.read_source(relative, text)
+    llmos_vault.NoteRecord {
+        name: note_stem(relative)
+        path: std.path.join(root, relative)
+        properties: src.properties
+        body: src.body
+    }
+}
+
+priv fn fs_exists_quiet(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Ensure today's daily note exists, creating it from the daily template if missing.
+pub fn ensure_daily_note(root: str, day: str) -> str needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { CliError } {
+    if llmos_vault.parse_day(day).is_none() {
+        fail CliError.Expected { message: "today is not a date: '$day'" }
+    }
+    let relative = "${llmos_vault.DAILY_DIR}/$day.md"
+    let target = llmos_vault.new_target(root, relative) catch {
+        e => fail map_vault_error(e)
+    }
+    if !fs_exists_quiet(target) {
+        let expanded = llmos_workflows.expand_daily_template(root, day) catch {
+            llmos_workflows.TemplateError { message } => fail CliError.Expected { message }
+        }
+        provide { CoreDirtySink } {
+            let create_res = try llmos_vault.create_note(root, relative, expanded)
+            match create_res {
+                .Ok(_) => ()
+                .Err(.WriteRefused { message }) => {
+                    if !fs_exists_quiet(target) {
+                        fail CliError.Expected { message: message.clone() }
+                    }
+                }
+                .Err(e) => fail map_vault_error(e)
+            }
+        }
+    }
+    relative
+}
+
+pub fn cmd_read(values: Values) -> Outcome needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let vault = values.get_str("vault") ?? "llmos"
+    let root = resolve_cli_root(vault)?
+    let target = values.get_str("note") ?? ""
+    let path = llmos_vault.find_note_path(root, target) catch {
+        e => fail map_vault_error(e)
+    }
+    let text = llmos_vault.read_walked_note(root, path) catch {
+        e => fail map_vault_error(e)
+    }
+    let rec = note_record_from_text(root, path, text)
+    let props_only = values.get_bool("properties-only")
+    match values.get_str("section") {
+        .None => Outcome.json(encode_note_record(rec, props_only, .None))
+        .Some(heading) => {
+            let sec_body = llmos_vault.body_section(rec.body, heading) catch {
+                e => fail map_vault_error(e)
+            }
+            Outcome.json(encode_note_record(rec, false, .Some((heading, sec_body))))
+        }
+    }
+}
+
+pub fn cmd_list(values: Values) -> Outcome needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let vault = values.get_str("vault") ?? "llmos"
+    let root = resolve_cli_root(vault)?
+    let model = llmos_vault.VaultModel.load(root) catch {
+        e => fail map_vault_error(e)
+    }
+    let folder_opt: Option<str> = match values.get_str("folder") {
+        .Some(f) => .Some(validate_folder_prefix(f)?)
+        .None => .None
+    }
+    let recs = model.list_records(folder_opt) catch {
+        e => fail map_vault_error(e)
+    }
+    Outcome.json(encode_note_records(recs.view_of(), values.get_bool("properties-only")))
+}
+
+pub fn cmd_check(values: Values) -> Outcome needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let vault = values.get_str("vault") ?? "llmos"
+    let root = resolve_cli_root(vault)?
+    let model = llmos_vault.VaultModel.load(root) catch {
+        e => fail map_vault_error(e)
+    }
+    match values.get_str("note") {
+        .None => {
+            let broken = llmos_vault.invalid_frontmatter(model)
+            let exit_code: u8 = if broken.is_empty() { 0 } else { 1 }
+            Outcome.json_with_exit(encode_invalid_frontmatter_entries(broken.view_of()), exit_code)
+        }
+        .Some(name) => {
+            let idx = model.resolve_note_idx(name) catch {
+                e => fail map_vault_error(e)
+            }
+            let report = llmos_vault.check_note(model, idx) catch {
+                e => fail map_vault_error(e)
+            }
+            let exit_code: u8 = if report.findings.is_empty() { 0 } else { 1 }
+            Outcome.json_with_exit(encode_note_check(report), exit_code)
+        }
+    }
+}
+
+pub fn cmd_neighbors(values: Values) -> Outcome needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let vault = values.get_str("vault") ?? "llmos"
+    let root = resolve_cli_root(vault)?
+    let model = llmos_vault.VaultModel.load(root) catch {
+        e => fail map_vault_error(e)
+    }
+    let nb = model.neighbors(values.get_str("note") ?? "") catch {
+        e => fail map_vault_error(e)
+    }
+    Outcome.json(encode_neighbors(nb))
+}
+
+pub fn cmd_subgraph(values: Values) -> Outcome needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let vault = values.get_str("vault") ?? "llmos"
+    let depth = require_count(values, "depth", 0)?
+    let root = resolve_cli_root(vault)?
+    let model = llmos_vault.VaultModel.load(root) catch {
+        e => fail map_vault_error(e)
+    }
+    let sg = model.subgraph(values.get_str("note") ?? "", depth) catch {
+        e => fail map_vault_error(e)
+    }
+    Outcome.json(encode_subgraph(sg))
+}
+
+pub fn cmd_health(values: Values) -> Outcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+} fails { CliError } {
+    let vault = values.get_str("vault") ?? "llmos"
+    let collection = values.get_str("qmd-collection") ?? "llmos"
+    let stale_after = require_count(values, "stale-after-days", 0)?
+    let root = resolve_cli_root(vault)?
+    let model = llmos_vault.VaultModel.load(root) catch {
+        e => fail map_vault_error(e)
+    }
+    let today_str = host_today()
+    let .Some(today_day) = llmos_vault.parse_day(today_str) else {
+        fail CliError.Expected { message: "today is not a date: '$today_str'" }
+    }
+    let profile: llmos_vault.Profile = if vault == "llmos" { .Llmos } else { .Core }
+    let h = llmos_vault.vault_health(
+        model,
+        llmos_vault.HealthOptions {
+            profile
+            stale_after_days: stale_after.to_i64()
+            today: today_day
+        },
+    )
+    let qmd = llmos_vault.qmd_section(model, .None, collection, .None)
+    let exit_code: u8 = if llmos_vault.is_health_clean(h, qmd) { 0 } else { 1 }
+    if values.get_bool("json") {
+        Outcome.json_with_exit(encode_health_report(h, qmd), exit_code)
+    } else {
+        Outcome.text_with_exit(llmos_vault.health_summary(h, qmd), exit_code)
+    }
+}
+
+pub fn cmd_discover(values: Values) -> Outcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { CliError } {
+    let vault = values.get_str("vault") ?? "llmos"
+    let top = require_count(values, "top", 1)?
+    let root = resolve_cli_root(vault)?
+    let model = llmos_vault.VaultModel.load(root) catch {
+        e => fail map_vault_error(e)
+    }
+    let opts = llmos_vault.DiscoverOptions {
+        vault: vault.clone()
+        top
+        out: values.get_str("out")
+        collection: values.get_str("qmd-collection") ?? "llmos"
+        today: host_today()
+        record: vault == "llmos" && !values.get_bool("no-record")
+    }
+    let report = provide { CoreNoteLock, CoreDirtySink, NoopDocumentVectors } {
+        llmos_vault.discover(model, opts) catch {
+            e => fail map_vault_error(e)
+        }
+    }
+    Outcome.json(std.json.encode(report))
+}
+
+pub fn cmd_create(values: Values) -> Outcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { CliError } {
+    let vault = values.get_str("vault") ?? "llmos"
+    let root = resolve_cli_root(vault)?
+    let name = values.get_str("name") ?? ""
+    let target = if name.ends_with(".md") { name.clone() } else { "$name.md" }
+    let _ = llmos_vault.new_target(root, target) catch {
+        e => fail map_vault_error(e)
+    }
+    let expanded = match values.get_str("template") {
+        .None => ""
+        .Some(tpl) => llmos_workflows.expand_named_template(root, tpl, note_stem(target)) catch {
+            llmos_workflows.TemplateError { message } => fail CliError.Expected { message }
+        }
+    }
+    let body = values.get_str("content") ?? ""
+    let joined = if expanded.is_empty() || body.is_empty() || expanded.ends_with("\n") {
+        "$expanded$body"
+    } else {
+        "$expanded\n$body"
+    }
+    if vault == "llmos" {
+        let norm_target = std.path.normalize(target)
+        for rec in llmos_vault.run_records() {
+            if rec.note == norm_target {
+                let norm_joined = joined.replace("\r\n", "\n").replace("\r", "\n")
+                let src = llmos_vault.read_source(target, norm_joined)
+                if src.properties.contains(rec.property) {
+                    fail CliError.Expected { message: run_record_refusal(rec) }
+                }
+            }
+        }
+    }
+    let final_text = if joined.is_empty() || joined.ends_with("\n") { joined } else { "$joined\n" }
+    provide { CoreDirtySink } {
+        llmos_vault.create_note(root, target, final_text) catch {
+            e => fail map_vault_error(e)
+        }
+    }
+    Outcome.text("Created: $target")
+}
+
+pub fn cmd_move(values: Values) -> Outcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Random,
+} fails { CliError } {
+    let vault = values.get_str("vault") ?? "llmos"
+    let root = resolve_cli_root(vault)?
+    let model = llmos_vault.VaultModel.load(root) catch {
+        e => fail map_vault_error(e)
+    }
+    let idx = model.resolve_note_idx(values.get_str("note") ?? "") catch {
+        e => fail map_vault_error(e)
+    }
+    let note_path = model.notes[idx].path.clone()
+    let dest = values.get_str("to") ?? ""
+    let res = provide { llmos_workflows.SystemObsidianRunner, CoreDirtyMarker } {
+        llmos_workflows.move_note(root, note_path, dest) catch {
+            e => fail map_obsidian_error(e)
+        }
+    }
+    let msg = match res.status {
+        .TimedOutMoved => "Moved: ${res.from} -> ${res.to} (obsidian-cli timed out while Obsidian finished; verify backlinks with llmos check)"
+        .Moved => "Moved: ${res.from} -> ${res.to}"
+    }
+    Outcome.text(msg)
+}
+
+pub fn cmd_delete(values: Values) -> Outcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { CliError } {
+    let vault = values.get_str("vault") ?? "llmos"
+    let root = resolve_cli_root(vault)?
+    let model = llmos_vault.VaultModel.load(root) catch {
+        e => fail map_vault_error(e)
+    }
+    let idx = model.resolve_note_idx(values.get_str("note") ?? "") catch {
+        e => fail map_vault_error(e)
+    }
+    let note_path = model.notes[idx].path.clone()
+    let trashed = provide { CoreDirtySink } {
+        llmos_vault.delete_note(root, note_path, .None) catch {
+            e => fail map_vault_error(e)
+        }
+    }
+    Outcome.text("Deleted: $note_path -> $trashed")
+}
+
+pub fn cmd_append(values: Values) -> Outcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { CliError } {
+    let vault = values.get_str("vault") ?? "llmos"
+    let root = resolve_cli_root(vault)?
+    let model = llmos_vault.VaultModel.load(root) catch {
+        e => fail map_vault_error(e)
+    }
+    let idx = model.resolve_note_idx(values.get_str("note") ?? "") catch {
+        e => fail map_vault_error(e)
+    }
+    let note_path = model.notes[idx].path.clone()
+    let content = values.get_str("content") ?? ""
+    provide { CoreNoteLock, CoreDirtySink } {
+        llmos_vault.append_note(root, note_path, content) catch {
+            e => fail map_vault_error(e)
+        }
+    }
+    Outcome.text("Appended to: $note_path")
+}
+
+pub fn cmd_set_property(values: Values) -> Outcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { CliError } {
+    let vault = values.get_str("vault") ?? "llmos"
+    let root = resolve_cli_root(vault)?
+    let model = llmos_vault.VaultModel.load(root) catch {
+        e => fail map_vault_error(e)
+    }
+    let idx = model.resolve_note_idx(values.get_str("note") ?? "") catch {
+        e => fail map_vault_error(e)
+    }
+    let note_path = model.notes[idx].path.clone()
+    let key = values.get_str("key") ?? ""
+    let value = values.get_str("value") ?? ""
+    refuse_run_record(RunRecordCheck {
+        vault: vault.clone()
+        root: root.clone()
+        path: note_path.clone()
+        key: key.clone()
+    })?
+    provide { CoreNoteLock, CoreDirtySink } {
+        llmos_vault.set_property(root, note_path, llmos_vault.PropertyEdit { key: key.clone(), value: value.clone() }) catch {
+            e => fail map_vault_error(e)
+        }
+    }
+    Outcome.text("Set: $key = $value")
+}
+
+pub fn cmd_remove_property(values: Values) -> Outcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { CliError } {
+    let vault = values.get_str("vault") ?? "llmos"
+    let root = resolve_cli_root(vault)?
+    let model = llmos_vault.VaultModel.load(root) catch {
+        e => fail map_vault_error(e)
+    }
+    let idx = model.resolve_note_idx(values.get_str("note") ?? "") catch {
+        e => fail map_vault_error(e)
+    }
+    let note_path = model.notes[idx].path.clone()
+    let key = values.get_str("key") ?? ""
+    refuse_run_record(RunRecordCheck {
+        vault: vault.clone()
+        root: root.clone()
+        path: note_path.clone()
+        key: key.clone()
+    })?
+    let removed = provide { CoreNoteLock, CoreDirtySink } {
+        llmos_vault.remove_property(root, note_path, key) catch {
+            e => fail map_vault_error(e)
+        }
+    }
+    Outcome.text(if removed { "Removed: $key" } else { "Not set: $key" })
+}
+
+/// Core `file-inbox` implementation shared by CLI and MCP.
+pub fn run_file_inbox(
+    root: str,
+    model_opt: Option<llmos_vault.VaultModel>,
+    name: str,
+    destination: str,
+) -> (str, str) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { CliError } {
+    let relative = if destination.ends_with(".md") { destination.clone() } else { "$destination.md" }
+    let target = llmos_vault.new_target(root, relative) catch {
+        e => fail map_vault_error(e)
+    }
+    let stamps_map = llmos_core.inbox.destination_properties(root, relative) catch {
+        llmos_core.inbox.InboxError { message } => fail CliError.Expected { message }
+        std.sys.IoError { path, .. } => fail CliError.Expected { message: "failed to read project alias at $path" }
+        std.Malformed { .. } => fail CliError.Expected { message: "project landing page is not valid UTF-8" }
+    }
+    if !fs_exists_quiet(target) {
+        let model = match model_opt {
+            .Some(m) => m
+            .None => llmos_vault.VaultModel.load(root) catch {
+                e => fail map_vault_error(e)
+            }
+        }
+        let idx = model.resolve_note_idx(name) catch {
+            e => fail map_vault_error(e)
+        }
+        let note = model.notes[idx]
+        if note.frontmatter_error is .Some(fm_err) {
+            fail CliError.Expected { message: fm_err.message() }
+        }
+        let _ = llmos_vault.real_target(root, note.path) catch {
+            e => fail map_vault_error(e)
+        }
+        provide { llmos_workflows.SystemObsidianRunner, CoreDirtyMarker } {
+            let _ = llmos_workflows.move_note(root, note.path, relative) catch {
+                e => fail map_obsidian_error(e)
+            }
+        }
+    }
+    let stamps: Vec<(str, Vec<str>)> = []
+    for k in stamps_map.keys_view() {
+        if stamps_map.get_cloned(k) is .Some(vals) {
+            stamps.push((k.clone(), vals))
+        }
+    }
+    provide { CoreNoteLock, CoreDirtySink } {
+        let _ = llmos_vault.stamp_properties(root, relative, stamps.view_of()) catch {
+            e => fail map_vault_error(e)
+        }
+    }
+    ("Filed: $name -> $relative", relative)
+}
+
+pub fn cmd_file_inbox(values: Values) -> Outcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { CliError } {
+    let vault = values.get_str("vault") ?? "llmos"
+    let root = require_llmos_only(vault)?
+    let name = values.get_str("note") ?? ""
+    let destination = values.get_str("destination") ?? ""
+    let (msg, _) = run_file_inbox(root, .None, name, destination)?
+    Outcome.text(msg)
+}
+
+pub fn cmd_source_add(_values: Values) -> Outcome fails { CliError } {
+    fail CliError.Expected { message: "unimplemented command: source add" }
+}
+
+pub fn cmd_claims_lint(values: Values) -> Outcome needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let vault = values.get_str("vault") ?? "llmos"
+    let root = resolve_cli_root(vault)?
+    let .Some(paths) = values.get_list("paths") else {
+        fail CliError.Usage { message: "paths must be a list of notes" }
+    }
+    let model = llmos_vault.VaultModel.load(root) catch {
+        e => fail map_vault_error(e)
+    }
+    let report = llmos_vault.lint_claims(model, paths.view_of()) catch {
+        e => fail map_vault_error(e)
+    }
+    let exit_code: u8 = if report.findings.is_empty() { 0 } else { 1 }
+    if values.get_bool("json") {
+        Outcome.json_with_exit(std.json.encode(report), exit_code)
+    } else {
+        Outcome.text_with_exit(llmos_vault.claims_summary(report), exit_code)
+    }
+}
+
+pub fn cmd_fmt(_values: Values) -> Outcome fails { CliError } {
+    fail CliError.Expected { message: "unimplemented command: fmt" }
+}
+
+pub fn cmd_daily_get_or_create(values: Values) -> Outcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { CliError } {
+    let root = require_llmos_only(values.get_str("vault") ?? "llmos")?
+    let rel = ensure_daily_note(root, host_today())?
+    let vf = llmos_vault.resolve_in_vault(root, rel) catch {
+        e => fail map_vault_error(e)
+    }
+    let text = llmos_vault.read_text_file(vf) catch {
+        e => fail map_vault_error(e)
+    }
+    let rec = note_record_from_text(root, rel, text)
+    Outcome.json(encode_note_record(rec, false, .None))
+}
+
+pub fn cmd_daily_append_thought(values: Values) -> Outcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { CliError } {
+    let root = require_llmos_only(values.get_str("vault") ?? "llmos")?
+    let text = values.get_str("text") ?? ""
+    if text.contains(llmos_vault.MARKER_START) || text.contains(llmos_vault.MARKER_END) {
+        fail CliError.Expected {
+            message: "refusing to write llmos-activity marker syntax into ## Thoughts -- that block is machine-owned"
+        }
+    }
+    let daily = ensure_daily_note(root, host_today())?
+    provide { CoreNoteLock, CoreDirtySink } {
+        llmos_vault.append_thought(root, daily, text) catch {
+            e => fail map_vault_error(e)
+        }
+    }
+    Outcome.text("Appended to: $daily")
+}
+
+pub fn cmd_daily_recent(values: Values) -> Outcome needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let root = require_llmos_only(values.get_str("vault") ?? "llmos")?
+    let n = require_count(values, "n", 0)?
+    let model = llmos_vault.VaultModel.load(root) catch {
+        e => fail map_vault_error(e)
+    }
+    let paths = llmos_workflows.read_recent_daily_paths(root, n)
+    let recs: Vec<llmos_vault.NoteRecord> = []
+    for p in paths {
+        let r = model.read_record(p, false) catch {
+            e => fail map_vault_error(e)
+        }
+        recs.push(r)
+    }
+    Outcome.json(encode_note_records(recs.view_of(), false))
+}
+
+priv fn push_digest_notes(
+    root: str,
+    written: [str],
+    message: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { CliError } {
+    let env = host_env_map()
+    let co_res = provide { llmos_core.run.Deadline.Live } {
+        llmos_core.git.main_checkout(root, env, 5_000)
+    }
+    let checkout = match co_res {
+        .Ok { checkout } => checkout
+        .Err { reason, .. } => fail CliError.Expected { message: "not pushing: $reason" }
+    }
+    let vrel = checkout.vault_rel.clone()
+    let in_repo: Vec<str> = []
+    for p in written {
+        let rel = if vrel.is_empty() || vrel == "." { p.clone() } else { "$vrel/$p" }
+        in_repo.push(rel)
+    }
+    let repo = llmos_core.git.Repo {
+        top: checkout.top.clone()
+        env: env.clone()
+        local_ms: 5_000
+    }
+    if !in_repo.is_empty() {
+        let add_err = provide { llmos_core.run.Deadline.Live } {
+            llmos_core.git.add(repo, in_repo.view_of())
+        }
+        if add_err is .Some(e) {
+            fail CliError.Expected { message: "git add failed: $e" }
+        }
+        let staged = provide { llmos_core.run.Deadline.Live } {
+            llmos_core.git.has_staged(repo, in_repo.view_of())
+        }
+        let is_staged = match staged {
+            .Staged => true
+            .Clean => false
+            .Err { error } => fail CliError.Expected { message: "git diff failed: $error" }
+        }
+        if is_staged {
+            let c_err = provide { llmos_core.run.Deadline.Live } {
+                llmos_core.git.commit(repo, in_repo.view_of(), message)
+            }
+            if c_err is .Some(e) {
+                fail CliError.Expected { message: "git commit failed: $e" }
+            }
+        }
+    }
+    let timeouts = llmos_core.git.Timeouts {
+        fetch_ms: 30_000
+        merge_ms: 10_000
+        push_ms: 30_000
+    }
+    let pub_res = provide { llmos_core.run.Deadline.Live } {
+        llmos_core.git.publish(
+            checkout,
+            { p =>
+                p == llmos_vault.DIGEST_NOTE
+                    || (p.starts_with("${llmos_vault.DAILY_DIR}/") && p.ends_with(".md"))
+                    || llmos_hooks.is_shared_memory_path(p)
+            },
+            "merge origin/main for daily activity digest",
+            timeouts,
+        )
+    }
+    match pub_res {
+        .Current => ()
+        .Forwarded => ()
+        .Pushed => ()
+        .FailedCheck { paths } => {
+            let take = if paths.len() < 3 { paths.len() } else { 3 }
+            let slice: Vec<str> = []
+            for i in 0..take { slice.push(paths[i].clone()) }
+            fail CliError.Expected {
+                message: "not pushing: unpushed commits also touch ${std.text.join(slice, ", ")}; push them by hand"
+            }
+        }
+        .FailedFetch { reason } => fail CliError.Expected { message: "fetch failed, the notes stay local: $reason" }
+        .FailedRead { reason } => fail CliError.Expected { message: "read failed, the notes stay local: $reason" }
+        .FailedFastForward { reason } => fail CliError.Expected { message: "fast-forward failed, the notes stay local: $reason" }
+        .FailedMerge { reason } => fail CliError.Expected { message: "merge failed, the notes stay local: $reason" }
+        .FailedPush { reason } => fail CliError.Expected { message: "push failed, the notes stay local: $reason" }
+    }
+}
+
+pub fn cmd_daily_activity(values: Values) -> Outcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { CliError } {
+    let only_day: Option<i64> = match values.get_str("date") {
+        .None => .None
+        .Some(s) => match llmos_vault.parse_day(s) {
+            .Some(d) => .Some(d)
+            .None => fail CliError.Usage { message: "invalid --date $s" }
+        }
+    }
+    let lines: Vec<str> = []
+    let run_res: Result<(), CliError> = try {
+        let root = match values.get_str("root") {
+            .Some(r) if !r.is_empty() => r
+            _ => resolve_cli_root("llmos")?
+        }
+        let cfg_path = llmos_core.root.default_config_path(host_home())
+        let owners = llmos_workflows.github_owners(cfg_path) catch {
+            e => fail CliError.Expected { message: e.message }
+        }
+        let tz = llmos_workflows.load_la_tz() catch {
+            e => fail CliError.Expected { message: e.message }
+        }
+        let now_secs = std.time.wall_ns() / 1_000_000_000
+        let zi = tz.offset_at(now_secs)
+        let local_secs = now_secs + zi.offset_secs.to_i64()
+        let today = if local_secs >= 0 { local_secs / 86400 } else { (local_secs - 86399) / 86400 }
+        let days: Vec<i64> = match only_day {
+            .Some(d) => [d]
+            .None => [today - 1, today]
+        }
+        let written: Vec<str> = []
+        let opencode_bin = std.sys.Env.var("OPENCODE_BIN") ?? "opencode"
+        provide {
+            llmos_workflows.SystemGhRunner
+            llmos_workflows.SystemOpencodeSummarizer(opencode_bin)
+            llmos_workflows.NoopNoteLocker
+        } {
+            for day in days {
+                let iso = llmos_vault.iso_date(day)
+                let outcome = llmos_workflows.process_day(day, root, owners.view_of(), tz) catch {
+                    e => fail CliError.Expected { message: e.message }
+                }
+                lines.push("$iso: $outcome")
+                if outcome == "created" || outcome == "updated" {
+                    written.push("${llmos_vault.DAILY_DIR}/$iso.md")
+                }
+            }
+        }
+        if only_day.is_none() {
+            provide { CoreNoteLock, CoreDirtySink } {
+                llmos_vault.record_run(
+                    root,
+                    llmos_vault.DIGEST_NOTE,
+                    llmos_vault.RunStamp {
+                        key: llmos_vault.DIGEST_PROPERTY
+                        date: llmos_vault.iso_date(today)
+                        dry_run: false
+                    },
+                ) catch {
+                    e => fail CliError.Expected {
+                        message: "cannot record the run on ${llmos_vault.DIGEST_NOTE}: ${e.message()}"
+                    }
+                }
+            }
+            written.push(llmos_vault.DIGEST_NOTE.clone())
+        }
+        if values.get_bool("push") {
+            let day_strs: Vec<str> = []
+            for d in days { day_strs.push(llmos_vault.iso_date(d)) }
+            let msg = "daily activity: ${std.text.join(day_strs, ", ")}"
+            push_digest_notes(root, written.view_of(), msg)?
+        }
+        .Ok(())
+    } catch {
+        err => .Err(err)
+    }
+    let text = std.text.join(lines, "\n")
+    match run_res {
+        .Ok(_) => Outcome.text(text)
+        .Err(err) => Outcome {
+            json: .None
+            text: if text.is_empty() { .None } else { .Some(text) }
+            stderr: "llmos daily activity: ${error_message(err)}\n"
+            exit_code: 1
+        }
+    }
+}
+
+pub fn cmd_audit(values: Values) -> Outcome needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { CliError } {
+    let root = match values.get_str("root") {
+        .None => resolve_cli_root("llmos")?
+        .Some(given) => std.sys.Fs.resolve(given) catch {
+            std.sys.IoError { .. } => fail CliError.Expected { message: "cannot resolve vault root '$given'" }
+        }
+    }
+    let model = llmos_vault.VaultModel.load(root) catch {
+        e => fail map_vault_error(e)
+    }
+    let report = llmos_vault.collect_errors(model)
+    if !report.errors.is_empty() {
+        Outcome.text_with_exit(std.text.join(report.errors, "\n"), 1)
+    } else {
+        Outcome.text("metadata audit passed: ${report.checked} notes")
+    }
+}
+
+pub fn cmd_config_set_root(values: Values) -> Outcome needs { std.sys.Env, std.sys.Fs } fails { CliError } {
+    let home = host_home()
+    let given = values.get_str("path") ?? ""
+    let expanded = llmos_core.root.expand_user(given, home)
+    let abs = if std.path.is_abs(expanded) {
+        std.path.normalize(expanded)
+    } else {
+        let cwd = std.sys.Fs.resolve(".") catch {
+            std.sys.IoError { .. } => "/"
+        }
+        std.path.normalize(std.path.join(cwd, expanded))
+    }
+    let resolved = if fs_exists_quiet(abs) {
+        std.sys.Fs.resolve(abs) catch {
+            std.sys.IoError { .. } => abs.clone()
+        }
+    } else {
+        abs
+    }
+    let root = llmos_core.root.validated(resolved) catch {
+        llmos_core.root.VaultRootError { message } => fail CliError.Expected { message }
+    }
+    let config_path = llmos_core.root.default_config_path(home)
+    let existing = llmos_core.root.read_config(config_path) catch {
+        std.sys.IoError { .. } => Map.new()
+        std.json.Bad { .. } => fail CliError.Expected { message: "invalid JSON in config '$config_path'" }
+        std.Malformed { .. } => fail CliError.Expected { message: "invalid UTF-8 in config '$config_path'" }
+    }
+    existing.insert("vault_root", std.json.Value.Str { value: root.clone() })
+    let w = std.json.Writer.new()
+    w.begin_object()
+    for k in existing.keys_view() {
+        if existing.get_view(k) is .Some(v) {
+            w.field_raw(k, v.encode()) catch {
+                std.json.Bad { .. } => fail CliError.Expected { message: "failed encoding config key '$k'" }
+            }
+        }
+    }
+    w.end_object()
+    let payload = "${w.finish()}\n"
+    if (try std.path.parent(config_path)) is .Ok(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch {
+                std.sys.IoError { .. } => fail CliError.Expected { message: "cannot create directory '$parent'" }
+            }
+        }
+    }
+    std.sys.write_text(config_path, payload) catch {
+        std.sys.IoError { .. } => fail CliError.Expected { message: "cannot write config '$config_path'" }
+    }
+    Outcome.text("wrote $config_path -> $root")
+}
