@@ -1,0 +1,1002 @@
+namespace llmos_sources
+
+pub struct Figure {
+    pub caption: str,
+    pub images: Vec<str>,
+}
+
+pub struct HtmlAttr {
+    pub name: str,  // lowercase
+    pub value: str, // entity-decoded
+}
+
+pub struct HtmlExtracted {
+    pub title: str,
+    pub content: str,
+}
+
+pub shareable service HtmlExtractor {
+    fn extract(html: str, origin: str, content_selector: str) -> HtmlExtracted fails { SourceRefused };
+}
+
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= 48 && b <= 57)
+}
+
+priv fn is_html_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 12
+}
+
+priv fn is_void_tag(name: str) -> bool {
+    name == "area" || name == "base" || name == "br" || name == "col"
+        || name == "embed" || name == "hr" || name == "img" || name == "input"
+        || name == "link" || name == "meta" || name == "param" || name == "source"
+        || name == "track" || name == "wbr"
+}
+
+priv fn is_raw_text_tag(name: str) -> bool {
+    name == "script" || name == "style" || name == "noscript" || name == "textarea" || name == "xmp"
+}
+
+priv fn is_hidden_word_tag(name: str) -> bool {
+    name == "script" || name == "style" || name == "noscript" || name == "nav" || name == "header" || name == "footer"
+}
+
+priv fn push_utf8_cp(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0 | (cp >> 6)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0 | (cp >> 12)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0x10FFFF {
+        out.push_byte((0xF0 | (cp >> 18)).to_u8())
+        out.push_byte((0x80 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80 | (cp & 0x3F)).to_u8())
+    }
+}
+
+pub fn decode_html_entities(s: str) -> str {
+    if !s.contains("&") {
+        return s.clone()
+    }
+    let bs: [u8] = s
+    let n = bs.len
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0
+    while i < n {
+        if bs[i] == 38 {
+            let semi: Option<u64> = .None
+            let limit = if i + 12 < n { i + 12 } else { n }
+            for j in (i + 1)..limit {
+                if bs[j] == 59 {
+                    semi = .Some(j)
+                    break
+                }
+                if bs[j] == 38 || is_html_ws(bs[j]) {
+                    break
+                }
+            }
+            if semi is .Some(sp) {
+                let ev: view str = s[(i + 1)..sp]
+                let ent = ev.to_owned()
+                if ent == "amp" { out.push_byte(38); i = sp + 1; continue }
+                if ent == "lt" { out.push_byte(60); i = sp + 1; continue }
+                if ent == "gt" { out.push_byte(62); i = sp + 1; continue }
+                if ent == "quot" { out.push_byte(34); i = sp + 1; continue }
+                if ent == "apos" { out.push_byte(39); i = sp + 1; continue }
+                if ent == "nbsp" { out.push_str("\u{00A0}"); i = sp + 1; continue }
+                if ent == "ndash" { out.push_str("–"); i = sp + 1; continue }
+                if ent == "mdash" { out.push_str("—"); i = sp + 1; continue }
+                if ent == "hellip" { out.push_str("…"); i = sp + 1; continue }
+                if ent == "times" { out.push_str("×"); i = sp + 1; continue }
+                if ent == "minus" { out.push_str("−"); i = sp + 1; continue }
+                if ent == "plusmn" { out.push_str("±"); i = sp + 1; continue }
+                if ent == "le" { out.push_str("≤"); i = sp + 1; continue }
+                if ent == "ge" { out.push_str("≥"); i = sp + 1; continue }
+                if ent == "copy" { out.push_str("©"); i = sp + 1; continue }
+                if ent == "reg" { out.push_str("®"); i = sp + 1; continue }
+                if ent.starts_with("#x") || ent.starts_with("#X") {
+                    let hv: view str = ent[2..ent.len()]
+                    let hbs: [u8] = hv
+                    let cp: u32 = 0
+                    let ok = hbs.len > 0
+                    for k in 0..hbs.len {
+                        if (std.enc.hex_nibble(hbs[k])) is .Some(d) {
+                            cp = cp * 16 + d.to_u32()
+                        } else {
+                            ok = false
+                            break
+                        }
+                    }
+                    if ok && cp > 0 && cp <= 0x10FFFF {
+                        push_utf8_cp(mut out, cp)
+                        i = sp + 1
+                        continue
+                    }
+                } else if ent.starts_with("#") {
+                    let dv: view str = ent[1..ent.len()]
+                    let cp64 = std.num.parse_u64(dv.to_owned()) catch {
+                        std.Malformed { .. } => 0,
+                        std.Overflow { .. } => 0,
+                    }
+                    if cp64 > 0 && cp64 <= 0x10FFFF {
+                        push_utf8_cp(mut out, cp64.to_u32())
+                        i = sp + 1
+                        continue
+                    }
+                }
+            }
+        }
+        out.push_byte(bs[i])
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+// Parse an opening tag starting at '<' (`bs[start] == 60`).
+// Returns (end_after_gt, lowercase_tag_name, attrs, self_closing)
+priv fn parse_open_tag(html: str, start: u64) -> Option<(u64, str, Vec<HtmlAttr>, bool)> {
+    let bs: [u8] = html
+    let n = bs.len
+    if start + 2 > n || bs[start] != 60 || !is_ascii_alpha(bs[start + 1]) {
+        return .None
+    }
+    let p = start + 1
+    while p < n && (is_ascii_alnum(bs[p]) || bs[p] == 45 || bs[p] == 58) {
+        p += 1
+    }
+    let nv: view str = html[(start + 1)..p]
+    let name = to_ascii_lower(nv.to_owned())
+    let attrs: Vec<HtmlAttr> = []
+    let self_closing = false
+    while p < n {
+        while p < n && is_html_ws(bs[p]) {
+            p += 1
+        }
+        if p >= n {
+            return .None
+        }
+        if bs[p] == 62 {
+            return .Some((p + 1, name, attrs, self_closing))
+        }
+        if bs[p] == 47 && p + 1 < n && bs[p + 1] == 62 {
+            return .Some((p + 2, name, attrs, true))
+        }
+        if bs[p] == 47 {
+            p += 1
+            continue
+        }
+        let an_s = p
+        while p < n && !is_html_ws(bs[p]) && bs[p] != 61 && bs[p] != 62 && bs[p] != 47 {
+            p += 1
+        }
+        if p == an_s {
+            p += 1
+            continue
+        }
+        let anv: view str = html[an_s..p]
+        let aname = to_ascii_lower(anv.to_owned())
+        while p < n && is_html_ws(bs[p]) {
+            p += 1
+        }
+        let aval = ""
+        if p < n && bs[p] == 61 {
+            p += 1
+            while p < n && is_html_ws(bs[p]) {
+                p += 1
+            }
+            if p < n && (bs[p] == 34 || bs[p] == 39) {
+                let q = bs[p]
+                p += 1
+                let vs = p
+                while p < n && bs[p] != q {
+                    p += 1
+                }
+                let vv: view str = html[vs..p]
+                aval = decode_html_entities(vv.to_owned())
+                if p < n { p += 1 }
+            } else {
+                let vs = p
+                while p < n && !is_html_ws(bs[p]) && bs[p] != 62 {
+                    p += 1
+                }
+                let vv: view str = html[vs..p]
+                aval = decode_html_entities(vv.to_owned())
+            }
+        }
+        attrs.push(HtmlAttr { name: aname, value: aval })
+    }
+    .None
+}
+
+// Parse closing tag `</name ...>` at `bs[start] == 60 && bs[start+1] == 47`
+priv fn parse_close_tag(html: str, start: u64) -> Option<(u64, str)> {
+    let bs: [u8] = html
+    let n = bs.len
+    if start + 3 > n || bs[start] != 60 || bs[start + 1] != 47 || !is_ascii_alpha(bs[start + 2]) {
+        return .None
+    }
+    let p = start + 2
+    while p < n && (is_ascii_alnum(bs[p]) || bs[p] == 45 || bs[p] == 58) {
+        p += 1
+    }
+    let nv: view str = html[(start + 2)..p]
+    let name = to_ascii_lower(nv.to_owned())
+    while p < n && bs[p] != 62 {
+        p += 1
+    }
+    if p >= n {
+        return .None
+    }
+    .Some((p + 1, name))
+}
+
+priv fn get_attr(attrs: Vec<HtmlAttr>, want: str) -> Option<str> {
+    for i in 0..attrs.len() {
+        if (attrs.get_view(i)) is .Some(a) {
+            if a.name == want {
+                return .Some(a.value.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn has_class(class_attr: str, target: str) -> bool {
+    let bs: [u8] = class_attr
+    let n = bs.len
+    let i: u64 = 0
+    while i < n {
+        while i < n && is_html_ws(bs[i]) {
+            i += 1
+        }
+        let s = i
+        while i < n && !is_html_ws(bs[i]) {
+            i += 1
+        }
+        if i > s {
+            let cv: view str = class_attr[s..i]
+            if cv.to_owned() == target {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn has_any_ltx_class(class_attr: str) -> bool {
+    class_attr.starts_with("ltx_") || class_attr.contains(" ltx_") || class_attr.contains("\tltx_") || class_attr.contains("\nltx_")
+}
+
+priv fn skip_comment_or_decl(bs: [u8], i: u64) -> u64 {
+    let n = bs.len
+    if i + 4 <= n && bs[i + 1] == 33 && bs[i + 2] == 45 && bs[i + 3] == 45 {
+        let p = std.bytes.find(bs, i + 4, n, "-->")
+        return if p < n { p + 3 } else { n }
+    }
+    let p = std.bytes.find_byte(bs, i + 1, n, 62)
+    if p < n { p + 1 } else { n }
+}
+
+priv fn skip_raw_text(html: str, start: u64, tag_name: str) -> u64 {
+    let bs: [u8] = html
+    let n = bs.len
+    let i = start
+    while i < n {
+        let lt = std.bytes.find_byte(bs, i, n, 60)
+        if lt >= n { return n }
+        if lt + 2 < n && bs[lt + 1] == 47 {
+            if (parse_close_tag(html, lt)) is .Some((end, cname)) {
+                if cname == tag_name {
+                    return end
+                }
+            }
+        }
+        i = lt + 1
+    }
+    n
+}
+
+priv fn collapse_ws(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    let in_ws = true
+    for i in 0..bs.len {
+        let b = bs[i]
+        if is_html_ws(b) {
+            if !in_ws {
+                out.push_byte(32)
+                in_ws = true
+            }
+        } else {
+            out.push_byte(b)
+            in_ws = false
+        }
+    }
+    let res = out.to_str() catch { std.Malformed { .. } => s.clone() }
+    res.trim()
+}
+
+priv fn strip_tags_text(html: str, start: u64, end: u64) -> str {
+    let bs: [u8] = html
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let i = start
+    while i < end {
+        let lt = std.bytes.find_byte(bs, i, end, 60)
+        if lt > i {
+            out.push_bytes(bs[i..lt])
+        }
+        if lt >= end {
+            break
+        }
+        if lt + 1 < end && bs[lt + 1] == 33 {
+            i = skip_comment_or_decl(bs, lt)
+            continue
+        }
+        if lt + 1 < end && bs[lt + 1] == 47 {
+            if (parse_close_tag(html, lt)) is .Some((ce, _)) {
+                i = ce
+                continue
+            }
+        }
+        if (parse_open_tag(html, lt)) is .Some((oe, tname, _, sc)) {
+            if !sc && is_raw_text_tag(tname) {
+                i = skip_raw_text(html, oe, tname)
+                continue
+            }
+            i = oe
+            continue
+        }
+        out.push_byte(60)
+        i = lt + 1
+    }
+    let raw = std.text.from_utf8_lossy(out.view_of())
+    decode_html_entities(raw)
+}
+
+// ---------- captioned_figures (exact port of sources.ts:392-415) ----------
+
+pub fn captioned_figures(html: str, base: str) -> Vec<Figure> {
+    let bs: [u8] = html
+    let n = bs.len
+    let figures: Vec<Figure> = []
+    let fig_depth: u64 = 0
+    let active_valid = false
+    let active_caption: Option<str> = .None
+    let active_images: Vec<str> = []
+    let active_seen: Set<str> = Set.new()
+
+    // Track direct-child <figcaption> capture inside the top-level figure
+    let in_caption = false
+    let cap_depth: u64 = 0
+    let cap_start: u64 = 0
+
+    let i: u64 = 0
+    while i < n {
+        let lt = std.bytes.find_byte(bs, i, n, 60)
+        if lt >= n { break }
+        if lt + 1 < n && bs[lt + 1] == 33 {
+            i = skip_comment_or_decl(bs, lt)
+            continue
+        }
+        if lt + 1 < n && bs[lt + 1] == 47 {
+            if (parse_close_tag(html, lt)) is .Some((ce, cname)) {
+                if in_caption && cname == "figcaption" {
+                    if cap_depth == 1 {
+                        if active_caption.is_none() {
+                            let txt = strip_tags_text(html, cap_start, lt)
+                            active_caption = .Some(collapse_ws(txt))
+                        }
+                        in_caption = false
+                        cap_depth = 0
+                    } else {
+                        cap_depth -= 1
+                    }
+                }
+                if cname == "figure" && fig_depth > 0 {
+                    fig_depth -= 1
+                    if fig_depth == 0 {
+                        if active_valid {
+                            if active_caption is .Some(cap) {
+                                figures.push(Figure { caption: cap, images: active_images })
+                            }
+                        }
+                        active_valid = false
+                        active_caption = .None
+                        active_images = []
+                        active_seen = Set.new()
+                        in_caption = false
+                        cap_depth = 0
+                    }
+                }
+                i = ce
+                continue
+            }
+            i = lt + 1
+            continue
+        }
+        if (parse_open_tag(html, lt)) is .Some((oe, tname, attrs, sc)) {
+            if !sc && is_raw_text_tag(tname) {
+                i = skip_raw_text(html, oe, tname)
+                continue
+            }
+            if tname == "figure" {
+                if fig_depth == 0 {
+                    let cls = get_attr(attrs, "class") ?? ""
+                    let ok = true
+                    if has_any_ltx_class(cls) {
+                        ok = has_class(cls, "ltx_figure") && !has_class(cls, "ltx_lstlisting")
+                    }
+                    active_valid = ok
+                    active_caption = .None
+                    active_images = []
+                    active_seen = Set.new()
+                }
+                if !sc {
+                    fig_depth += 1
+                }
+            } else if fig_depth == 1 && active_valid && tname == "figcaption" && !sc {
+                if !in_caption && active_caption.is_none() {
+                    in_caption = true
+                    cap_depth = 1
+                    cap_start = oe
+                }
+            } else if in_caption && tname == "figcaption" && !sc {
+                cap_depth += 1
+            } else if fig_depth > 0 && active_valid && tname == "img" {
+                if (get_attr(attrs, "src")) is .Some(src) {
+                    if !src.is_empty() {
+                        if (resolve_url(src, base)) is .Some(res_url) {
+                            if (parse_url(res_url)) is .Some(pu) {
+                                if pu.scheme == "http" || pu.scheme == "https" {
+                                    if !active_seen.contains(res_url) {
+                                        active_seen.insert(res_url.clone())
+                                        active_images.push(res_url)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            i = oe
+            continue
+        }
+        i = lt + 1
+    }
+    figures
+}
+
+// ---------- web_licence & arxiv_licence ----------
+
+priv fn rel_contains_license(rel: str) -> bool {
+    has_class(rel, "license")
+}
+
+pub fn web_licence(html: str, base: str) -> str {
+    let bs: [u8] = html
+    let n = bs.len
+    let meta_licence: Option<str> = .None
+    let i: u64 = 0
+    while i < n {
+        let lt = std.bytes.find_byte(bs, i, n, 60)
+        if lt >= n { break }
+        if lt + 1 < n && bs[lt + 1] == 33 {
+            i = skip_comment_or_decl(bs, lt)
+            continue
+        }
+        if (parse_open_tag(html, lt)) is .Some((oe, tname, attrs, sc)) {
+            if !sc && is_raw_text_tag(tname) {
+                i = skip_raw_text(html, oe, tname)
+                continue
+            }
+            if tname == "a" || tname == "link" {
+                if (get_attr(attrs, "rel")) is .Some(rel) {
+                    if rel_contains_license(rel) {
+                        if (get_attr(attrs, "href")) is .Some(href) {
+                            if !href.is_empty() {
+                                return resolve_url(href, base) ?? href
+                            }
+                        }
+                    }
+                }
+            } else if tname == "meta" && meta_licence.is_none() {
+                if (get_attr(attrs, "name")) is .Some(nm) {
+                    let lname = to_ascii_lower(nm)
+                    if lname == "dc.rights" || lname == "citation_license" {
+                        if (get_attr(attrs, "content")) is .Some(content) {
+                            if !content.is_empty() {
+                                meta_licence = .Some(content)
+                            }
+                        }
+                    }
+                }
+            }
+            i = oe
+            continue
+        }
+        i = lt + 1
+    }
+    meta_licence ?? "not stated"
+}
+
+pub fn arxiv_licence(page: str, base: str) -> str {
+    let bs: [u8] = page
+    let n = bs.len
+    let lic_depth: u64 = 0
+    let lic_stack: Vec<str> = []
+    let i: u64 = 0
+    while i < n {
+        let lt = std.bytes.find_byte(bs, i, n, 60)
+        if lt >= n { break }
+        if lt + 1 < n && bs[lt + 1] == 33 {
+            i = skip_comment_or_decl(bs, lt)
+            continue
+        }
+        if lt + 1 < n && bs[lt + 1] == 47 {
+            if (parse_close_tag(page, lt)) is .Some((ce, cname)) {
+                if lic_depth > 0 && !lic_stack.is_empty() && lic_stack[lic_stack.len() - 1] == cname {
+                    lic_stack.truncate(lic_stack.len() - 1)
+                    if lic_stack.is_empty() {
+                        lic_depth = 0
+                    }
+                }
+                i = ce
+                continue
+            }
+        }
+        if (parse_open_tag(page, lt)) is .Some((oe, tname, attrs, sc)) {
+            if !sc && is_raw_text_tag(tname) {
+                i = skip_raw_text(page, oe, tname)
+                continue
+            }
+            let cls = get_attr(attrs, "class") ?? ""
+            if lic_depth == 0 && has_class(cls, "abs-license") {
+                if !sc && !is_void_tag(tname) {
+                    lic_depth = 1
+                    lic_stack.push(tname.clone())
+                }
+            } else if lic_depth > 0 {
+                if tname == "a" {
+                    if (get_attr(attrs, "href")) is .Some(href) {
+                        if !href.is_empty() {
+                            return resolve_url(href, base) ?? href
+                        }
+                    }
+                }
+                if !sc && !is_void_tag(tname) {
+                    lic_stack.push(tname)
+                }
+            }
+            i = oe
+            continue
+        }
+        i = lt + 1
+    }
+    "not stated"
+}
+
+// ---------- shown_version & arxiv_html_version ----------
+
+priv fn parse_bracket_version(s: str) -> Option<str> {
+    let t = s.trim()
+    let bs: [u8] = t
+    if bs.len < 4 || bs[0] != 91 || bs[1] != 118 || bs[bs.len - 1] != 93 {
+        return .None
+    }
+    for i in 2..(bs.len - 1) {
+        if bs[i] < 48 || bs[i] > 57 {
+            return .None
+        }
+    }
+    let vv: view str = t[1..(bs.len - 1)]
+    .Some(vv.to_owned())
+}
+
+pub fn shown_version(page: str) -> Option<str> {
+    let bs: [u8] = page
+    let n = bs.len
+    let hist_stack: Vec<str> = []
+    let in_strong = false
+    let strong_start: u64 = 0
+    let strong_has_a = false
+    let versions: Vec<str> = []
+    let i: u64 = 0
+    while i < n {
+        let lt = std.bytes.find_byte(bs, i, n, 60)
+        if lt >= n { break }
+        if lt + 1 < n && bs[lt + 1] == 33 {
+            i = skip_comment_or_decl(bs, lt)
+            continue
+        }
+        if lt + 1 < n && bs[lt + 1] == 47 {
+            if (parse_close_tag(page, lt)) is .Some((ce, cname)) {
+                if in_strong && cname == "strong" {
+                    if !strong_has_a {
+                        let txt = strip_tags_text(page, strong_start, lt)
+                        if (parse_bracket_version(txt)) is .Some(v) {
+                            versions.push(v)
+                        }
+                    }
+                    in_strong = false
+                }
+                if !hist_stack.is_empty() && hist_stack[hist_stack.len() - 1] == cname {
+                    hist_stack.truncate(hist_stack.len() - 1)
+                }
+                i = ce
+                continue
+            }
+        }
+        if (parse_open_tag(page, lt)) is .Some((oe, tname, attrs, sc)) {
+            if !sc && is_raw_text_tag(tname) {
+                i = skip_raw_text(page, oe, tname)
+                continue
+            }
+            let cls = get_attr(attrs, "class") ?? ""
+            if hist_stack.is_empty() && has_class(cls, "submission-history") {
+                if !sc && !is_void_tag(tname) {
+                    hist_stack.push(tname.clone())
+                }
+            } else if !hist_stack.is_empty() {
+                if tname == "strong" && !sc && !in_strong {
+                    in_strong = true
+                    strong_start = oe
+                    strong_has_a = false
+                } else if in_strong && tname == "a" {
+                    strong_has_a = true
+                }
+                if !sc && !is_void_tag(tname) {
+                    hist_stack.push(tname)
+                }
+            }
+            i = oe
+            continue
+        }
+        i = lt + 1
+    }
+    if versions.len() == 1 {
+        .Some(versions[0].clone())
+    } else {
+        .None
+    }
+}
+
+pub fn arxiv_html_version(html: str, id: str) -> Option<str> {
+    let needle = "href=\"/abs/${id}v"
+    let bs: [u8] = html
+    let n = bs.len
+    let found: Set<str> = Set.new()
+    let last_v = ""
+    let i: u64 = 0
+    while i < n {
+        let p = std.bytes.find(bs, i, n, needle)
+        if p >= n { break }
+        let vs = p + needle.len() - 1 // points at 'v'
+        let q = vs + 1
+        while q < n && bs[q] >= 48 && bs[q] <= 57 {
+            q += 1
+        }
+        if q > vs + 1 && q < n && bs[q] == 34 {
+            let vv: view str = html[vs..q]
+            let v = vv.to_owned()
+            if !found.contains(v) {
+                found.insert(v.clone())
+                last_v = v
+            }
+        }
+        i = q
+    }
+    if found.len() == 1 { .Some(last_v) } else { .None }
+}
+
+// ---------- word_count, visible_words, and container extraction ----------
+
+pub fn word_count(text: str) -> u64 {
+    let bs: [u8] = text
+    let n = bs.len
+    let count: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        // Skip markdown link targets `](...)`
+        if bs[i] == 93 && i + 1 < n && bs[i + 1] == 40 {
+            let close = std.bytes.find_byte(bs, i + 2, n, 41)
+            i = if close < n { close + 1 } else { n }
+            continue
+        }
+        // Skip bare URLs `http://` / `https://`
+        if bs[i] == 104 && i + 7 < n {
+            let rest_v: view str = text[i..n]
+            if rest_v.starts_with("http://") || rest_v.starts_with("https://") {
+                while i < n && !is_html_ws(bs[i]) {
+                    i += 1
+                }
+                continue
+            }
+        }
+        if is_ascii_alpha(bs[i]) {
+            let s = i
+            while i < n && is_ascii_alpha(bs[i]) {
+                i += 1
+            }
+            if i - s >= 3 {
+                count += 1
+            }
+            continue
+        }
+        i += 1
+    }
+    count
+}
+
+pub fn visible_words(html: str) -> u64 {
+    let bs: [u8] = html
+    let n = bs.len
+    let out = std.bytes.Bytes.with_capacity(n / 2)
+    let in_body = false
+    let skip_stack: Vec<str> = []
+    let i: u64 = 0
+    while i < n {
+        let lt = std.bytes.find_byte(bs, i, n, 60)
+        if in_body && skip_stack.is_empty() && lt > i {
+            out.push_bytes(bs[i..lt])
+        }
+        if lt >= n { break }
+        if lt + 1 < n && bs[lt + 1] == 33 {
+            i = skip_comment_or_decl(bs, lt)
+            continue
+        }
+        if lt + 1 < n && bs[lt + 1] == 47 {
+            if (parse_close_tag(html, lt)) is .Some((ce, cname)) {
+                if !skip_stack.is_empty() && skip_stack[skip_stack.len() - 1] == cname {
+                    skip_stack.truncate(skip_stack.len() - 1)
+                }
+                if cname == "body" {
+                    in_body = false
+                }
+                i = ce
+                continue
+            }
+        }
+        if (parse_open_tag(html, lt)) is .Some((oe, tname, _, sc)) {
+            if !sc && is_raw_text_tag(tname) {
+                i = skip_raw_text(html, oe, tname)
+                continue
+            }
+            if tname == "body" {
+                in_body = true
+            } else if in_body && !sc && is_hidden_word_tag(tname) {
+                skip_stack.push(tname)
+            }
+            i = oe
+            continue
+        }
+        i = lt + 1
+    }
+    let body_txt = std.text.from_utf8_lossy(out.view_of())
+    word_count(decode_html_entities(body_txt))
+}
+
+priv fn matches_container_selector(tag: str, attrs: Vec<HtmlAttr>, selector: str) -> bool {
+    if selector == ".article.fulltext-view" {
+        let cls = get_attr(attrs, "class") ?? ""
+        return has_class(cls, "article") && has_class(cls, "fulltext-view")
+    }
+    if selector == "[role=main]" {
+        let role = get_attr(attrs, "role") ?? ""
+        return to_ascii_lower(role) == "main"
+    }
+    tag == selector
+}
+
+// Check whether the page contains a matching container selector and return its outer HTML.
+pub fn extract_container_html(html: str, selector: str) -> Option<str> {
+    let bs: [u8] = html
+    let n = bs.len
+    let found = false
+    let start_pos: u64 = 0
+    let stack: Vec<str> = []
+    let i: u64 = 0
+    while i < n {
+        let lt = std.bytes.find_byte(bs, i, n, 60)
+        if lt >= n { break }
+        if lt + 1 < n && bs[lt + 1] == 33 {
+            i = skip_comment_or_decl(bs, lt)
+            continue
+        }
+        if lt + 1 < n && bs[lt + 1] == 47 {
+            if (parse_close_tag(html, lt)) is .Some((ce, cname)) {
+                if found && !stack.is_empty() && stack[stack.len() - 1] == cname {
+                    stack.truncate(stack.len() - 1)
+                    if stack.is_empty() {
+                        let ov: view str = html[start_pos..ce]
+                        return .Some(ov.to_owned())
+                    }
+                }
+                i = ce
+                continue
+            }
+        }
+        if (parse_open_tag(html, lt)) is .Some((oe, tname, attrs, sc)) {
+            if !sc && is_raw_text_tag(tname) {
+                i = skip_raw_text(html, oe, tname)
+                continue
+            }
+            if !found && matches_container_selector(tname, attrs, selector) {
+                if sc || is_void_tag(tname) {
+                    let ov: view str = html[lt..oe]
+                    return .Some(ov.to_owned())
+                }
+                found = true
+                start_pos = lt
+                stack.push(tname)
+            } else if found && !sc && !is_void_tag(tname) {
+                stack.push(tname)
+            }
+            i = oe
+            continue
+        }
+        i = lt + 1
+    }
+    if found {
+        let ov: view str = html[start_pos..n]
+        .Some(ov.to_owned())
+    } else {
+        .None
+    }
+}
+
+// ---------- Charset decoding (UTF-8 and ISO-8859-1 / Latin-1) ----------
+
+priv fn detect_charset(bytes: [u8], content_type: str) -> str {
+    let ct_low = to_ascii_lower(content_type)
+    if (try ct_low.find("charset=")) is .Ok(p) {
+        let rest_v: view str = ct_low[(p + 8)..ct_low.len()]
+        return extract_charset_token(rest_v.to_owned())
+    }
+    let head_len = if bytes.len < 4096 { bytes.len } else { 4096 }
+    let head_b = std.bytes.Bytes.with_capacity(head_len)
+    head_b.push_bytes(bytes[0..head_len])
+    let head = to_ascii_lower(std.text.from_utf8_lossy(head_b.view_of()))
+    let i: u64 = 0
+    while (try head.find_from("<meta", i)) is .Ok(mp) {
+        let gt_res = try head.find_from(">", mp)
+        let gt = match gt_res { .Ok(g) => g, .Err(_) => head.len() }
+        let tag_v: view str = head[mp..gt]
+        let tag = tag_v.to_owned()
+        if (try tag.find("charset")) is .Ok(cp) {
+            let after_v: view str = tag[(cp + 7)..tag.len()]
+            let after = after_v.to_owned().trim()
+            if after.starts_with("=") {
+                let val_v: view str = after[1..after.len()]
+                return extract_charset_token(val_v.to_owned().trim())
+            }
+        }
+        i = gt + 1
+    }
+    "utf-8"
+}
+
+priv fn extract_charset_token(s: str) -> str {
+    let t = s.trim()
+    let bs: [u8] = t
+    let start: u64 = 0
+    if start < bs.len && (bs[start] == 34 || bs[start] == 39) {
+        start += 1
+    }
+    let end = start
+    while end < bs.len {
+        let c = bs[end]
+        if is_ascii_alnum(c) || c == 45 || c == 95 || c == 46 || c == 58 {
+            end += 1
+        } else {
+            break
+        }
+    }
+    let tv: view str = t[start..end]
+    tv.to_owned()
+}
+
+pub fn decode_page(bytes: [u8], content_type: str) -> str {
+    let charset = detect_charset(bytes, content_type)
+    if charset == "iso-8859-1" || charset == "latin1" || charset == "latin-1" || charset == "windows-1252" || charset == "cp1252" {
+        let out = std.bytes.Bytes.with_capacity(bytes.len + 16)
+        for i in 0..bytes.len {
+            push_utf8_cp(mut out, bytes[i].to_u32())
+        }
+        return out.to_str() catch { std.Malformed { .. } => std.text.from_utf8_lossy(bytes) }
+    }
+    std.text.from_utf8_slice(bytes) catch {
+        std.Malformed { .. } => std.text.from_utf8_lossy(bytes),
+    }
+}
+
+// ---------- Live defuddle HTML->Markdown extractor ----------
+
+pub fn extract_title_from_html(html: str) -> str {
+    let bs: [u8] = html
+    let n = bs.len
+    let p = std.bytes.find(bs, 0, n, "<title")
+    if p >= n { return "" }
+    let gt = std.bytes.find_byte(bs, p, n, 62)
+    if gt >= n { return "" }
+    let end = std.bytes.find(bs, gt + 1, n, "</title>")
+    if end >= n { return "" }
+    collapse_ws(strip_tags_text(html, gt + 1, end))
+}
+
+pub fn live_defuddle_extract(html: str, origin: str, content_selector: str) -> HtmlExtracted needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { SourceRefused } {
+    let _ = origin
+    let _ = content_selector
+    let pid = std.sys.Process.pid()
+    let now = std.sys.Clock.now()
+    let work = "/tmp/llmos-defuddle-$pid-$now"
+    std.sys.Fs.create_dir_mode(work, 448) catch {
+        std.sys.IoError { .. } => fail SourceRefused { msg: "could not create defuddle scratch directory" },
+    }
+    defer {
+        let _ = cleanup_tree(work)
+    }
+    let in_path = std.path.join(work, "page.html")
+    let doc_html = if !content_selector.is_empty() {
+        let trimmed = html.trim()
+        let tbs: [u8] = trimmed
+        let pref_len = if tbs.len < 32 { tbs.len } else { 32 }
+        while pref_len > 0 && pref_len < tbs.len && (tbs[pref_len] & 0xC0u8) == 0x80u8 {
+            pref_len -= 1
+        }
+        let pv: view str = trimmed[0..pref_len]
+        let head_l = to_ascii_lower(pv.to_owned())
+        if head_l.starts_with("<!doctype") || head_l.starts_with("<html") {
+            html.clone()
+        } else {
+            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body>$html</body></html>"
+        }
+    } else {
+        html.clone()
+    }
+    let hb: [u8] = doc_html
+    std.sys.Fs.write(in_path, hb.to_vec()) catch {
+        std.sys.IoError { .. } => fail SourceRefused { msg: "could not write temp HTML for defuddle" },
+    }
+    let cmd = std.sys.Command {
+        program: "defuddle",
+        args: ["parse", in_path.clone(), "-m", "-j"],
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: FETCH_TIMEOUT_NS,
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { .. } => fail SourceRefused { msg: "could not invoke defuddle" },
+    }
+    if out.status != .Code(0) {
+        fail SourceRefused { msg: "defuddle failed: ${out.stderr.trim()}" }
+    }
+    let jbs: [u8] = out.stdout
+    let cur = std.json.Cursor.new(jbs)
+    let title = cur.str_or("title", "") catch {
+        std.json.Bad { .. } => fail SourceRefused { msg: "defuddle returned malformed JSON (title)" },
+    }
+    let content = cur.str_or("content", "") catch {
+        std.json.Bad { .. } => fail SourceRefused { msg: "defuddle returned malformed JSON (content)" },
+    }
+    if title.is_empty() {
+        title = extract_title_from_html(html)
+    }
+    HtmlExtracted { title, content }
+}
+
+pub layer HtmlExtractor.Live: HtmlExtractor needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    fn extract(html: str, origin: str, content_selector: str) -> HtmlExtracted fails { SourceRefused } {
+        live_defuddle_extract(html, origin, content_selector)?
+    }
+}

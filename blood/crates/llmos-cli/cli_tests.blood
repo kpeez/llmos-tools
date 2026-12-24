@@ -384,6 +384,21 @@ test "HostShellFs.is_dir follows directory symlinks" {
     }
 }
 
+test "RealSourcesFrontmatter emits canonical frontmatter and reads back properties" {
+    let props: Vec<llmos_sources.ManifestProp> = [
+        llmos_sources.ManifestProp { key: "source_id", value: "arxiv:1811.00743v2" }
+        llmos_sources.ManifestProp { key: "figures", value: "4" }
+        llmos_sources.ManifestProp { key: "origin", value: "https://arxiv.org/html/1811.00743v2" }
+    ]
+    provide { RealSourcesFrontmatter } {
+        let note = llmos_sources.FrontmatterEmitter.emit(props, "# Paper\n\nBody text.")
+        assert note.starts_with("---\n")
+        assert llmos_sources.FrontmatterEmitter.read_prop(note, "source_id") == .Some("arxiv:1811.00743v2")
+        assert llmos_sources.FrontmatterEmitter.read_prop(note, "figures") == .Some("4")
+        assert llmos_sources.FrontmatterEmitter.body_of(note).contains("# Paper")
+    }
+}
+
 test "RealFrontmatterStamper reports authoring findings for unlinked references and broken yaml" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("llmos-stamp-findings-") catch {

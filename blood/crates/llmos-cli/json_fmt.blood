@@ -309,3 +309,31 @@ pub fn encode_service_status(status: Option<llmos_service.ServiceStatus>, socket
     w.end_object()
     w.finish()
 }
+
+/// Encode `fmt` report matching `cli/src/fmt.ts` `FmtReport` (`{ check, linted, changed, skipped, failed }`).
+pub fn encode_fmt_report(
+    check_only: bool,
+    linted: u64,
+    changed: [str],
+    skipped: u64,
+    failed: [(str, str)],
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_bool("check", check_only)
+    w.field_u64("linted", linted)
+    w.key("changed")
+    write_str_array_json(mut w, changed)
+    w.field_u64("skipped", skipped)
+    w.key("failed")
+    w.begin_array()
+    for item in failed {
+        w.begin_object()
+        w.field_str("path", item.0)
+        w.field_str("error", item.1)
+        w.end_object()
+    }
+    w.end_array()
+    w.end_object()
+    w.finish()
+}

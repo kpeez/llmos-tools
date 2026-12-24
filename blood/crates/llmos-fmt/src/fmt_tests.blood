@@ -1,0 +1,261 @@
+namespace llmos_fmt
+
+priv fn cfg_with_all_26_vault_defaults() -> Config {
+    let cfg = default_config()
+    cfg.add_blank_line_after_yaml = true
+    cfg.dedupe_yaml_array_values = true
+    cfg.format_tags_in_yaml = true
+    cfg.compact_yaml = true
+    cfg.compact_yaml_inner_new_lines = true
+    cfg.header_increment = true
+    cfg.remove_trailing_punctuation_in_heading = true
+    cfg.blockquote_style = true
+    cfg.blockquote_style_value = "space"
+    cfg.convert_bullet_list_markers = true
+    cfg.emphasis_style = true
+    cfg.emphasis_style_value = "consistent"
+    cfg.quote_style = true
+    cfg.remove_consecutive_list_markers = true
+    cfg.remove_empty_list_markers = true
+    cfg.remove_multiple_spaces = true
+    cfg.strong_style = true
+    cfg.strong_style_value = "consistent"
+    cfg.unordered_list_style = true
+    cfg.unordered_list_style_value = "-"
+    cfg.consecutive_blank_lines = true
+    cfg.empty_line_around_code_fences = true
+    cfg.empty_line_around_math_blocks = true
+    cfg.empty_line_around_tables = true
+    cfg.heading_blank_lines = true
+    cfg.heading_blank_lines_bottom = true
+    cfg.heading_blank_lines_empty_after_yaml = true
+    cfg.line_break_at_document_end = true
+    cfg.remove_empty_lines_between_lists = true
+    cfg.remove_link_spacing = true
+    cfg.remove_space_around_characters = true
+    cfg.rsac_fullwidth_forms = true
+    cfg.rsac_cjk_symbols = true
+    cfg.rsac_dashes = false
+    cfg.space_after_list_markers = true
+    cfg.trailing_spaces = true
+    cfg.trailing_spaces_two_space_break = true
+    cfg.common.remove_unnecessary_escape_multi = true
+    cfg
+}
+
+test "config rejects unsupported enabled rule with clear message" {
+    let raw = "{\"ruleConfigs\":{\"yaml-timestamp\":{\"enabled\":true}}}"
+    let res = try load_config_json(raw)
+    assert res.is_err()
+    if res is .Err(e) {
+        assert e.msg.contains("unsupported enabled rule 'yaml-timestamp'")
+    }
+}
+
+test "config ignores enabled paste-only rules" {
+    let raw = "{\"ruleConfigs\":{\"remove-leading-or-trailing-whitespace-on-paste\":{\"enabled\":true},\"remove-multiple-blank-lines-on-paste\":{\"enabled\":true},\"trailing-spaces\":{\"enabled\":true,\"two-space-line-break\":true}}}"
+    let cfg = load_config_json(raw)?
+    assert cfg.trailing_spaces
+    assert cfg.trailing_spaces_two_space_break
+}
+
+test "config rejects missing required rule option" {
+    let raw = "{\"ruleConfigs\":{\"trailing-spaces\":{\"enabled\":true}}}"
+    let res = try load_config_json(raw)
+    assert res.is_err()
+    if res is .Err(e) {
+        assert e.msg.contains("missing option 'two-space-line-break'")
+    }
+}
+
+test "config rejects enabled customRegexes" {
+    let raw = "{\"customRegexes\":[{\"find\":\"a\",\"replace\":\"b\",\"flags\":\"g\",\"enabled\":true}],\"ruleConfigs\":{}}"
+    let res = try load_config_json(raw)
+    assert res.is_err()
+    if res is .Err(e) {
+        assert e.msg.contains("customRegexes")
+    }
+}
+
+test "skip_reason skips raw and ignored folders" {
+    let cfg = default_config()
+    cfg.folders_to_ignore = ["/drafts/", "categories/templates"]
+    assert skip_reason("raw/source.md", cfg).is_some()
+    assert skip_reason("drafts/wip.md", cfg).is_some()
+    assert skip_reason("categories/templates/note.md", cfg).is_some()
+    assert skip_reason("notes/clean.md", cfg).is_none()
+}
+
+test "yaml rules format tags, dedupe arrays, compact blank lines, add blank line after yaml" {
+    let cfg = cfg_with_all_26_vault_defaults()
+    let input = "---\n\ntags: [#one, #two, #one]\n\naliases: [Title, Title, 123]\ntopics:\n  - \"[[Agent workflows]]\"\n  - \"[[Agent workflows]]\"\ndesc: |\n  line1\n\n  line2\n\n---\n# Heading.\nBody   \n"
+    let expected = "---\ntags: [one, two]\naliases: [Title, \"123\"]\ntopics:\n  - \"[[Agent workflows]]\"\ndesc: |\n  line1\n\n  line2\n---\n\n# Heading\n\nBody\n"
+    let got = settle(input, cfg)?
+    assert got == expected
+}
+
+test "heading increment and trailing punctuation preserve html entities" {
+    let cfg = default_config()
+    cfg.header_increment = true
+    cfg.remove_trailing_punctuation_in_heading = true
+    let input = "# H1.\n### H3!!\n## H2 &amp;\n###### H6...\n"
+    let expected = "# H1\n## H3\n# H2 &amp;\n## H6\n"
+    let got = settle(input, cfg)?
+    assert got == expected
+}
+
+test "header increment start_at_h2" {
+    let cfg = default_config()
+    cfg.header_increment = true
+    cfg.header_increment_start_at_h2 = true
+    let input = "# A\n#### B\n###### C\n## D\n###### E\n# F\n## G"
+    let expected = "## A\n### B\n#### C\n## D\n### E\n## F\n### G"
+    let got = settle(input, cfg)?
+    assert got == expected
+}
+
+test "blockquote style space and no space" {
+    let cfg = default_config()
+    cfg.blockquote_style = true
+    cfg.blockquote_style_value = "space"
+    let got_s = settle(">Hello\n>>World\n>\n> >   Extra\n", cfg)?
+    assert got_s == "> Hello\n> > World\n>\n> > Extra\n"
+
+    cfg.blockquote_style_value = "no space"
+    let got_n = settle(">   Hello\n> > World\n", cfg)?
+    assert got_n == ">Hello\n>>World\n"
+}
+
+test "list rules convert bullets, dedupe markers, drop empty markers, normalize style and spacing" {
+    let cfg = default_config()
+    cfg.convert_bullet_list_markers = true
+    cfg.remove_consecutive_list_markers = true
+    cfg.remove_empty_list_markers = true
+    cfg.unordered_list_style = true
+    cfg.unordered_list_style_value = "-"
+    cfg.space_after_list_markers = true
+    cfg.remove_empty_lines_between_lists = true
+    let input = "• item 1\n\n*   item 2\n- - copypasted\n-\n- [ ]   task\n"
+    let expected = "- item 1\n- item 2\n- copypasted\n- [ ] task\n"
+    let got = settle(input, cfg)?
+    assert got == expected
+}
+
+test "emphasis and strong style consistent and skip link reference definitions" {
+    let cfg = default_config()
+    cfg.emphasis_style = true
+    cfg.emphasis_style_value = "consistent"
+    cfg.strong_style = true
+    cfg.strong_style_value = "consistent"
+    let input = "*first* and _second_\n\n**bold1** and __bold2__\n\n[ref]: https://example.com/_base_/file.py\n"
+    let expected = "*first* and *second*\n\n**bold1** and **bold2**\n\n[ref]: https://example.com/_base_/file.py\n"
+    let got = settle(input, cfg)?
+    assert got == expected
+}
+
+test "quote style straight and smart with contractions" {
+    let cfg = default_config()
+    cfg.quote_style = true
+    let straight = settle("“hi” and ‘can’t’ and `“code”`\n", cfg)?
+    assert straight == "\"hi\" and 'can't' and `“code”`\n"
+
+    cfg.single_quote_style = "‘’"
+    cfg.double_quote_style = "“”"
+    let smart = settle("\"hi\" and can't and 'ok'\n", cfg)?
+    assert smart == "“hi” and can’t and ‘ok’\n"
+}
+
+test "remove multiple spaces protects code fences, tables, and indented list fences" {
+    let cfg = cfg_with_all_26_vault_defaults()
+    let input = "1. item\n\n    ```\n    a    b\n    ```\n\n```\nx    y\n```\n\n| a   | b   |\n| --- | --- |\n| 1   | 2   |\n\nfoo   bar\n"
+    let expected = "1. item\n\n    ```\n    a    b\n    ```\n\n```\nx    y\n```\n\n| a   | b   |\n| --- | --- |\n| 1   | 2   |\n\nfoo bar\n"
+    let got = settle(input, cfg)?
+    assert got == expected
+}
+
+test "spacing rules cover math blocks, tables in blockquotes, link spacing, fullwidth, trailing spaces, eof newline" {
+    let cfg = cfg_with_all_26_vault_defaults()
+    let input = "a\n$$$$\nx\n$$$$\nb\n\n> | h1 | h2 |\n> | --- | --- |\n> | 1 | 2 |\n>\n> after\n\n[ text ](url) and [[page| label ]]\n\nhello 。 world\n\ntwo  \nthree   \n\n\n"
+    let expected = "a\n\n$$$$\nx\n$$$$\n\nb\n\n> | h1 | h2 |\n> | --- | --- |\n> | 1 | 2 |\n>\n> after\n\n[text](url) and [[page|label]]\n\nhello。world\n\ntwo  \nthree\n"
+    let got = settle(input, cfg)?
+    assert got == expected
+}
+
+test "disabled rules and linter-disable comments are honored" {
+    let cfg = cfg_with_all_26_vault_defaults()
+    let all_off = "---\ndisabled rules: all\n---\n# Title.   \n\n\n\nfoo   bar"
+    assert settle(all_off, cfg)? == all_off
+
+    let partial = "<!-- linter-disable -->\nfoo   bar   \n<!-- linter-enable -->\nbaz   qux   \n"
+    let got = settle(partial, cfg)?
+    assert got == "<!-- linter-disable -->\nfoo   bar   \n<!-- linter-enable -->\nbaz qux\n"
+}
+
+test "cli fmt test fixtures match ts behavior" {
+    let cfg = default_config()
+    cfg.trailing_spaces = true
+    cfg.consecutive_blank_lines = true
+    let messy = "# Title\n\nline with trailing spaces   \n\n\n\nsecond paragraph\n"
+    let clean = "# Title\n\nline with trailing spaces\n\nsecond paragraph\n"
+    assert settle(messy, cfg)? == clean
+    assert settle(clean, cfg)? == clean
+}
+
+test "nested list with inline math and blank-line removal settles cleanly" {
+    let cfg = cfg_with_all_26_vault_defaults()
+    let input = "- **Samples-Averaged F1**:\n    - Clip 1: $$a$$\n    - Clip 2: $$b$$\n    - Clip 3: $$c$$ $$$$d$$$$\n\n#### Next\n"
+    let expected = "- **Samples-Averaged F1**:\n    - Clip 1: $$a$$\n    - Clip 2: $$b$$\n    - Clip 3: $$c$$ $$$$d$$$$\n\n# Next\n"
+    let got = settle(input, cfg)?
+    assert got == expected
+}
+
+test "disabled rules multiline yaml lists honor first and single items" {
+    let cfg = cfg_with_all_26_vault_defaults()
+    let multi = "---\ndisabled rules:\n  - trailing-spaces\n  - remove-multiple-spaces\n---\n# H1.\n\nfoo    bar   \n"
+    let got_m = settle(multi, cfg)?
+    assert got_m == "---\ndisabled rules:\n  - trailing-spaces\n  - remove-multiple-spaces\n---\n\n# H1\n\nfoo    bar   \n"
+
+    let single = "---\ndisabled rules:\n  - trailing-spaces\n---\nfoo   \n"
+    let got_s = settle(single, cfg)?
+    assert got_s == "---\ndisabled rules:\n  - trailing-spaces\n---\n\nfoo   \n"
+}
+
+test "malformed yaml frontmatter returns LintError instead of corrupting" {
+    let cfg = cfg_with_all_26_vault_defaults()
+    let unclosed = "---\ntitle: [unclosed\n---\n\nfoo   bar\n"
+    let r1 = try settle(unclosed, cfg)
+    assert r1.is_err()
+
+    let bad_tag_comment = "---\ntags: [a, b] # keep?\n---\n\nText\n"
+    let r2 = try settle(bad_tag_comment, cfg)
+    assert r2.is_err()
+}
+
+test "crlf headings and trailing spaces match obsidian-linter byte-for-byte" {
+    let cfg = cfg_with_all_26_vault_defaults()
+    let input = "# Title.\r\n\r\nfoo   bar   \r\n\r\n\r\nend\r\n"
+    let expected = "# Title\n\nfoo bar\r\n\nend\r\n"
+    let got = settle(input, cfg)?
+    assert got == expected
+}
+
+test "inline math blocks with minimum 3 dollar signs are recognized" {
+    let cfg = default_config()
+    cfg.empty_line_around_math_blocks = true
+    cfg.common.min_dollar_math_block = 3
+    let input = "a\n$$$$x$$$$\nb\n$$$$$$y$$$$$$\nc\n"
+    let expected = "a\n$$$$x$$$$\nb\n\n$$$$$$y$$$$$$\n\nc\n"
+    let got = settle(input, cfg)?
+    assert got == expected
+}
+
+test "config rejects unknown dropdown enum values" {
+    let bad_bq = "{\"ruleConfigs\":{\"blockquote-style\":{\"enabled\":true,\"style\":\"invalid\"}}}"
+    assert (try load_config_json(bad_bq)).is_err()
+
+    let bad_em = "{\"ruleConfigs\":{\"emphasis-style\":{\"enabled\":true,\"style\":\"tilde\"}}}"
+    assert (try load_config_json(bad_em)).is_err()
+
+    let bad_ul = "{\"ruleConfigs\":{\"unordered-list-style\":{\"enabled\":true,\"list-style\":\"~\"}}}"
+    assert (try load_config_json(bad_ul)).is_err()
+}

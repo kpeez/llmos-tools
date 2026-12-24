@@ -1,0 +1,1018 @@
+namespace llmos_fmt
+
+@derive(Copy, std.Eq)
+pub struct TextRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+pub struct Replacement {
+    pub start: u64,
+    pub end: u64,
+    pub value: str,
+}
+
+pub struct ProjectionReplacement {
+    pub start: u64,
+    pub end: u64,
+    pub rank: u64,
+    pub token: str,
+}
+
+pub struct ProtectedRanges {
+    pub starts: Vec<u64>,
+    pub ends: Vec<u64>,
+}
+
+pub struct Projection {
+    pub source: str,
+    pub text: str,
+    pub source_starts: Vec<u64>,
+    pub source_ends: Vec<u64>,
+    pub proj_starts: Vec<u64>,
+    pub proj_ends: Vec<u64>,
+}
+
+pub fn sort_ranges(mut ranges: Vec<TextRange>) {
+    ranges.sort_by({ a, b =>
+        if a.start < b.start {
+            .Less
+        } else if a.start > b.start {
+            .Greater
+        } else if a.end < b.end {
+            .Less
+        } else if a.end > b.end {
+            .Greater
+        } else {
+            .Equal
+        }
+    })
+}
+
+pub fn sort_replacements(mut reps: Vec<Replacement>) {
+    reps.sort_by({ a, b =>
+        if a.start < b.start {
+            .Less
+        } else if a.start > b.start {
+            .Greater
+        } else if a.end < b.end {
+            .Less
+        } else if a.end > b.end {
+            .Greater
+        } else {
+            .Equal
+        }
+    })
+}
+
+pub fn merge_ranges(ranges: Vec<TextRange>) -> ProtectedRanges {
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    if ranges.is_empty() {
+        return ProtectedRanges { starts, ends }
+    }
+    let sorted = ranges.clone()
+    sort_ranges(mut sorted)
+    let cur_s = sorted[0].start
+    let cur_e = sorted[0].end
+    for i in 1..sorted.len() {
+        let r = sorted[i]
+        if r.start <= cur_e {
+            if r.end > cur_e {
+                cur_e = r.end
+            }
+        } else {
+            starts.push(cur_s)
+            ends.push(cur_e)
+            cur_s = r.start
+            cur_e = r.end
+        }
+    }
+    starts.push(cur_s)
+    ends.push(cur_e)
+    ProtectedRanges { starts, ends }
+}
+
+pub fn empty_protected() -> ProtectedRanges {
+    ProtectedRanges { starts: [], ends: [] }
+}
+
+pub fn last_starting_at_or_before(starts: [u64], offset: u64) -> Option<u64> {
+    let n = starts.len
+    if n == 0 {
+        return .None
+    }
+    let lo: u64 = 0
+    let hi: u64 = n
+    // find first index where starts[i] > offset
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if starts[mid] <= offset {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo == 0 {
+        .None
+    } else {
+        .Some(lo - 1)
+    }
+}
+
+pub fn ProtectedRanges.is_empty(p: ProtectedRanges) -> bool {
+    p.starts.is_empty()
+}
+
+pub fn ProtectedRanges.is_protected(p: ProtectedRanges, start: u64, end: u64) -> bool {
+    let sv = p.starts.view_of()
+    let .Some(cand) = last_starting_at_or_before(sv, end) else {
+        return false
+    }
+    if start == end {
+        let i = cand
+        loop {
+            if p.starts[i] < start && start < p.ends[i] {
+                return true
+            }
+            if p.ends[i] <= start {
+                return false
+            }
+            if i == 0 {
+                return false
+            }
+            i -= 1
+        }
+    }
+    let i = cand
+    loop {
+        if p.starts[i] < end && start < p.ends[i] {
+            return true
+        }
+        if p.ends[i] <= start {
+            return false
+        }
+        if i == 0 {
+            return false
+        }
+        i -= 1
+    }
+}
+
+pub fn ProtectedRanges.overlapping(p: ProtectedRanges, start: u64, end: u64) -> Vec<TextRange> {
+    let out: Vec<TextRange> = []
+    if end <= start || p.starts.is_empty() {
+        return out
+    }
+    let sv = p.starts.view_of()
+    let idx: u64 = match last_starting_at_or_before(sv, start) {
+        .Some(k) => k,
+        .None => 0,
+    }
+    let n = p.starts.len()
+    while idx < n && p.starts[idx] < end {
+        if p.ends[idx] > start {
+            out.push(TextRange { start: p.starts[idx], end: p.ends[idx] })
+        }
+        idx += 1
+    }
+    out
+}
+
+pub fn merge_two_protected(a: ProtectedRanges, b: ProtectedRanges) -> ProtectedRanges {
+    let all: Vec<TextRange> = []
+    for i in 0..a.starts.len() {
+        all.push(TextRange { start: a.starts[i], end: a.ends[i] })
+    }
+    for i in 0..b.starts.len() {
+        all.push(TextRange { start: b.starts[i], end: b.ends[i] })
+    }
+    merge_ranges(all)
+}
+
+pub fn apply_replacements(src: str, reps: Vec<Replacement>) -> str {
+    if reps.is_empty() {
+        return src.clone()
+    }
+    let sorted = reps.clone()
+    sort_replacements(mut sorted)
+    let out = std.bytes.Bytes.with_capacity(src.len() + 64)
+    let bs: [u8] = src
+    let cursor: u64 = 0
+    for i in 0..sorted.len() {
+        let r = sorted.get_view(i)
+        if (r) is .Some(rv) {
+            if rv.start < cursor {
+                continue
+            }
+            if rv.start > cursor {
+                out.push_bytes(bs[cursor..rv.start])
+            }
+            out.push_str(rv.value)
+            cursor = rv.end
+        }
+    }
+    if cursor < bs.len {
+        out.push_bytes(bs[cursor..bs.len])
+    }
+    out.to_str() catch { std.Malformed { .. } => src.clone() }
+}
+
+pub fn apply_merged_deletions(src: str, reps: Vec<TextRange>) -> str {
+    if reps.is_empty() {
+        return src.clone()
+    }
+    let merged = merge_ranges(reps)
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let bs: [u8] = src
+    let cursor: u64 = 0
+    for i in 0..merged.starts.len() {
+        let s = merged.starts[i]
+        let e = merged.ends[i]
+        if s > cursor {
+            out.push_bytes(bs[cursor..s])
+        }
+        cursor = e
+    }
+    if cursor < bs.len {
+        out.push_bytes(bs[cursor..bs.len])
+    }
+    out.to_str() catch { std.Malformed { .. } => src.clone() }
+}
+
+pub fn build_projection(source: str, mut candidates: Vec<ProjectionReplacement>) -> Projection {
+    if candidates.is_empty() {
+        return Projection {
+            source: source.clone(),
+            text: source.clone(),
+            source_starts: [],
+            source_ends: [],
+            proj_starts: [],
+            proj_ends: [],
+        }
+    }
+    // Sort by start asc, end desc, rank asc (matching obsidian-linter projectionFor)
+    candidates.sort_by({ a, b =>
+        if a.start < b.start {
+            .Less
+        } else if a.start > b.start {
+            .Greater
+        } else if a.end > b.end {
+            .Less
+        } else if a.end < b.end {
+            .Greater
+        } else if a.rank < b.rank {
+            .Less
+        } else if a.rank > b.rank {
+            .Greater
+        } else {
+            .Equal
+        }
+    })
+    let reps: Vec<ProjectionReplacement> = []
+    for i in 0..candidates.len() {
+        let cv = candidates.get_view(i)
+        if (cv) is .Some(cand) {
+            if cand.end <= cand.start {
+                continue
+            }
+            let n = reps.len()
+            if n > 0 {
+                let pv = reps.get_view(n - 1)
+                if (pv) is .Some(prev) {
+                    if cand.start < prev.end {
+                        if cand.end > prev.end {
+                            reps[n - 1].end = cand.end
+                        }
+                        continue
+                    }
+                }
+            }
+            reps.push(ProjectionReplacement { start: cand.start, end: cand.end, rank: cand.rank, token: cand.token.clone() })
+        }
+    }
+
+    let bs: [u8] = source
+    let out = std.bytes.Bytes.with_capacity(source.len() + 64)
+    let source_starts: Vec<u64> = []
+    let source_ends: Vec<u64> = []
+    let proj_starts: Vec<u64> = []
+    let proj_ends: Vec<u64> = []
+    let src_cur: u64 = 0
+    let proj_cur: u64 = 0
+
+    for i in 0..reps.len() {
+        let rv = reps.get_view(i)
+        if (rv) is .Some(r) {
+            if r.start > src_cur {
+                out.push_bytes(bs[src_cur..r.start])
+                proj_cur += r.start - src_cur
+            }
+            source_starts.push(r.start)
+            source_ends.push(r.end)
+            proj_starts.push(proj_cur)
+            out.push_str(r.token)
+            proj_cur += r.token.len()
+            proj_ends.push(proj_cur)
+            src_cur = r.end
+        }
+    }
+    if src_cur < bs.len {
+        out.push_bytes(bs[src_cur..bs.len])
+    }
+    let text = out.to_str() catch { std.Malformed { .. } => source.clone() }
+    Projection { source: source.clone(), text, source_starts, source_ends, proj_starts, proj_ends }
+}
+
+priv fn map_offset(offset: u64, length: u64, from_s: [u64], from_e: [u64], to_s: [u64], to_e: [u64]) -> Option<u64> {
+    if offset > length {
+        return .None
+    }
+    let .Some(idx) = last_starting_at_or_before(from_s, offset) else {
+        return .Some(offset)
+    }
+    if offset == from_s[idx] {
+        return .Some(to_s[idx])
+    }
+    if offset < from_e[idx] {
+        return .None
+    }
+    .Some(to_e[idx] + offset - from_e[idx])
+}
+
+pub fn Projection.source_to_proj(p: Projection, offset: u64) -> Option<u64> {
+    map_offset(offset, p.source.len(), p.source_starts.view_of(), p.source_ends.view_of(), p.proj_starts.view_of(), p.proj_ends.view_of())
+}
+
+pub fn Projection.proj_to_source(p: Projection, offset: u64) -> Option<u64> {
+    map_offset(offset, p.text.len(), p.proj_starts.view_of(), p.proj_ends.view_of(), p.source_starts.view_of(), p.source_ends.view_of())
+}
+
+pub fn Projection.is_token(p: Projection, offset: u64) -> bool {
+    let .Some(idx) = last_starting_at_or_before(p.proj_starts.view_of(), offset) else {
+        return false
+    }
+    offset < p.proj_ends[idx]
+}
+
+pub fn Projection.edit_range_to_source(p: Projection, start: u64, end: u64) -> Option<TextRange> {
+    if end < start {
+        return .None
+    }
+    let .Some(ss) = p.proj_to_source(start) else { return .None }
+    let .Some(se) = p.proj_to_source(end) else { return .None }
+    if start < end {
+        if (last_starting_at_or_before(p.proj_starts.view_of(), end)) is .Some(idx0) {
+            let idx = idx0
+            if p.proj_starts[idx] == end {
+                if idx == 0 {
+                    return .Some(TextRange { start: ss, end: se })
+                }
+                idx -= 1
+            }
+            if p.proj_ends[idx] > start {
+                return .None
+            }
+        }
+    }
+    .Some(TextRange { start: ss, end: se })
+}
+
+pub fn redact_protected(text: str, prot: ProtectedRanges, start: u64, end: u64) -> str {
+    if end <= start {
+        return ""
+    }
+    let overlaps = prot.overlapping(start, end)
+    if overlaps.is_empty() {
+        let s: view str = text[start..end]
+        return s.to_owned()
+    }
+    let bs: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(end - start + 32)
+    let cur = start
+    for r in overlaps {
+        let rs = if r.start < start { start } else { r.start }
+        let re = if r.end > end { end } else { r.end }
+        if rs > cur {
+            out.push_bytes(bs[cur..rs])
+        }
+        out.push_str("{PROTECTED}")
+        cur = re
+    }
+    if cur < end {
+        out.push_bytes(bs[cur..end])
+    }
+    out.to_str() catch { std.Malformed { .. } => {
+        let fb: view str = text[start..end]
+        fb.to_owned()
+    } }
+}
+
+// ---------- Diff & projected edit application ----------
+
+// For rule outputs over a projection, compute minimal common-prefix/suffix or line-aligned
+// diff edits and map non-token edits back to source.
+// Because rules only mutate non-token regions in a projection (tokens stay verbatim),
+// we can split around unchanged tokens directly!
+pub fn apply_projected_edits_preserving_tokens(p: Projection, proj_after: str) -> str {
+    if proj_after == p.text {
+        return p.source.clone()
+    }
+    if p.source_starts.is_empty() {
+        return proj_after.clone()
+    }
+    let reps = compute_diff_edits(p.text, proj_after)
+    let mapped: Vec<Replacement> = []
+    for i in 0..reps.len() {
+        let rv = reps.get_view(i)
+        if (rv) is .Some(r) {
+            if (p.edit_range_to_source(r.start, r.end)) is .Some(sr) {
+                mapped.push(Replacement { start: sr.start, end: sr.end, value: r.value.clone() })
+            }
+        }
+    }
+    apply_replacements(p.source, mapped)
+}
+
+// Fast Myers / token-anchored diff between before and after (works well for
+// identical tokens + small localized edits).
+pub fn compute_diff_edits(before: str, after: str) -> Vec<Replacement> {
+    let out: Vec<Replacement> = []
+    if before == after {
+        return out
+    }
+    let a: [u8] = before
+    let b: [u8] = after
+    let al = a.len
+    let bl = b.len
+
+    // Common prefix (stay on UTF-8 char boundary)
+    let pre: u64 = 0
+    let min_len = if al < bl { al } else { bl }
+    while pre < min_len && a[pre] == b[pre] {
+        pre += 1
+    }
+    while pre > 0 && !before.is_char_boundary(pre) {
+        pre -= 1
+    }
+
+    // Common suffix
+    let suf: u64 = 0
+    while suf < al - pre && suf < bl - pre && a[al - 1 - suf] == b[bl - 1 - suf] {
+        suf += 1
+    }
+    while suf > 0 && (!before.is_char_boundary(al - suf) || !after.is_char_boundary(bl - suf)) {
+        suf -= 1
+    }
+
+    let a_end = al - suf
+    let b_end = bl - suf
+    if pre == a_end && pre == b_end {
+        return out
+    }
+
+    // Recursively split on exact matching lines if the span is big, so multiple
+    // edits in a projection don't merge across protected tokens!
+    let a_mid: view str = before[pre..a_end]
+    let b_mid: view str = after[pre..b_end]
+    diff_span_into(before, pre, a_end, after, pre, b_end, mut out)
+    let _ = a_mid
+    let _ = b_mid
+    out
+}
+
+priv fn diff_span_into(a_str: str, a0: u64, a1: u64, b_str: str, b0: u64, b1: u64, mut out: Vec<Replacement>) {
+    if a0 == a1 && b0 == b1 {
+        return
+    }
+    let a: [u8] = a_str
+    let b: [u8] = b_str
+
+    // Trim prefix
+    let al = a1 - a0
+    let bl = b1 - b0
+    let m = if al < bl { al } else { bl }
+    let pre: u64 = 0
+    while pre < m && a[a0 + pre] == b[b0 + pre] {
+        pre += 1
+    }
+    while pre > 0 && !a_str.is_char_boundary(a0 + pre) {
+        pre -= 1
+    }
+    let sa0 = a0 + pre
+    let sb0 = b0 + pre
+
+    // Trim suffix
+    let ra = a1 - sa0
+    let rb = b1 - sb0
+    let rm = if ra < rb { ra } else { rb }
+    let suf: u64 = 0
+    while suf < rm && a[a1 - 1 - suf] == b[b1 - 1 - suf] {
+        suf += 1
+    }
+    while suf > 0 && (!a_str.is_char_boundary(a1 - suf) || !b_str.is_char_boundary(b1 - suf)) {
+        suf -= 1
+    }
+    let sa1 = a1 - suf
+    let sb1 = b1 - suf
+    if sa0 == sa1 && sb0 == sb1 {
+        return
+    }
+    if sa0 == sa1 || sb0 == sb1 {
+        let val: view str = b_str[sb0..sb1]
+        out.push(Replacement { start: sa0, end: sa1, value: val.to_owned() })
+        return
+    }
+
+    // Find a unique long common line or substring anchor (greedy exact token match:
+    // find any chunk of >= 16 bytes, or any line, shared between a[sa0..sa1] and b[sb0..sb1])
+    let n_a = sa1 - sa0
+    let n_b = sb1 - sb0
+    let best_len: u64 = 0
+    let best_a: u64 = 0
+    let best_b: u64 = 0
+
+    // Fast path: match placeholder tokens `{...0000000000000000}` or lines containing `\n`
+    if n_a <= 65536 && n_b <= 65536 {
+        // Line-based anchor first (O(lines) with Map)
+        let b_lines: Map<str, u64> = Map.new()
+        let b_dup: Set<str> = Set.new()
+        let pos = sb0
+        while pos < sb1 {
+            let nl = pos
+            while nl < sb1 && b[nl] != 10 {
+                nl += 1
+            }
+            let line_v: view str = b_str[pos..nl]
+            if nl - pos >= 1 {
+                let ls = line_v.to_owned()
+                if b_lines.contains(ls) {
+                    b_dup.insert(ls)
+                } else {
+                    b_lines.insert(ls, pos)
+                }
+            }
+            pos = if nl < sb1 { nl + 1 } else { sb1 }
+        }
+        let apos = sa0
+        while apos < sa1 {
+            let anl = apos
+            while anl < sa1 && a[anl] != 10 {
+                anl += 1
+            }
+            let llen = anl - apos
+            if llen >= 1 {
+                let line_v: view str = a_str[apos..anl]
+                let ls = line_v.to_owned()
+                if !b_dup.contains(ls) {
+                    if (b_lines.get_view(ls)) is .Some(bp_view) {
+                        let bp: u64 = bp_view.to_owned()
+                        // Expand match across newlines/bytes
+                        let ml = llen
+                        while apos + ml < sa1 && bp + ml < sb1 && a[apos + ml] == b[bp + ml] {
+                            ml += 1
+                        }
+                        if ml > best_len {
+                            best_len = ml
+                            best_a = apos
+                            best_b = bp
+                        }
+                    }
+                }
+            }
+            apos = if anl < sa1 { anl + 1 } else { sa1 }
+        }
+    }
+
+    // If no unique line anchor found, try matching longest common substring on small spans
+    if best_len == 0 && n_a <= 512 && n_b <= 512 {
+        for i in sa0..sa1 {
+            if !a_str.is_char_boundary(i) {
+                continue
+            }
+            for j in sb0..sb1 {
+                if !b_str.is_char_boundary(j) {
+                    continue
+                }
+                if a[i] != b[j] {
+                    continue
+                }
+                let k: u64 = 0
+                while i + k < sa1 && j + k < sb1 && a[i + k] == b[j + k] {
+                    k += 1
+                }
+                if k > best_len && k >= 2 {
+                    best_len = k
+                    best_a = i
+                    best_b = j
+                }
+            }
+        }
+    }
+
+    // Also handle matching protected-token markers `{...0000000000000000}` directly on big spans!
+    if best_len == 0 {
+        let a_sub: view str = a_str[sa0..sa1]
+        let b_sub: view str = b_str[sb0..sb1]
+        if (try find_bytes(a, sa0, sa1, "0000000000000000")) is .Ok(p) {
+            let p_end = p + 16
+            // walk back to '{'
+            let p_start = p
+            while p_start > sa0 && a[p_start] != 123 && a[p_start] != 10 {
+                p_start -= 1
+            }
+            let needle_v: view str = a_str[p_start..p_end]
+            let needle = needle_v.to_owned()
+            if (try find_str_from(b_str, sb0, sb1, needle)) is .Ok(bp) {
+                best_a = p_start
+                best_b = bp
+                best_len = p_end - p_start
+                if best_a + best_len < sa1 && best_b + best_len < sb1 && a[best_a + best_len] == 125 && b[best_b + best_len] == 125 {
+                    best_len += 1
+                }
+            }
+        }
+        let _ = a_sub
+        let _ = b_sub
+    }
+
+    if best_len > 0 {
+        // Align start/end to char boundaries
+        while best_a > sa0 && (!a_str.is_char_boundary(best_a) || !b_str.is_char_boundary(best_b)) {
+            best_a -= 1
+            best_b -= 1
+            best_len += 1
+        }
+        while best_len > 0 && (!a_str.is_char_boundary(best_a + best_len) || !b_str.is_char_boundary(best_b + best_len)) {
+            best_len -= 1
+        }
+        if best_len > 0 {
+            diff_span_into(a_str, sa0, best_a, b_str, sb0, best_b, mut out)
+            diff_span_into(a_str, best_a + best_len, sa1, b_str, best_b + best_len, sb1, mut out)
+            return
+        }
+    }
+
+    let val: view str = b_str[sb0..sb1]
+    out.push(Replacement { start: sa0, end: sa1, value: val.to_owned() })
+}
+
+pub fn find_bytes(bs: [u8], from: u64, to: u64, needle: str) -> u64 fails { std.NotFound } {
+    let nb: [u8] = needle
+    let nl = nb.len
+    if nl == 0 {
+        return from
+    }
+    if to < from || to - from < nl {
+        fail std.NotFound {}
+    }
+    let last = to - nl
+    let i = from
+    while i <= last {
+        if bs[i] == nb[0] {
+            let ok = true
+            for j in 1..nl {
+                if bs[i + j] != nb[j] {
+                    ok = false
+                    break
+                }
+            }
+            if ok {
+                return i
+            }
+        }
+        i += 1
+    }
+    fail std.NotFound {}
+}
+
+pub fn find_str_from(s: str, from: u64, to: u64, needle: str) -> u64 fails { std.NotFound } {
+    let bs: [u8] = s
+    find_bytes(bs, from, to, needle)?
+}
+
+// ---------- Line & char helpers ----------
+
+pub fn is_ascii_space_or_tab(b: u8) -> bool {
+    b == 32 || b == 9
+}
+
+pub fn is_ascii_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+pub fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+pub fn is_ascii_alnum(b: u8) -> bool {
+    is_ascii_alpha(b) || is_ascii_digit(b)
+}
+
+// JS String.prototype.trim() / /\s/ Unicode whitespace set
+pub fn is_js_whitespace(cp: u32) -> bool {
+    if cp == 0x20 || cp == 0x09 || cp == 0x0A || cp == 0x0B || cp == 0x0C || cp == 0x0D {
+        return true
+    }
+    if cp < 0x80 {
+        return false
+    }
+    cp == 0x00A0
+        || cp == 0x1680
+        || (cp >= 0x2000 && cp <= 0x200A)
+        || cp == 0x2028
+        || cp == 0x2029
+        || cp == 0x202F
+        || cp == 0x205F
+        || cp == 0x3000
+        || cp == 0xFEFF
+}
+
+// Multiple blank lines regex whitespace class:
+// [\t\v\f\r \u00a0\u2000-\u200b\u2028-\u2029\u3000]
+pub fn is_blank_line_ws(cp: u32) -> bool {
+    cp == 0x09 || cp == 0x0B || cp == 0x0C || cp == 0x0D || cp == 0x20
+        || cp == 0x00A0
+        || (cp >= 0x2000 && cp <= 0x200B)
+        || cp == 0x2028
+        || cp == 0x2029
+        || cp == 0x3000
+}
+
+pub fn is_non_nl_ws(cp: u32) -> bool {
+    cp != 0x0A && is_js_whitespace(cp)
+}
+
+// Unicode General_Category=Letter (\p{L}) — covers ASCII, Latin-1/Ext, Greek, Cyrillic,
+// Hebrew, Arabic, Devanagari, Thai, Hangul, Hiragana, Katakana, CJK Unified Ideographs, etc.
+pub fn is_unicode_letter(cp: u32) -> bool {
+    if (cp >= 0x41 && cp <= 0x5A) || (cp >= 0x61 && cp <= 0x7A) {
+        return true
+    }
+    if cp < 0x80 {
+        return false
+    }
+    // Latin-1 letters (excluding × 0xD7 and ÷ 0xF7)
+    if (cp >= 0xC0 && cp <= 0xD6) || (cp >= 0xD8 && cp <= 0xF6) || (cp >= 0xF8 && cp <= 0x024F) {
+        return true
+    }
+    if cp == 0xAA || cp == 0xB5 || cp == 0xBA {
+        return true
+    }
+    // IPA / Spacing modifiers / Greek / Cyrillic / Armenian / Hebrew / Arabic
+    if (cp >= 0x0250 && cp <= 0x02AF)
+        || (cp >= 0x0370 && cp <= 0x0373)
+        || (cp >= 0x0376 && cp <= 0x0377)
+        || (cp >= 0x037B && cp <= 0x037D)
+        || cp == 0x037F
+        || cp == 0x0386
+        || (cp >= 0x0388 && cp <= 0x038A)
+        || cp == 0x038C
+        || (cp >= 0x038E && cp <= 0x03A1)
+        || (cp >= 0x03A3 && cp <= 0x03F5)
+        || (cp >= 0x03F7 && cp <= 0x0481)
+        || (cp >= 0x048A && cp <= 0x052F)
+        || (cp >= 0x0531 && cp <= 0x0556)
+        || (cp >= 0x0560 && cp <= 0x0588)
+        || (cp >= 0x05D0 && cp <= 0x05EA)
+        || (cp >= 0x05EF && cp <= 0x05F2)
+        || (cp >= 0x0620 && cp <= 0x064A)
+        || (cp >= 0x066E && cp <= 0x066F)
+        || (cp >= 0x0671 && cp <= 0x06D3)
+        || cp == 0x06D5
+    {
+        return true
+    }
+    // Common scripts: Devanagari..Tibetan..Georgian..Latin Extended Additional..Greek Extended
+    if (cp >= 0x0904 && cp <= 0x0939)
+        || (cp >= 0x0958 && cp <= 0x0961)
+        || (cp >= 0x0E01 && cp <= 0x0E30)
+        || (cp >= 0x10A0 && cp <= 0x10C5)
+        || (cp >= 0x10D0 && cp <= 0x10FA)
+        || (cp >= 0x1E00 && cp <= 0x1EFF)
+        || (cp >= 0x1F00 && cp <= 0x1FFF)
+    {
+        return true
+    }
+    // Hiragana, Katakana, Bopomofo, Hangul, CJK Unified Ideographs, Fullwidth Latin
+    if (cp >= 0x3041 && cp <= 0x3096)
+        || (cp >= 0x30A1 && cp <= 0x30FA)
+        || (cp >= 0x3105 && cp <= 0x312F)
+        || (cp >= 0x3131 && cp <= 0x318E)
+        || (cp >= 0x3400 && cp <= 0x4DBF)
+        || (cp >= 0x4E00 && cp <= 0x9FFF)
+        || (cp >= 0xAC00 && cp <= 0xD7A3)
+        || (cp >= 0xF900 && cp <= 0xFAFF)
+        || (cp >= 0xFF21 && cp <= 0xFF3A)
+        || (cp >= 0xFF41 && cp <= 0xFF5A)
+        || (cp >= 0x20000 && cp <= 0x2EBEF)
+        || (cp >= 0x30000 && cp <= 0x323AF)
+    {
+        return true
+    }
+    false
+}
+
+// CommonMark punctuation (ASCII punctuation + Unicode P/S subset)
+pub fn is_cm_punctuation(cp: u32) -> bool {
+    if cp < 0x80 {
+        return (cp >= 0x21 && cp <= 0x2F)
+            || (cp >= 0x3A && cp <= 0x40)
+            || (cp >= 0x5B && cp <= 0x60)
+            || (cp >= 0x7B && cp <= 0x7E)
+    }
+    // Latin-1 / General Punctuation / CJK punctuation / Fullwidth punctuation / Arrows/Math/Symbols
+    (cp >= 0xA1 && cp <= 0xA9)
+        || cp == 0xAB
+        || cp == 0xAC
+        || cp == 0xAE
+        || cp == 0xB0
+        || cp == 0xB1
+        || cp == 0xB6
+        || cp == 0xB7
+        || cp == 0xBB
+        || cp == 0xBF
+        || cp == 0xD7
+        || cp == 0xF7
+        || (cp >= 0x2010 && cp <= 0x2027)
+        || (cp >= 0x2030 && cp <= 0x205E)
+        || (cp >= 0x2190 && cp <= 0x2BFF)
+        || (cp >= 0x3001 && cp <= 0x3003)
+        || (cp >= 0x3008 && cp <= 0x3011)
+        || (cp >= 0x3014 && cp <= 0x301F)
+        || cp == 0x3030
+        || cp == 0x30FB
+        || (cp >= 0xFE50 && cp <= 0xFE6B)
+        || (cp >= 0xFF01 && cp <= 0xFF0F)
+        || (cp >= 0xFF1A && cp <= 0xFF20)
+        || (cp >= 0xFF3B && cp <= 0xFF40)
+        || (cp >= 0xFF5B && cp <= 0xFF65)
+}
+
+pub fn is_cm_whitespace(cp: u32) -> bool {
+    cp == 0x20 || cp == 0x09 || cp == 0x0A || cp == 0x0C || cp == 0x0D || is_js_whitespace(cp)
+}
+
+pub fn decode_prev_cp(s: str, pos: u64) -> Option<(u32, u64)> {
+    if pos == 0 {
+        return .None
+    }
+    let start = s.floor_char_boundary(pos - 1)
+    let d = std.text.decode_char(s, start)
+    let cp: u32 = d.c
+    .Some((cp, start))
+}
+
+pub fn decode_next_cp(s: str, pos: u64) -> Option<(u32, u64)> {
+    if pos >= s.len() {
+        return .None
+    }
+    let d = std.text.decode_char(s, pos)
+    let cp: u32 = d.c
+    .Some((cp, pos + d.len))
+}
+
+pub fn trim_js(s: str) -> str {
+    let bs: [u8] = s
+    let n = bs.len
+    let lo: u64 = 0
+    while lo < n {
+        let d = std.text.decode_char(s, lo)
+        if !is_js_whitespace(d.c) {
+            break
+        }
+        lo += d.len
+    }
+    let hi: u64 = n
+    while hi > lo {
+        let prev = s.floor_char_boundary(hi - 1)
+        let d = std.text.decode_char(s, prev)
+        if !is_js_whitespace(d.c) {
+            break
+        }
+        hi = prev
+    }
+    let v: view str = s[lo..hi]
+    v.to_owned()
+}
+
+pub fn trim_end_js(s: str) -> str {
+    let bs: [u8] = s
+    let hi = bs.len
+    while hi > 0 {
+        let prev = s.floor_char_boundary(hi - 1)
+        let d = std.text.decode_char(s, prev)
+        if !is_js_whitespace(d.c) {
+            break
+        }
+        hi = prev
+    }
+    let v: view str = s[0..hi]
+    v.to_owned()
+}
+
+pub fn trim_start_js(s: str) -> str {
+    let bs: [u8] = s
+    let n = bs.len
+    let lo: u64 = 0
+    while lo < n {
+        let d = std.text.decode_char(s, lo)
+        if !is_js_whitespace(d.c) {
+            break
+        }
+        lo += d.len
+    }
+    let v: view str = s[lo..n]
+    v.to_owned()
+}
+
+pub fn line_start_of(bs: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i > 0 && bs[i - 1] != 10 {
+        i -= 1
+    }
+    i
+}
+
+pub fn line_end_of(bs: [u8], pos: u64) -> u64 {
+    let i = pos
+    let n = bs.len
+    while i < n && bs[i] != 10 {
+        i += 1
+    }
+    i
+}
+
+pub fn repeat_str(s: str, count: u64) -> str {
+    if count == 0 {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() * count)
+    for _ in 0..count {
+        out.push_str(s)
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+pub fn is_blank_line_bytes(s: str, start: u64, end: u64) -> bool {
+    let i = start
+    while i < end {
+        let d = std.text.decode_char(s, i)
+        if !is_blank_line_ws(d.c) {
+            return false
+        }
+        i += d.len
+    }
+    true
+}
+
+pub fn is_all_js_ws(s: str, start: u64, end: u64) -> bool {
+    let i = start
+    while i < end {
+        let d = std.text.decode_char(s, i)
+        if !is_js_whitespace(d.c) {
+            return false
+        }
+        i += d.len
+    }
+    true
+}
+
+pub fn count_byte(bs: [u8], start: u64, end: u64, ch: u8) -> u64 {
+    let c: u64 = 0
+    for i in start..end {
+        if bs[i] == ch {
+            c += 1
+        }
+    }
+    c
+}
+
+pub fn is_yaml_match_at_start(text: str) -> Option<u64> {
+    // Matches /^---\n((?:(((?!---)(?:.|\n)*?)\n)?))---(?=\n|$)/
+    let bs: [u8] = text
+    let n = bs.len
+    if n < 7 {
+        return .None
+    }
+    if bs[0] != 45 || bs[1] != 45 || bs[2] != 45 || bs[3] != 10 {
+        return .None
+    }
+    // Check immediate empty yaml: "---\n---"
+    if n >= 7 && bs[4] == 45 && bs[5] == 45 && bs[6] == 45 && (n == 7 || bs[7] == 10) {
+        return .Some(7)
+    }
+    // Search for \n--- followed by \n or EOF, while rejecting any `---` inside body
+    let i: u64 = 4
+    while i < n {
+        if bs[i] == 45 && i + 2 < n && bs[i + 1] == 45 && bs[i + 2] == 45 {
+            if i > 0 && bs[i - 1] == 10 && (i + 3 == n || bs[i + 3] == 10) {
+                return .Some(i + 3)
+            }
+            // The JS regex has `(?!---)` on every char inside body!
+            return .None
+        }
+        i += 1
+    }
+    .None
+}

@@ -1,0 +1,196 @@
+namespace llmos_fmt
+
+// Matches /^([ \t]*)(#+)([ \t]+)([^\n\r]*?)([ \t]+#+)?$/gm
+// Returns Some((lead_ws_end, hash_end, text_start, text_end))
+priv fn match_atx_header_line(bs: [u8], ls: u64, le: u64) -> Option<(u64, u64, u64, u64)> {
+    let p = ls
+    while p < le && (bs[p] == 32 || bs[p] == 9) {
+        p += 1
+    }
+    let hash_start = p
+    while p < le && bs[p] == 35 {
+        p += 1
+    }
+    if p == hash_start {
+        return .None
+    }
+    let hash_end = p
+    while p < le && (bs[p] == 32 || bs[p] == 9) {
+        p += 1
+    }
+    if p == hash_end {
+        return .None
+    }
+    let text_start = p
+    // Check for trailing \r
+    let line_end = le
+    if line_end > text_start && bs[line_end - 1] == 13 {
+        return .None
+    }
+    // Check optional closing `([ \t]+#+)?$`
+    let text_end = line_end
+    let q = line_end
+    while q > text_start && bs[q - 1] == 35 {
+        q -= 1
+    }
+    if q < line_end {
+        let r = q
+        while r > text_start && (bs[r - 1] == 32 || bs[r - 1] == 9) {
+            r -= 1
+        }
+        if r < q {
+            text_end = r
+        }
+    }
+    .Some((hash_start, hash_end, text_start, text_end))
+}
+
+// ---------- Rule 5: header-increment ----------
+
+pub fn apply_header_increment(text: str, doc: ParsedDoc, start_at_h2: bool) -> str {
+    let mask = IG_CUSTOM_IGNORE | IG_CODE | IG_MATH | IG_YAML | IG_LINK | IG_WIKI_LINK | IG_TAG
+    let proj = doc.projection_for(text, mask)
+    let ptxt = proj.text
+    let bs: [u8] = ptxt
+    let n = bs.len
+    let reps: Vec<Replacement> = []
+
+    let last_level: u64 = 0
+    let min_level: u64 = if start_at_h2 { 2 } else { 1 }
+    let start_nums: Vec<u64> = []
+    let levels: Vec<u64> = [0, 0, 0, 0, 0, 0]
+    let highest: u64 = 6
+
+    let ls: u64 = 0
+    while ls <= n {
+        let le = line_end_of(bs, ls)
+        if (match_atx_header_line(bs, ls, le)) is .Some((h_s, h_e, _, _)) {
+            if (proj.edit_range_to_source(h_s, h_e)) is .Some(src_range) {
+                let level = h_e - h_s
+                if level > highest {
+                    level = highest
+                }
+                if level < last_level {
+                    let remove_to = levels.len()
+                    while !start_nums.is_empty() && level <= start_nums[start_nums.len() - 1] {
+                        let last = start_nums.len() - 1
+                        remove_to = start_nums[last]
+                        start_nums.truncate(last)
+                    }
+                    if start_nums.is_empty() {
+                        remove_to = 0
+                    } else if remove_to > 0 {
+                        remove_to -= 1
+                    }
+                    let idx = levels.len()
+                    while idx > remove_to {
+                        idx -= 1
+                        levels[idx] = 0
+                    }
+                }
+                if levels[level - 1] == 0 {
+                    let new_lv = start_nums.len() + min_level
+                    if new_lv > highest {
+                        new_lv = highest
+                    }
+                    let i = last_level
+                    while i < level - 1 {
+                        levels[i] = new_lv - 1
+                        i += 1
+                    }
+                    start_nums.push(level)
+                    levels[level - 1] = new_lv
+                }
+                last_level = level
+                reps.push(Replacement {
+                    start: src_range.start,
+                    end: src_range.end,
+                    value: repeat_str("#", levels[level - 1]),
+                })
+            }
+        }
+        if le == n { break }
+        ls = le + 1
+    }
+
+    apply_replacements(text, reps)
+}
+
+// ---------- Rule 6: remove-trailing-punctuation-in-heading ----------
+
+// Matches /&[^\s]+;$/mi
+priv fn ends_with_html_entity(s: str) -> bool {
+    let bs: [u8] = s
+    if bs.len < 3 || bs[bs.len - 1] != 59 {
+        return false
+    }
+    let i = bs.len - 1
+    while i > 0 {
+        i -= 1
+        if bs[i] == 38 {
+            return i + 1 < bs.len - 1
+        }
+        let d_start = s.floor_char_boundary(i)
+        let d = std.text.decode_char(s, d_start)
+        if is_js_whitespace(d.c) {
+            return false
+        }
+        i = d_start
+    }
+    false
+}
+
+priv fn str_contains_cp(s: str, target_cp: u32) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let d = std.text.decode_char(s, i)
+        if d.c == target_cp {
+            return true
+        }
+        i += d.len
+    }
+    false
+}
+
+pub fn apply_remove_trailing_punctuation_in_heading(text: str, doc: ParsedDoc, punct: str) -> str {
+    let mask = IG_CUSTOM_IGNORE | IG_CODE | IG_MATH | IG_YAML
+    let proj = doc.projection_for(text, mask)
+    let ptxt = proj.text
+    let bs: [u8] = ptxt
+    let n = bs.len
+    let reps: Vec<Replacement> = []
+
+    let ls: u64 = 0
+    while ls <= n {
+        let le = line_end_of(bs, ls)
+        if (match_atx_header_line(bs, ls, le)) is .Some((_, _, ts, te)) {
+            if te > ts {
+                let hv: view str = ptxt[ts..te]
+                let htext = hv.to_owned()
+                if !ends_with_html_entity(htext) {
+                    let trimmed = trim_end_js(htext)
+                    let trim_end = ts + trimmed.len()
+                    let cut = trim_end
+                    while cut > ts {
+                        if (decode_prev_cp(ptxt, cut)) is .Some((cp, prev_idx)) {
+                            if str_contains_cp(punct, cp) {
+                                cut = prev_idx
+                                continue
+                            }
+                        }
+                        break
+                    }
+                    if cut != trim_end {
+                        if (proj.edit_range_to_source(cut, trim_end)) is .Some(sr) {
+                            reps.push(Replacement { start: sr.start, end: sr.end, value: "" })
+                        }
+                    }
+                }
+            }
+        }
+        if le == n { break }
+        ls = le + 1
+    }
+
+    apply_replacements(text, reps)
+}

@@ -1,0 +1,2249 @@
+namespace llmos_fmt
+
+@derive(Copy, std.Eq)
+pub struct ListItemTextPos {
+    pub start: u64,
+    pub end: u64,
+    pub is_empty: bool,
+}
+
+@derive(Copy, std.Eq)
+pub struct HeaderTextPos {
+    pub start: u64,
+    pub end: u64,
+}
+
+// Ignore-type mask bits (matching IgnoreTypes used by the 26 enabled rules)
+pub const IG_CUSTOM_IGNORE: u64 = 1
+pub const IG_OBS_COMMENT: u64 = 2
+pub const IG_TEMPLATER: u64 = 4
+pub const IG_YAML: u64 = 8
+pub const IG_TABLE: u64 = 16
+pub const IG_CODE: u64 = 32
+pub const IG_INLINE_CODE: u64 = 64
+pub const IG_MATH: u64 = 128
+pub const IG_INLINE_MATH: u64 = 256
+pub const IG_HTML: u64 = 512
+pub const IG_HEADING: u64 = 1024
+pub const IG_BLOCKQUOTE: u64 = 2048
+pub const IG_LIST: u64 = 4096
+pub const IG_THEMATIC_BREAK: u64 = 8192
+pub const IG_IMAGE: u64 = 16384
+pub const IG_LINK: u64 = 32768
+pub const IG_WIKI_LINK: u64 = 65536
+pub const IG_TAG: u64 = 131072
+
+pub struct ParsedDoc {
+    pub custom_ignore: Vec<TextRange>,
+    pub obs_comment: Vec<TextRange>,
+    pub templater: Vec<TextRange>,
+    pub yaml: Vec<TextRange>,
+    pub tables: Vec<TextRange>,
+    pub code: Vec<TextRange>,
+    pub inline_code: Vec<TextRange>,
+    pub math: Vec<TextRange>,
+    pub inline_math: Vec<TextRange>,
+    pub html: Vec<TextRange>,
+    pub headings: Vec<TextRange>,
+    pub blockquotes: Vec<TextRange>,
+    pub lists: Vec<TextRange>,
+    pub list_items: Vec<TextRange>,
+    pub list_item_texts: Vec<ListItemTextPos>,
+    pub header_texts: Vec<HeaderTextPos>,
+    pub thematic_breaks: Vec<TextRange>,
+    pub images: Vec<TextRange>,
+    pub links: Vec<TextRange>,
+    pub wiki_links: Vec<TextRange>,
+    pub tags: Vec<TextRange>,
+    pub emphasis: Vec<TextRange>,
+    pub strong: Vec<TextRange>,
+}
+
+priv fn push_candidates(mut out: Vec<ProjectionReplacement>, ranges: Vec<TextRange>, rank: u64, token: str) {
+    for r in ranges {
+        out.push(ProjectionReplacement { start: r.start, end: r.end, rank, token: token.clone() })
+    }
+}
+
+priv fn push_all_ranges(mut out: Vec<TextRange>, ranges: Vec<TextRange>) {
+    for r in ranges {
+        out.push(r)
+    }
+}
+
+pub fn ParsedDoc.protected_for(doc: ParsedDoc, mask: u64) -> ProtectedRanges {
+    let all: Vec<TextRange> = []
+    if (mask & IG_CUSTOM_IGNORE) != 0 { push_all_ranges(mut all, doc.custom_ignore) }
+    if (mask & IG_OBS_COMMENT) != 0 { push_all_ranges(mut all, doc.obs_comment) }
+    if (mask & IG_TEMPLATER) != 0 { push_all_ranges(mut all, doc.templater) }
+    if (mask & IG_YAML) != 0 { push_all_ranges(mut all, doc.yaml) }
+    if (mask & IG_TABLE) != 0 { push_all_ranges(mut all, doc.tables) }
+    if (mask & IG_CODE) != 0 { push_all_ranges(mut all, doc.code) }
+    if (mask & IG_INLINE_CODE) != 0 { push_all_ranges(mut all, doc.inline_code) }
+    if (mask & IG_MATH) != 0 { push_all_ranges(mut all, doc.math) }
+    if (mask & IG_INLINE_MATH) != 0 { push_all_ranges(mut all, doc.inline_math) }
+    if (mask & IG_HTML) != 0 { push_all_ranges(mut all, doc.html) }
+    if (mask & IG_HEADING) != 0 { push_all_ranges(mut all, doc.headings) }
+    if (mask & IG_BLOCKQUOTE) != 0 { push_all_ranges(mut all, doc.blockquotes) }
+    if (mask & IG_LIST) != 0 { push_all_ranges(mut all, doc.lists) }
+    if (mask & IG_THEMATIC_BREAK) != 0 { push_all_ranges(mut all, doc.thematic_breaks) }
+    if (mask & IG_IMAGE) != 0 { push_all_ranges(mut all, doc.images) }
+    if (mask & IG_LINK) != 0 { push_all_ranges(mut all, doc.links) }
+    if (mask & IG_WIKI_LINK) != 0 { push_all_ranges(mut all, doc.wiki_links) }
+    if (mask & IG_TAG) != 0 { push_all_ranges(mut all, doc.tags) }
+    merge_ranges(all)
+}
+
+pub fn ParsedDoc.projection_for(doc: ParsedDoc, text: str, mask: u64) -> Projection {
+    let cands: Vec<ProjectionReplacement> = []
+    if (mask & IG_CUSTOM_IGNORE) != 0 { push_candidates(mut cands, doc.custom_ignore, 0, "{CUSTOM_IGNORE_PLACEHOLDER0000000000000000}") }
+    if (mask & IG_OBS_COMMENT) != 0 { push_candidates(mut cands, doc.obs_comment, 1, "{OBSIDIAN_COMMENT_PLACEHOLDER0000000000000000}") }
+    if (mask & IG_TEMPLATER) != 0 { push_candidates(mut cands, doc.templater, 2, "{TEMPLATER_PLACEHOLDER0000000000000000}") }
+    if (mask & IG_YAML) != 0 { push_candidates(mut cands, doc.yaml, 3, "---\n---") }
+    if (mask & IG_TABLE) != 0 { push_candidates(mut cands, doc.tables, 5, "{TABLE_PLACEHOLDER0000000000000000}") }
+    if (mask & IG_CODE) != 0 { push_candidates(mut cands, doc.code, 6, "{CODE_BLOCK_PLACEHOLDER0000000000000000}") }
+    if (mask & IG_INLINE_CODE) != 0 { push_candidates(mut cands, doc.inline_code, 7, "{INLINE_CODE_BLOCK_PLACEHOLDER0000000000000000}") }
+    if (mask & IG_MATH) != 0 { push_candidates(mut cands, doc.math, 8, "{MATH_PLACEHOLDER0000000000000000}") }
+    if (mask & IG_INLINE_MATH) != 0 { push_candidates(mut cands, doc.inline_math, 9, "{INLINE_MATH_PLACEHOLDER0000000000000000}") }
+    if (mask & IG_HTML) != 0 { push_candidates(mut cands, doc.html, 10, "{HTML_PLACEHOLDER0000000000000000}") }
+    if (mask & IG_HEADING) != 0 { push_candidates(mut cands, doc.headings, 11, "{HEADING_PLACEHOLDER0000000000000000}") }
+    if (mask & IG_BLOCKQUOTE) != 0 { push_candidates(mut cands, doc.blockquotes, 12, "{BLOCKQUOTE_PLACEHOLDER0000000000000000}") }
+    if (mask & IG_LIST) != 0 { push_candidates(mut cands, doc.lists, 13, "{LIST_PLACEHOLDER0000000000000000}") }
+    if (mask & IG_THEMATIC_BREAK) != 0 { push_candidates(mut cands, doc.thematic_breaks, 14, "{HORIZONTAL_RULE_PLACEHOLDER0000000000000000}") }
+    if (mask & IG_IMAGE) != 0 { push_candidates(mut cands, doc.images, 17, "{IMAGE_PLACEHOLDER0000000000000000}") }
+    if (mask & IG_LINK) != 0 { push_candidates(mut cands, doc.links, 18, "{REGULAR_LINK_PLACEHOLDER0000000000000000}") }
+    if (mask & IG_WIKI_LINK) != 0 { push_candidates(mut cands, doc.wiki_links, 19, "{WIKI_LINK_PLACEHOLDER0000000000000000}") }
+    if (mask & IG_TAG) != 0 { push_candidates(mut cands, doc.tags, 20, "#tag-placeholder0000000000000000") }
+    build_projection(text, mut cands)
+}
+
+// ---------- Regex-equivalent range finders ----------
+
+// Matches (?:<!-{2,}|%%) *linter-(disable|enable) *(?:-{2,}>|%%)
+priv fn find_linter_comments(text: str, is_start: bool) -> Vec<TextRange> {
+    let out: Vec<TextRange> = []
+    let bs: [u8] = text
+    let n = bs.len
+    let word = if is_start { "linter-disable" } else { "linter-enable" }
+    let wb: [u8] = word
+    let wl = wb.len
+    let i: u64 = 0
+    while i < n {
+        let open_end: u64 = 0
+        let matched_open = false
+        if i + 4 <= n && bs[i] == 60 && bs[i + 1] == 33 && bs[i + 2] == 45 && bs[i + 3] == 45 {
+            let p = i + 4
+            while p < n && bs[p] == 45 {
+                p += 1
+            }
+            open_end = p
+            matched_open = true
+        } else if i + 2 <= n && bs[i] == 37 && bs[i + 1] == 37 {
+            open_end = i + 2
+            matched_open = true
+        }
+        if !matched_open {
+            i += 1
+            continue
+        }
+        let p = open_end
+        while p < n && bs[p] == 32 {
+            p += 1
+        }
+        if p + wl > n {
+            i += 1
+            continue
+        }
+        let ok = true
+        for j in 0..wl {
+            if bs[p + j] != wb[j] {
+                ok = false
+                break
+            }
+        }
+        if !ok {
+            i += 1
+            continue
+        }
+        p += wl
+        while p < n && bs[p] == 32 {
+            p += 1
+        }
+        let close_end: u64 = 0
+        let matched_close = false
+        if p + 3 <= n && bs[p] == 45 && bs[p + 1] == 45 {
+            let q = p + 2
+            while q < n && bs[q] == 45 {
+                q += 1
+            }
+            if q < n && bs[q] == 62 {
+                close_end = q + 1
+                matched_close = true
+            }
+        } else if p + 2 <= n && bs[p] == 37 && bs[p + 1] == 37 {
+            close_end = p + 2
+            matched_close = true
+        }
+        if matched_close {
+            out.push(TextRange { start: i, end: close_end })
+            i = close_end
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+pub fn find_custom_ignore_sections(text: str) -> Vec<TextRange> {
+    let starts = find_linter_comments(text, true)
+    if starts.is_empty() {
+        return []
+    }
+    let ends = find_linter_comments(text, false)
+    let out: Vec<TextRange> = []
+    let ei: u64 = 0
+    for s in starts {
+        let found = false
+        let end_pos = if text.len() > 0 { text.len() - 1 } else { 0 }
+        while ei < ends.len() && !found {
+            if ends[ei].start <= s.start {
+                ei += 1
+            } else {
+                found = true
+                end_pos = ends[ei].end
+                ei += 1
+            }
+        }
+        out.push(TextRange { start: s.start, end: end_pos })
+    }
+    out
+}
+
+// /^%%\n[^%]*\n%%/gm
+priv fn find_obsidian_multiline_comments(text: str) -> Vec<TextRange> {
+    let out: Vec<TextRange> = []
+    let bs: [u8] = text
+    let n = bs.len
+    let i: u64 = 0
+    while i + 3 <= n {
+        if (i == 0 || bs[i - 1] == 10) && bs[i] == 37 && bs[i + 1] == 37 && bs[i + 2] == 10 {
+            let p = i + 3
+            while p < n && bs[p] != 37 {
+                p += 1
+            }
+            if p > i + 3 && bs[p - 1] == 10 && p + 1 < n && bs[p] == 37 && bs[p + 1] == 37 {
+                out.push(TextRange { start: i, end: p + 2 })
+                i = p + 2
+                continue
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+// /<%[^]*?%>/g
+priv fn find_templater_commands(text: str) -> Vec<TextRange> {
+    let out: Vec<TextRange> = []
+    let bs: [u8] = text
+    let n = bs.len
+    let i: u64 = 0
+    while i + 1 < n {
+        if bs[i] == 60 && bs[i + 1] == 37 {
+            let p = i + 2
+            while p + 1 < n && !(bs[p] == 37 && bs[p + 1] == 62) {
+                p += 1
+            }
+            if p + 1 < n {
+                out.push(TextRange { start: i, end: p + 2 })
+                i = p + 2
+                continue
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+// /(!?)\[{2}([^\][\n|]+)(\|([^\][\n|]+))?(\|([^\][\n|]+))?\]{2}/g
+pub fn find_wiki_links(text: str) -> Vec<TextRange> {
+    let out: Vec<TextRange> = []
+    let bs: [u8] = text
+    let n = bs.len
+    let i: u64 = 0
+    while i + 4 < n {
+        let start = i
+        let p = i
+        if bs[p] == 33 && p + 2 < n && bs[p + 1] == 91 && bs[p + 2] == 91 {
+            p += 3
+        } else if bs[p] == 91 && bs[p + 1] == 91 {
+            p += 2
+        } else {
+            i += 1
+            continue
+        }
+        // parse up to 3 segments separated by '|', each >= 1 char, no '[', ']', '\n', '|'
+        let segs: u64 = 0
+        let ok = true
+        loop {
+            let seg_start = p
+            while p < n && bs[p] != 91 && bs[p] != 93 && bs[p] != 10 && bs[p] != 124 {
+                p += 1
+            }
+            if p == seg_start {
+                ok = false
+                break
+            }
+            segs += 1
+            if p < n && bs[p] == 124 && segs < 3 {
+                p += 1
+                continue
+            }
+            break
+        }
+        if ok && p + 1 < n && bs[p] == 93 && bs[p + 1] == 93 {
+            out.push(TextRange { start, end: p + 2 })
+            i = p + 2
+        } else {
+            i = start + 1
+        }
+    }
+    out
+}
+
+priv fn is_tag_body_cp(cp: u32) -> bool {
+    is_unicode_letter(cp)
+        || (cp >= 0x30 && cp <= 0x39)
+        || cp == 0x2D // -
+        || cp == 0x5F // _
+        || cp == 0x2F // /
+        || (cp >= 0x1F300 && cp <= 0x1FAFF)
+        || (cp >= 0x2600 && cp <= 0x27BF)
+}
+
+priv fn is_tag_non_digit_cp(cp: u32) -> bool {
+    (cp < 0x30 || cp > 0x39) && is_tag_body_cp(cp)
+}
+
+// /(\s|^)(#(?=\d*[\p{L}\-_/\p{Emoji_Presentation}])[\p{L}\-_\d/\p{Emoji_Presentation}]+)/gu
+priv fn find_tags(text: str) -> Vec<TextRange> {
+    let out: Vec<TextRange> = []
+    let bs: [u8] = text
+    let n = bs.len
+    let i: u64 = 0
+    while i < n {
+        if bs[i] == 35 {
+            let valid_before = if i == 0 {
+                true
+            } else if (decode_prev_cp(text, i)) is .Some((prev_cp, _)) {
+                is_js_whitespace(prev_cp)
+            } else {
+                true
+            }
+            if valid_before && i + 1 < n {
+                let p = i + 1
+                let has_non_digit = false
+                while p < n {
+                    let d = std.text.decode_char(text, p)
+                    let cp = d.c
+                    if !is_tag_body_cp(cp) {
+                        break
+                    }
+                    if is_tag_non_digit_cp(cp) {
+                        has_non_digit = true
+                    }
+                    p += d.len
+                }
+                if p > i + 1 && has_non_digit {
+                    out.push(TextRange { start: i, end: p })
+                    i = p
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+// ---------- Table finder (exact port of getAllTablesInText) ----------
+
+priv fn match_table_sep_cell(bs: [u8], pos: u64, end: u64) -> Option<u64> {
+    // Matches ` *:?-{1,}:? *`
+    let p = pos
+    while p < end && bs[p] == 32 {
+        p += 1
+    }
+    if p < end && bs[p] == 58 {
+        p += 1
+    }
+    let dashes = p
+    while p < end && bs[p] == 45 {
+        p += 1
+    }
+    if p == dashes {
+        return .None
+    }
+    if p < end && bs[p] == 58 {
+        p += 1
+    }
+    while p < end && bs[p] == 32 {
+        p += 1
+    }
+    .Some(p)
+}
+
+priv fn match_table_separator_on_line(bs: [u8], ls: u64, le: u64) -> Option<u64> {
+    // Exact equivalent of /(\|? *:?-{1,}:? *\|?)(\| *:?-{1,}:? *\|?)*( |\t)*$/
+    // Parse leading optional '|', one or more cells separated by '|', optional trailing '|', trailing spaces/tabs.
+    let p = ls
+    while p < le {
+        let q = p
+        if q < le && bs[q] == 124 {
+            q += 1
+        }
+        if (match_table_sep_cell(bs, q, le)) is .Some(after_first) {
+            q = after_first
+            loop {
+                if q < le && bs[q] == 124 {
+                    if (match_table_sep_cell(bs, q + 1, le)) is .Some(after_next) {
+                        q = after_next
+                        continue
+                    }
+                    // Trailing pipe
+                    q += 1
+                }
+                break
+            }
+            let tail = q
+            while tail < le && (bs[tail] == 32 || bs[tail] == 9) {
+                tail += 1
+            }
+            if tail == le {
+                return .Some(p)
+            }
+        }
+        p += 1
+    }
+    .None
+}
+
+priv fn table_starting_pipe_len(bs: [u8], ls: u64, le: u64) -> Option<u64> {
+    // /^(((?:>[ \t]*)+)|([ ]{0,3}))\|/
+    let p = ls
+    if p < le && bs[p] == 62 {
+        while p < le && bs[p] == 62 {
+            p += 1
+            while p < le && (bs[p] == 32 || bs[p] == 9) {
+                p += 1
+            }
+        }
+        if p < le && bs[p] == 124 {
+            return .Some(p + 1 - ls)
+        }
+        return .None
+    }
+    let sp: u64 = 0
+    while p < le && bs[p] == 32 && sp < 3 {
+        p += 1
+        sp += 1
+    }
+    if p < le && bs[p] == 124 {
+        return .Some(p + 1 - ls)
+    }
+    .None
+}
+
+priv fn count_table_delimiters(bs: [u8], start: u64, end: u64) -> u64 {
+    let prev_esc = false
+    let esc_run: u64 = 0
+    let count: u64 = 0
+    for i in start..end {
+        if bs[i] == 92 {
+            esc_run += 1
+            prev_esc = (esc_run % 2) == 1
+        } else {
+            esc_run = 0
+            if bs[i] == 124 && !prev_esc {
+                count += 1
+            }
+            prev_esc = false
+        }
+    }
+    count
+}
+
+priv fn has_byte(bs: [u8], start: u64, end: u64, ch: u8) -> bool {
+    for i in start..end {
+        if bs[i] == ch {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_double_pipe(bs: [u8], start: u64, end: u64) -> bool {
+    if end < start + 2 {
+        return false
+    }
+    for i in start..(end - 1) {
+        if bs[i] == 124 && bs[i + 1] == 124 {
+            return true
+        }
+    }
+    false
+}
+
+pub fn find_tables(text: str) -> Vec<TextRange> {
+    let bs: [u8] = text
+    let n = bs.len
+    let positions: Vec<TextRange> = []
+    let ls: u64 = 0
+    while ls <= n {
+        let le = line_end_of(bs, ls)
+        if ls > 0 {
+            if (match_table_separator_on_line(bs, ls, le)) is .Some(sep_start) {
+                // Invalid separator checks
+                let invalid = is_all_js_ws(text, ls, le) || has_double_pipe(bs, sep_start, le)
+                if !invalid {
+                    // non-separator content before sep_start must match only whitespace or '>'
+                    let k = ls
+                    while k < sep_start {
+                        let d = std.text.decode_char(text, k)
+                        let cp = d.c
+                        if cp != 62 && !is_js_whitespace(cp) {
+                            invalid = true
+                            break
+                        }
+                        k += d.len
+                    }
+                }
+                if !invalid {
+                    let prev_ls = line_start_of(bs, ls - 1)
+                    let prev_le = ls - 1
+                    let sep_has_pipe = has_byte(bs, sep_start, le, 124)
+                    let hdr_has_pipe = has_byte(bs, prev_ls, prev_le, 124)
+                    if sep_has_pipe || hdr_has_pipe {
+                        let start = prev_ls
+                        let f_s = prev_ls
+                        let f_e = prev_le
+                        if (table_starting_pipe_len(bs, prev_ls, prev_le)) is .Some(ml) {
+                            start += ml - 1
+                            f_s += ml
+                        }
+                        let d_s = sep_start
+                        let d_e = le
+                        if (table_starting_pipe_len(bs, sep_start, le)) is .Some(dml) {
+                            d_s += dml
+                        }
+                        if f_e > f_s && bs[f_e - 1] == 124 {
+                            f_e -= 1
+                        }
+                        if d_e > d_s && bs[d_e - 1] == 124 {
+                            d_e -= 1
+                        }
+                        if count_table_delimiters(bs, f_s, f_e) == count_table_delimiters(bs, d_s, d_e) {
+                            let skip_two = false
+                            if prev_ls != 0 {
+                                let two_ls = line_start_of(bs, prev_ls - 1)
+                                let two_le = prev_ls - 1
+                                if two_le > two_ls && (bs[two_ls] == 124 || bs[two_le - 1] == 124) {
+                                    skip_two = true
+                                }
+                            }
+                            if !skip_two {
+                                let end = le
+                                if end >= (if n > 0 { n - 1 } else { 0 }) {
+                                    positions.push(TextRange { start, end: n })
+                                } else {
+                                    let row_s = end + 1
+                                    while row_s < n {
+                                        let row_e = line_end_of(bs, row_s)
+                                        if !has_byte(bs, row_s, row_e, 124) {
+                                            break
+                                        }
+                                        end = row_e
+                                        row_s = if row_e < n { row_e + 1 } else { n }
+                                    }
+                                    // Match upstream: wait — row_e may have added +1 past last line when row_e == n
+                                    if end > n {
+                                        end = n
+                                    }
+                                    positions.push(TextRange { start, end })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if le == n {
+            break
+        }
+        ls = le + 1
+    }
+    positions
+}
+
+// ---------- CommonMark-ish block scanner ----------
+
+priv struct OpenContainer {
+    pub kind: u8, // 1 = blockquote, 2 = list, 3 = list_item
+    pub start: u64,
+    pub marker_col: u64, // for list_item: required continuation indent in columns
+    pub list_kind: u8, // 0 = ul, 1 = ol
+    pub bullet: u8, // '-', '*', '+', '.', ')'
+    pub item_content_start: u64,
+    pub item_has_content: bool,
+    pub last_non_blank_end: u64,
+    pub list_start_idx: u64, // index into lists vec or list_items vec
+    pub parent_bq_depth: u64,
+}
+
+priv struct LinePrefix {
+    pub pos: u64,
+    pub col: u64,
+    pub bq_count: u64,
+}
+
+priv fn count_leading_spaces_col(bs: [u8], pos: u64, end: u64, start_col: u64) -> (u64, u64) {
+    let p = pos
+    let col = start_col
+    while p < end {
+        if bs[p] == 32 {
+            p += 1
+            col += 1
+        } else if bs[p] == 9 {
+            p += 1
+            col += 4 - (col % 4)
+        } else {
+            break
+        }
+    }
+    (p, col)
+}
+
+priv fn skip_up_to_spaces(bs: [u8], pos: u64, end: u64, start_col: u64, max_cols: u64) -> (u64, u64) {
+    let p = pos
+    let col = start_col
+    while p < end && col - start_col < max_cols {
+        if bs[p] == 32 {
+            p += 1
+            col += 1
+        } else if bs[p] == 9 {
+            let next_tab = col + (4 - (col % 4))
+            if next_tab - start_col <= max_cols {
+                p += 1
+                col = next_tab
+            } else {
+                break
+            }
+        } else {
+            break
+        }
+    }
+    (p, col)
+}
+
+priv fn is_thematic_break(bs: [u8], p: u64, end: u64) -> bool {
+    if p >= end {
+        return false
+    }
+    let ch = bs[p]
+    if ch != 45 && ch != 42 && ch != 95 {
+        return false
+    }
+    let count: u64 = 0
+    let i = p
+    while i < end {
+        if bs[i] == ch {
+            count += 1
+        } else if bs[i] != 32 && bs[i] != 9 {
+            return false
+        }
+        i += 1
+    }
+    count >= 3
+}
+
+// Returns Some((marker_len, is_ordered, delim_byte, content_start, content_col, is_empty))
+priv fn parse_list_marker(bs: [u8], p: u64, end: u64, start_col: u64) -> Option<(u64, bool, u8, u64, u64, bool)> {
+    if p >= end {
+        return .None
+    }
+    let ch = bs[p]
+    if ch == 45 || ch == 42 || ch == 43 {
+        let after = p + 1
+        if after == end || bs[after] == 32 || bs[after] == 9 {
+            let marker_end_col = start_col + 1
+            let (ws_end, ws_col) = count_leading_spaces_col(bs, after, end, marker_end_col)
+            if ws_end == end {
+                return .Some((1, false, ch, after, marker_end_col + 1, true))
+            }
+            let diff = ws_col - marker_end_col
+            if diff <= 4 {
+                return .Some((1, false, ch, ws_end, ws_col, false))
+            }
+            // Indented code inside list item: 1 column after marker
+            let (c_pos, c_col) = skip_up_to_spaces(bs, after, end, marker_end_col, 1)
+            return .Some((1, false, ch, c_pos, c_col, false))
+        }
+        return .None
+    }
+    if is_ascii_digit(ch) {
+        let q = p
+        while q < end && is_ascii_digit(bs[q]) && (q - p) < 9 {
+            q += 1
+        }
+        if q < end && (bs[q] == 46 || bs[q] == 41) {
+            let delim = bs[q]
+            let after = q + 1
+            if after == end || bs[after] == 32 || bs[after] == 9 {
+                let mlen = after - p
+                let marker_end_col = start_col + mlen
+                let (ws_end, ws_col) = count_leading_spaces_col(bs, after, end, marker_end_col)
+                if ws_end == end {
+                    return .Some((mlen, true, delim, after, marker_end_col + 1, true))
+                }
+                let diff = ws_col - marker_end_col
+                if diff <= 4 {
+                    return .Some((mlen, true, delim, ws_end, ws_col, false))
+                }
+                let (c_pos, c_col) = skip_up_to_spaces(bs, after, end, marker_end_col, 1)
+                return .Some((mlen, true, delim, c_pos, c_col, false))
+            }
+        }
+    }
+    .None
+}
+
+// Check ATX heading: returns Some((level, content_start, content_end))
+priv fn parse_atx_heading(bs: [u8], p: u64, end: u64) -> Option<(u64, u64, u64)> {
+    let q = p
+    while q < end && bs[q] == 35 {
+        q += 1
+    }
+    let level = q - p
+    if level == 0 || level > 6 {
+        return .None
+    }
+    if q < end && bs[q] != 32 && bs[q] != 9 {
+        return .None
+    }
+    let cs = q
+    while cs < end && (bs[cs] == 32 || bs[cs] == 9) {
+        cs += 1
+    }
+    let ce = end
+    while ce > cs && (bs[ce - 1] == 32 || bs[ce - 1] == 9) {
+        ce -= 1
+    }
+    // optional closing '#' sequence preceded by space/tab (or empty)
+    let tmp = ce
+    while tmp > cs && bs[tmp - 1] == 35 {
+        tmp -= 1
+    }
+    if tmp < ce {
+        if tmp == cs || bs[tmp - 1] == 32 || bs[tmp - 1] == 9 {
+            let trimmed = tmp
+            while trimmed > cs && (bs[trimmed - 1] == 32 || bs[trimmed - 1] == 9) {
+                trimmed -= 1
+            }
+            ce = trimmed
+        }
+    }
+    .Some((level, cs, ce))
+}
+
+priv fn starts_with_ci(bs: [u8], p: u64, end: u64, needle: str) -> bool {
+    let nb: [u8] = needle
+    if p + nb.len > end {
+        return false
+    }
+    for i in 0..nb.len {
+        let a = bs[p + i]
+        let b = nb[i]
+        let al = if a >= 65 && a <= 90 { a + 32 } else { a }
+        let bl = if b >= 65 && b <= 90 { b + 32 } else { b }
+        if al != bl {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_html_type1_tag(bs: [u8], p: u64, end: u64) -> bool {
+    if p + 2 >= end || bs[p] != 60 {
+        return false
+    }
+    let s = p + 1
+    let tags = ["pre", "script", "style", "textarea"]
+    for t in tags {
+        if starts_with_ci(bs, s, end, t) {
+            let q = s + t.len()
+            if q == end || bs[q] == 32 || bs[q] == 9 || bs[q] == 62 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn is_html_type1_close(bs: [u8], ls: u64, le: u64) -> bool {
+    let tags = ["</pre>", "</script>", "</style>", "</textarea>"]
+    let p = ls
+    while p < le {
+        if bs[p] == 60 && p + 1 < le && bs[p + 1] == 47 {
+            for t in tags {
+                if starts_with_ci(bs, p, le, t) {
+                    return true
+                }
+            }
+        }
+        p += 1
+    }
+    false
+}
+
+priv fn is_html_type6_tag(bs: [u8], p: u64, end: u64) -> bool {
+    if p + 1 >= end || bs[p] != 60 {
+        return false
+    }
+    let s = p + 1
+    if bs[s] == 47 {
+        s += 1
+    }
+    let tag_start = s
+    while s < end && (is_ascii_alnum(bs[s]) || bs[s] == 45) {
+        s += 1
+    }
+    if s == tag_start {
+        return false
+    }
+    if s < end && bs[s] != 32 && bs[s] != 9 && bs[s] != 62 && !(bs[s] == 47 && s + 1 < end && bs[s + 1] == 62) {
+        return false
+    }
+    let len = s - tag_start
+    if len > 12 {
+        return false
+    }
+    let names = [
+        "address", "article", "aside", "base", "basefont", "blockquote", "body",
+        "caption", "center", "col", "colgroup", "dd", "details", "dialog", "dir",
+        "div", "dl", "dt", "fieldset", "figcaption", "figure", "footer", "form",
+        "frame", "frameset", "h1", "h2", "h3", "h4", "h5", "h6", "head", "header",
+        "hr", "html", "iframe", "legend", "li", "link", "main", "menu", "menuitem",
+        "nav", "noframes", "ol", "optgroup", "option", "p", "param", "search",
+        "section", "summary", "table", "tbody", "td", "tfoot", "th", "thead",
+        "title", "tr", "track", "ul",
+    ]
+    for nm in names {
+        if nm.len() == len && starts_with_ci(bs, tag_start, end, nm) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn html_block_start_kind(bs: [u8], p: u64, end: u64) -> u8 {
+    if p >= end || bs[p] != 60 {
+        return 0
+    }
+    if is_html_type1_tag(bs, p, end) {
+        return 1
+    }
+    if starts_with_ci(bs, p, end, "<!--") {
+        return 2
+    }
+    if starts_with_ci(bs, p, end, "<?") {
+        return 3
+    }
+    if p + 2 < end && bs[p + 1] == 33 && bs[p + 2] >= 65 && bs[p + 2] <= 90 {
+        return 4
+    }
+    if starts_with_ci(bs, p, end, "<![CDATA[") {
+        return 5
+    }
+    if is_html_type6_tag(bs, p, end) {
+        return 6
+    }
+    0
+}
+
+priv fn html_block_closes_on_line(kind: u8, bs: [u8], ls: u64, le: u64) -> bool {
+    if kind == 1 {
+        return is_html_type1_close(bs, ls, le)
+    }
+    if kind == 2 {
+        return (try find_bytes(bs, ls, le, "-->")).is_ok()
+    }
+    if kind == 3 {
+        return (try find_bytes(bs, ls, le, "?>")).is_ok()
+    }
+    if kind == 4 {
+        return has_byte(bs, ls, le, 62)
+    }
+    if kind == 5 {
+        return (try find_bytes(bs, ls, le, "]]>")).is_ok()
+    }
+    false
+}
+
+priv fn is_setext_underline(bs: [u8], p: u64, end: u64) -> bool {
+    if p >= end {
+        return false
+    }
+    let ch = bs[p]
+    if ch != 61 && ch != 45 {
+        return false
+    }
+    let i = p
+    while i < end && bs[i] == ch {
+        i += 1
+    }
+    while i < end && (bs[i] == 32 || bs[i] == 9) {
+        i += 1
+    }
+    i == end
+}
+
+priv struct InlineSpan {
+    pub start: u64,
+    pub end: u64,
+}
+
+// ---------- Inline scanner (inline code, inline math, HTML, links, images, emphasis, strong) ----------
+
+priv struct Delim {
+    pub start: u64,
+    pub len: u64,
+    pub orig_len: u64,
+    pub ch: u8, // '*' or '_'
+    pub can_open: bool,
+    pub can_close: bool,
+    pub active: bool,
+}
+
+priv fn match_inline_html(bs: [u8], p: u64, end: u64) -> Option<u64> {
+    if p + 1 >= end || bs[p] != 60 {
+        return .None
+    }
+    // Comment <!-- ... -->
+    if p + 6 < end && bs[p + 1] == 33 && bs[p + 2] == 45 && bs[p + 3] == 45 {
+        if (try find_bytes(bs, p + 4, end, "-->")) is .Ok(c) {
+            return .Some(c + 3)
+        }
+        return .None
+    }
+    // Processing instruction <? ... ?>
+    if bs[p + 1] == 63 {
+        if (try find_bytes(bs, p + 2, end, "?>")) is .Ok(c) {
+            return .Some(c + 2)
+        }
+        return .None
+    }
+    // Closing tag </name ...>
+    if bs[p + 1] == 47 {
+        let q = p + 2
+        if q < end && is_ascii_alpha(bs[q]) {
+            q += 1
+            while q < end && (is_ascii_alnum(bs[q]) || bs[q] == 45) {
+                q += 1
+            }
+            while q < end && (bs[q] == 32 || bs[q] == 9 || bs[q] == 10) {
+                q += 1
+            }
+            if q < end && bs[q] == 62 {
+                return .Some(q + 1)
+            }
+        }
+        return .None
+    }
+    // Open tag <name ...>
+    if is_ascii_alpha(bs[p + 1]) {
+        let q = p + 2
+        while q < end && (is_ascii_alnum(bs[q]) || bs[q] == 45) {
+            q += 1
+        }
+        while q < end {
+            if bs[q] == 62 {
+                return .Some(q + 1)
+            }
+            if bs[q] == 47 && q + 1 < end && bs[q + 1] == 62 {
+                return .Some(q + 2)
+            }
+            if bs[q] == 32 || bs[q] == 9 || bs[q] == 10 {
+                q += 1
+                while q < end && (bs[q] == 32 || bs[q] == 9 || bs[q] == 10) {
+                    q += 1
+                }
+                if q < end && bs[q] == 62 {
+                    return .Some(q + 1)
+                }
+                if q < end && bs[q] == 47 && q + 1 < end && bs[q + 1] == 62 {
+                    return .Some(q + 2)
+                }
+                // attribute name
+                if q < end && (is_ascii_alpha(bs[q]) || bs[q] == 95 || bs[q] == 58) {
+                    q += 1
+                    while q < end && (is_ascii_alnum(bs[q]) || bs[q] == 95 || bs[q] == 46 || bs[q] == 58 || bs[q] == 45) {
+                        q += 1
+                    }
+                    let ws_after = q
+                    while ws_after < end && (bs[ws_after] == 32 || bs[ws_after] == 9 || bs[ws_after] == 10) {
+                        ws_after += 1
+                    }
+                    if ws_after < end && bs[ws_after] == 61 {
+                        q = ws_after + 1
+                        while q < end && (bs[q] == 32 || bs[q] == 9 || bs[q] == 10) {
+                            q += 1
+                        }
+                        if q >= end {
+                            return .None
+                        }
+                        if bs[q] == 34 || bs[q] == 39 {
+                            let qt = bs[q]
+                            q += 1
+                            while q < end && bs[q] != qt {
+                                q += 1
+                            }
+                            if q >= end {
+                                return .None
+                            }
+                            q += 1
+                        } else {
+                            let v0 = q
+                            while q < end && bs[q] != 32 && bs[q] != 9 && bs[q] != 10 && bs[q] != 34 && bs[q] != 39 && bs[q] != 61 && bs[q] != 60 && bs[q] != 62 && bs[q] != 96 {
+                                q += 1
+                            }
+                            if q == v0 {
+                                return .None
+                            }
+                        }
+                    }
+                } else {
+                    return .None
+                }
+            } else {
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+// Checks if `(!?)\[([^[]*)\](\(.*\))` matches the whole substring text[s..e]
+priv fn matches_generic_link_regex(bs: [u8], s: u64, e: u64) -> bool {
+    let p = s
+    if p < e && bs[p] == 33 {
+        p += 1
+    }
+    if p >= e || bs[p] != 91 {
+        return false
+    }
+    p += 1
+    while p < e && bs[p] != 91 && bs[p] != 93 {
+        p += 1
+    }
+    if p >= e || bs[p] != 93 {
+        return false
+    }
+    p += 1
+    if p >= e || bs[p] != 40 {
+        return false
+    }
+    bs[e - 1] == 41
+}
+
+// Scan inline constructs inside text[start..end] (a paragraph or heading content span)
+priv fn scan_inlines(text: str, start: u64, end: u64, mut doc: ParsedDoc) {
+    let bs: [u8] = text
+    let delims: Vec<Delim> = []
+    let brackets: Vec<u64> = [] // byte offset of '[' or '![' start
+    let bracket_is_img: Vec<bool> = []
+    let bracket_delim_idx: Vec<u64> = []
+    let bracket_active: Vec<bool> = []
+    let i = start
+
+    while i < end {
+        let ch = bs[i]
+
+        // Backslash escape
+        if ch == 92 && i + 1 < end {
+            let nxt = bs[i + 1]
+            if is_cm_punctuation(nxt.to_u32()) {
+                i += 2
+                continue
+            }
+            i += 1
+            continue
+        }
+
+        // Inline code span
+        if ch == 96 {
+            let tick_end = i
+            while tick_end < end && bs[tick_end] == 96 {
+                tick_end += 1
+            }
+            let tick_len = tick_end - i
+            let q = tick_end
+            let closed = false
+            while q < end {
+                if bs[q] == 96 {
+                    let c_end = q
+                    while c_end < end && bs[c_end] == 96 {
+                        c_end += 1
+                    }
+                    if c_end - q == tick_len {
+                        doc.inline_code.push(TextRange { start: i, end: c_end })
+                        i = c_end
+                        closed = true
+                        break
+                    }
+                    q = c_end
+                } else {
+                    q += 1
+                }
+            }
+            if !closed {
+                i = tick_end
+            }
+            continue
+        }
+
+        // Inline math ($...$ or $$...$$)
+        if ch == 36 {
+            let d_end = i
+            while d_end < end && bs[d_end] == 36 {
+                d_end += 1
+            }
+            let d_len = d_end - i
+            let can_open = d_len >= 2 || (d_end < end && bs[d_end] != 32 && bs[d_end] != 9 && bs[d_end] != 10)
+            if can_open {
+                let q = d_end
+                let closed = false
+                while q < end {
+                    if bs[q] == 92 && q + 1 < end && bs[q + 1] == 36 {
+                        q += 2
+                        continue
+                    }
+                    if bs[q] == 36 {
+                        let c_end = q
+                        while c_end < end && bs[c_end] == 36 {
+                            c_end += 1
+                        }
+                        let c_len = c_end - q
+                        let prev_ok = d_len >= 2 || (q > d_end && bs[q - 1] != 32 && bs[q - 1] != 9 && bs[q - 1] != 10)
+                        let next_ok = d_len >= 2 || c_end == end || !is_ascii_digit(bs[c_end])
+                        if c_len == d_len && prev_ok && next_ok {
+                            doc.inline_math.push(TextRange { start: i, end: c_end })
+                            i = c_end
+                            closed = true
+                            break
+                        }
+                        q = c_end
+                    } else {
+                        q += 1
+                    }
+                }
+                if !closed {
+                    i = d_end
+                }
+                continue
+            }
+            i = d_end
+            continue
+        }
+
+        // Inline HTML
+        if ch == 60 {
+            if (match_inline_html(bs, i, end)) is .Some(h_end) {
+                doc.html.push(TextRange { start: i, end: h_end })
+                i = h_end
+                continue
+            }
+            i += 1
+            continue
+        }
+
+        // Image opener ![
+        if ch == 33 && i + 1 < end && bs[i + 1] == 91 {
+            brackets.push(i)
+            bracket_is_img.push(true)
+            bracket_delim_idx.push(delims.len())
+            bracket_active.push(true)
+            i += 2
+            continue
+        }
+
+        // Link opener [
+        if ch == 91 {
+            brackets.push(i)
+            bracket_is_img.push(false)
+            bracket_delim_idx.push(delims.len())
+            bracket_active.push(true)
+            i += 1
+            continue
+        }
+
+        // Link / image closer ]
+        if ch == 93 && !brackets.is_empty() {
+            let bi = brackets.len() - 1
+            let b_start = brackets[bi]
+            let is_img = bracket_is_img[bi]
+            let b_delim = bracket_delim_idx[bi]
+            let is_act = bracket_active[bi]
+            brackets.truncate(bi)
+            bracket_is_img.truncate(bi)
+            bracket_delim_idx.truncate(bi)
+            bracket_active.truncate(bi)
+            if is_act && i + 1 < end && bs[i + 1] == 40 {
+                // Parse inline link destination: (dest "title")
+                let p = i + 2
+                while p < end && (bs[p] == 32 || bs[p] == 9 || bs[p] == 10) {
+                    p += 1
+                }
+                let ok_dest = true
+                if p < end && bs[p] == 60 {
+                    p += 1
+                    while p < end && bs[p] != 62 && bs[p] != 10 {
+                        if bs[p] == 92 && p + 1 < end {
+                            p += 2
+                        } else {
+                            p += 1
+                        }
+                    }
+                    if p < end && bs[p] == 62 {
+                        p += 1
+                    } else {
+                        ok_dest = false
+                    }
+                } else {
+                    let paren_depth: u64 = 0
+                    while p < end && bs[p] != 32 && bs[p] != 9 && bs[p] != 10 {
+                        if bs[p] == 92 && p + 1 < end {
+                            p += 2
+                            continue
+                        }
+                        if bs[p] == 40 {
+                            paren_depth += 1
+                        } else if bs[p] == 41 {
+                            if paren_depth == 0 {
+                                break
+                            }
+                            paren_depth -= 1
+                        }
+                        p += 1
+                    }
+                }
+                if ok_dest {
+                    while p < end && (bs[p] == 32 || bs[p] == 9 || bs[p] == 10) {
+                        p += 1
+                    }
+                    // Optional title
+                    if p < end && (bs[p] == 34 || bs[p] == 39 || bs[p] == 40) {
+                        let closer = if bs[p] == 40 { 41 } else { bs[p] }
+                        p += 1
+                        while p < end && bs[p] != closer {
+                            if bs[p] == 92 && p + 1 < end {
+                                p += 2
+                            } else {
+                                p += 1
+                            }
+                        }
+                        if p < end && bs[p] == closer {
+                            p += 1
+                            while p < end && (bs[p] == 32 || bs[p] == 9 || bs[p] == 10) {
+                                p += 1
+                            }
+                        } else {
+                            ok_dest = false
+                        }
+                    }
+                }
+                if ok_dest && p < end && bs[p] == 41 {
+                    let link_end = p + 1
+                    if is_img {
+                        doc.images.push(TextRange { start: b_start, end: link_end })
+                    } else if matches_generic_link_regex(bs, b_start, link_end) {
+                        doc.links.push(TextRange { start: b_start, end: link_end })
+                    }
+                    process_emphasis(mut delims, b_delim, mut doc)
+                    if !is_img {
+                        for k in 0..brackets.len() {
+                            if !bracket_is_img[k] {
+                                bracket_active[k] = false
+                            }
+                        }
+                    }
+                    i = link_end
+                    continue
+                }
+            }
+            i += 1
+            continue
+        }
+
+        // Emphasis / strong delimiter runs: * or _
+        if ch == 42 || ch == 95 {
+            let run_end = i
+            while run_end < end && bs[run_end] == ch {
+                run_end += 1
+            }
+            let prev_cp: u32 = match decode_prev_cp(text, i) {
+                .Some((cp, _)) => cp,
+                .None => 0x0A,
+            }
+            let next_cp: u32 = match decode_next_cp(text, run_end) {
+                .Some((cp, _)) => cp,
+                .None => 0x0A,
+            }
+            let prev_ws = is_cm_whitespace(prev_cp)
+            let prev_p = is_cm_punctuation(prev_cp)
+            let next_ws = is_cm_whitespace(next_cp)
+            let next_p = is_cm_punctuation(next_cp)
+
+            let left_flank = !next_ws && (!next_p || prev_ws || prev_p)
+            let right_flank = !prev_ws && (!prev_p || next_ws || next_p)
+            let can_open = if ch == 95 {
+                left_flank && (!right_flank || prev_p)
+            } else {
+                left_flank
+            }
+            let can_close = if ch == 95 {
+                right_flank && (!left_flank || next_p)
+            } else {
+                right_flank
+            }
+            delims.push(Delim {
+                start: i,
+                len: run_end - i,
+                orig_len: run_end - i,
+                ch,
+                can_open,
+                can_close,
+                active: true,
+            })
+            i = run_end
+            continue
+        }
+
+        i += 1
+    }
+
+    process_emphasis(mut delims, 0, mut doc)
+}
+
+// CommonMark process_emphasis (exact rule-of-3 & nested delimiter matching)
+priv fn process_emphasis(mut delims: Vec<Delim>, stack_bottom: u64, mut doc: ParsedDoc) {
+    let n = delims.len()
+    if n <= stack_bottom {
+        return
+    }
+    let closer_idx = stack_bottom
+    while closer_idx < n {
+        if !delims[closer_idx].active || !delims[closer_idx].can_close || delims[closer_idx].len == 0 {
+            closer_idx += 1
+            continue
+        }
+        let c_ch = delims[closer_idx].ch
+        let c_can_open = delims[closer_idx].can_open
+        let c_orig = delims[closer_idx].orig_len
+
+        // Search backwards for matching opener
+        let found_opener = false
+        let opener_idx = closer_idx
+        while opener_idx > stack_bottom {
+            opener_idx -= 1
+            if delims[opener_idx].active && delims[opener_idx].can_open && delims[opener_idx].len > 0 && delims[opener_idx].ch == c_ch {
+                let o_can_close = delims[opener_idx].can_close
+                let o_orig = delims[opener_idx].orig_len
+                // CommonMark rule of 3
+                let rule3_block = (c_can_open || o_can_close)
+                    && ((o_orig + c_orig) % 3 == 0)
+                    && !(o_orig % 3 == 0 && c_orig % 3 == 0)
+                if !rule3_block {
+                    found_opener = true
+                    break
+                }
+            }
+        }
+        if !found_opener {
+            closer_idx += 1
+            continue
+        }
+        let use_strong = delims[opener_idx].len >= 2 && delims[closer_idx].len >= 2
+        let use_len: u64 = if use_strong { 2 } else { 1 }
+        // Opener consumes from the END of its remaining run; closer consumes from the START of its remaining run
+        let open_pos = delims[opener_idx].start + delims[opener_idx].len - use_len
+        let close_end = delims[closer_idx].start + use_len
+
+        if use_strong {
+            doc.strong.push(TextRange { start: open_pos, end: close_end })
+        } else {
+            doc.emphasis.push(TextRange { start: open_pos, end: close_end })
+        }
+
+        // Remove delimiters strictly between opener and closer
+        for mid in (opener_idx + 1)..closer_idx {
+            delims[mid].active = false
+        }
+
+        delims[opener_idx].len -= use_len
+        delims[closer_idx].start += use_len
+        delims[closer_idx].len -= use_len
+        if delims[opener_idx].len == 0 {
+            delims[opener_idx].active = false
+        }
+        if delims[closer_idx].len == 0 {
+            delims[closer_idx].active = false
+            closer_idx += 1
+        }
+    }
+}
+
+// ---------- Main block + inline document parser ----------
+
+priv struct ActiveFence {
+    pub active: bool,
+    pub start: u64,
+    pub ch: u8, // '`' or '~'
+    pub len: u64,
+    pub indent_col: u64,
+    pub bq_depth: u64,
+}
+
+priv struct ActiveMath {
+    pub active: bool,
+    pub start: u64,
+    pub len: u64,
+    pub bq_depth: u64,
+}
+
+priv struct ActiveHtml {
+    pub kind: u8,
+    pub start: u64,
+    pub bq_depth: u64,
+}
+
+priv struct ActiveList {
+    pub list_idx: u64,
+    pub is_ordered: bool,
+    pub delim: u8, // '-', '*', '+', '.', ')'
+    pub bq_depth: u64,
+    pub start: u64,
+    pub last_end: u64,
+    pub has_active_item: bool,
+    pub active_item_idx: u64,
+    pub active_item_indent_col: u64,
+    pub active_item_req_col: u64,
+    pub active_item_start: u64,
+    pub active_item_last_end: u64,
+    pub active_item_empty: bool,
+    pub active_item_para_start: u64,
+    pub active_item_para_end: u64,
+    pub active_item_in_para: bool,
+    pub saw_blank: bool,
+}
+
+priv struct ActiveBq {
+    pub start: u64,
+    pub last_end: u64,
+}
+
+priv fn trim_trailing_blank_from_end(bs: [u8], pos: u64) -> u64 {
+    pos
+}
+
+pub fn parse_doc(text: str) -> ParsedDoc {
+    let doc = ParsedDoc {
+        custom_ignore: [],
+        obs_comment: [],
+        templater: [],
+        yaml: [],
+        tables: [],
+        code: [],
+        inline_code: [],
+        math: [],
+        inline_math: [],
+        html: [],
+        headings: [],
+        blockquotes: [],
+        lists: [],
+        list_items: [],
+        list_item_texts: [],
+        header_texts: [],
+        thematic_breaks: [],
+        images: [],
+        links: [],
+        wiki_links: [],
+        tags: [],
+        emphasis: [],
+        strong: [],
+    }
+
+    let bs: [u8] = text
+    let n = bs.len
+    if n == 0 {
+        return doc
+    }
+
+    // Regex-based ignore regions
+    doc.custom_ignore = find_custom_ignore_sections(text)
+    doc.obs_comment = find_obsidian_multiline_comments(text)
+    doc.templater = find_templater_commands(text)
+    doc.wiki_links = find_wiki_links(text)
+    doc.tags = find_tags(text)
+    doc.tables = find_tables(text)
+
+    let yaml_end: u64 = 0
+    if (is_yaml_match_at_start(text)) is .Some(ye) {
+        doc.yaml.push(TextRange { start: 0, end: ye })
+        yaml_end = if ye < n && bs[ye] == 10 { ye + 1 } else { ye }
+    }
+
+    // Block parse from yaml_end to n
+    let bqs: Vec<ActiveBq> = []
+    let lists: Vec<ActiveList> = []
+    let fence = ActiveFence { active: false, start: 0, ch: 0, len: 0, indent_col: 0, bq_depth: 0 }
+    let math_b = ActiveMath { active: false, start: 0, len: 0, bq_depth: 0 }
+    let html_b = ActiveHtml { kind: 0, start: 0, bq_depth: 0 }
+    let in_indented_code = false
+    let ind_code_start: u64 = 0
+    let ind_code_end: u64 = 0
+    let ind_code_bq: u64 = 0
+
+    let in_para = false
+    let para_start: u64 = 0
+    let para_end: u64 = 0
+    let para_bq: u64 = 0
+    let para_in_list_idx: Option<u64> = .None
+    let para_lines: Vec<TextRange> = []
+
+    let ls = yaml_end
+    while ls < n {
+        let le = line_end_of(bs, ls)
+        let line_bq_start = ls
+        let p = ls
+        let col: u64 = 0
+
+        // Match open blockquotes
+        let matched_bq: u64 = 0
+        while matched_bq < bqs.len() {
+            let (ws_p, ws_col) = skip_up_to_spaces(bs, p, le, col, 3)
+            if ws_p < le && bs[ws_p] == 62 {
+                p = ws_p + 1
+                col = ws_col + 1
+                if p < le && (bs[p] == 32 || bs[p] == 9) {
+                    if bs[p] == 9 {
+                        // optional tab expansion: consume 1 column of tab
+                        col += 1
+                    } else {
+                        col += 1
+                    }
+                    p += 1
+                }
+                bqs[matched_bq].last_end = le
+                matched_bq += 1
+            } else {
+                break
+            }
+        }
+
+        // If inside a fenced code block at depth <= matched_bq, check closing fence
+        if fence.active && fence.bq_depth <= matched_bq {
+            let max_close_indent: u64 = if !lists.is_empty() { lists[lists.len() - 1].active_item_req_col + 3 } else { 3 }
+            let (ws_p, ws_col) = skip_up_to_spaces(bs, p, le, col, max_close_indent)
+            let is_close = false
+            if ws_p < le && bs[ws_p] == fence.ch {
+                let fe = ws_p
+                while fe < le && bs[fe] == fence.ch {
+                    fe += 1
+                }
+                if fe - ws_p >= fence.len {
+                    let tail = fe
+                    while tail < le && (bs[tail] == 32 || bs[tail] == 9) {
+                        tail += 1
+                    }
+                    if tail == le {
+                        is_close = true
+                    }
+                }
+            }
+            if is_close {
+                doc.code.push(TextRange { start: fence.start, end: le })
+                fence.active = false
+            } else if matched_bq < fence.bq_depth {
+                // shouldn't happen due to check above
+            }
+            let _ = ws_col
+            if le == n { break }
+            ls = le + 1
+            continue
+        }
+
+        // If inside a math block at depth <= matched_bq, check closing $$
+        if math_b.active && math_b.bq_depth <= matched_bq {
+            let max_close_indent: u64 = if !lists.is_empty() { lists[lists.len() - 1].active_item_req_col + 3 } else { 3 }
+            let (ws_p, _) = skip_up_to_spaces(bs, p, le, col, max_close_indent)
+            let is_close = false
+            if ws_p < le && bs[ws_p] == 36 {
+                let de = ws_p
+                while de < le && bs[de] == 36 {
+                    de += 1
+                }
+                if de - ws_p >= math_b.len {
+                    let tail = de
+                    while tail < le && (bs[tail] == 32 || bs[tail] == 9) {
+                        tail += 1
+                    }
+                    if tail == le {
+                        is_close = true
+                    }
+                }
+            }
+            if is_close {
+                doc.math.push(TextRange { start: math_b.start, end: le })
+                math_b.active = false
+            }
+            if le == n { break }
+            ls = le + 1
+            continue
+        }
+
+        // If inside HTML block (type 1-5) at depth <= matched_bq
+        if html_b.kind >= 1 && html_b.kind <= 5 && html_b.bq_depth <= matched_bq {
+            if html_block_closes_on_line(html_b.kind, bs, p, le) {
+                doc.html.push(TextRange { start: html_b.start, end: le })
+                html_b.kind = 0
+            }
+            if le == n { break }
+            ls = le + 1
+            continue
+        }
+
+        // Check blank line
+        let (nb_p, nb_col) = count_leading_spaces_col(bs, p, le, col)
+        let is_blank = nb_p == le
+
+        // Close HTML type 6 on blank line
+        if html_b.kind == 6 && is_blank {
+            let prev_end = if ls > 0 { ls - 1 } else { html_b.start }
+            doc.html.push(TextRange { start: html_b.start, end: prev_end })
+            html_b.kind = 0
+        }
+        if html_b.kind == 6 && html_b.bq_depth <= matched_bq {
+            if le == n { break }
+            ls = le + 1
+            continue
+        }
+
+        // Close lists that aren't continued by indent on non-blank lines
+        let matched_lists: u64 = 0
+        while matched_lists < lists.len() && lists[matched_lists].bq_depth < matched_bq {
+            let req = lists[matched_lists].active_item_req_col
+            if is_blank {
+                lists[matched_lists].saw_blank = true
+                matched_lists += 1
+            } else if nb_col >= req {
+                p = nb_p
+                col = nb_col
+                // consume just req columns
+                let (rp, rcol) = skip_up_to_spaces(bs, ls, le, 0, req)
+                let _ = rp
+                let _ = rcol
+                lists[matched_lists].last_end = le
+                lists[matched_lists].active_item_last_end = le
+                lists[matched_lists].active_item_empty = false
+                matched_lists += 1
+            } else {
+                break
+            }
+        }
+        // Also handle lists at exact matched_bq
+        while matched_lists < lists.len() && lists[matched_lists].bq_depth == matched_bq {
+            let req = lists[matched_lists].active_item_req_col
+            let l_ind = lists[matched_lists].active_item_indent_col
+            if is_blank {
+                lists[matched_lists].saw_blank = true
+                matched_lists += 1
+            } else if nb_col >= req {
+                lists[matched_lists].last_end = le
+                lists[matched_lists].active_item_last_end = le
+                lists[matched_lists].active_item_empty = false
+                matched_lists += 1
+            } else if nb_col >= l_ind && nb_col < req && (parse_list_marker(bs, nb_p, le, nb_col)).is_some() {
+                // Sibling list marker at this list's indent level continues this list
+                matched_lists += 1
+                break
+            } else {
+                break
+            }
+        }
+
+        // Close unmatched active fence/math/html/indented-code/paragraph/lists/bqs
+        if is_blank {
+            if in_para {
+                scan_inlines(text, para_start, para_end, mut doc)
+                if (para_in_list_idx) is .Some(li) {
+                    if li < lists.len() {
+                        doc.list_item_texts.push(ListItemTextPos { start: para_start, end: para_end, is_empty: false })
+                    }
+                }
+                in_para = false
+                para_in_list_idx = .None
+            }
+            if fence.active && fence.bq_depth > matched_bq {
+                let prev_end = if ls > 0 { ls - 1 } else { fence.start }
+                doc.code.push(TextRange { start: fence.start, end: prev_end })
+                fence.active = false
+            }
+            if math_b.active && math_b.bq_depth > matched_bq {
+                let prev_end = if ls > 0 { ls - 1 } else { math_b.start }
+                doc.math.push(TextRange { start: math_b.start, end: prev_end })
+                math_b.active = false
+            }
+            if html_b.kind != 0 && html_b.bq_depth > matched_bq {
+                let prev_end = if ls > 0 { ls - 1 } else { html_b.start }
+                doc.html.push(TextRange { start: html_b.start, end: prev_end })
+                html_b.kind = 0
+            }
+            // Close unmatched blockquotes
+            while bqs.len() > matched_bq {
+                let last = bqs.len() - 1
+                let bq = bqs[last]
+                bqs.truncate(last)
+                // Close lists inside this blockquote
+                while !lists.is_empty() && lists[lists.len() - 1].bq_depth > bqs.len() {
+                    close_active_list(mut lists, mut doc)
+                }
+                doc.blockquotes.push(TextRange { start: bq.start, end: bq.last_end })
+            }
+            if le == n { break }
+            ls = le + 1
+            continue
+        }
+
+        // Non-blank line!
+        // Close unmatched fences/math/html if blockquote closed
+        if fence.active && fence.bq_depth > matched_bq {
+            let prev_end = if ls > 0 { ls - 1 } else { fence.start }
+            doc.code.push(TextRange { start: fence.start, end: prev_end })
+            fence.active = false
+        }
+        if math_b.active && math_b.bq_depth > matched_bq {
+            let prev_end = if ls > 0 { ls - 1 } else { math_b.start }
+            doc.math.push(TextRange { start: math_b.start, end: prev_end })
+            math_b.active = false
+        }
+        if html_b.kind != 0 && html_b.bq_depth > matched_bq {
+            let prev_end = if ls > 0 { ls - 1 } else { html_b.start }
+            doc.html.push(TextRange { start: html_b.start, end: prev_end })
+            html_b.kind = 0
+        }
+
+        // Close indented code if blank or less indented
+        if in_indented_code && (matched_bq < ind_code_bq || nb_col < 4) {
+            doc.code.push(TextRange { start: ind_code_start, end: ind_code_end })
+            in_indented_code = false
+        }
+
+        // Check if this line starts a new blockquote (when not continuing one)
+        let line_content_p = nb_p
+        let line_content_col = nb_col
+        let (ws3_p, ws3_col) = skip_up_to_spaces(bs, p, le, col, 3)
+
+        // Check if new block marker closes paragraph/lists/bqs
+        let opened_new_bq = false
+        if ws3_p < le && bs[ws3_p] == 62 {
+            if in_para {
+                scan_inlines(text, para_start, para_end, mut doc)
+                if (para_in_list_idx) is .Some(li) {
+                    if li < lists.len() {
+                        doc.list_item_texts.push(ListItemTextPos { start: para_start, end: para_end, is_empty: false })
+                    }
+                }
+                in_para = false
+                para_in_list_idx = .None
+            }
+            while lists.len() > matched_lists {
+                close_active_list(mut lists, mut doc)
+            }
+            while bqs.len() > matched_bq {
+                let last = bqs.len() - 1
+                let bq = bqs[last]
+                bqs.truncate(last)
+                doc.blockquotes.push(TextRange { start: bq.start, end: bq.last_end })
+            }
+            // Open one or more nested blockquotes on this line
+            let bp = ws3_p
+            let bcol = ws3_col
+            loop {
+                bqs.push(ActiveBq { start: bp, last_end: le })
+                bp += 1
+                bcol += 1
+                if bp < le && (bs[bp] == 32 || bs[bp] == 9) {
+                    bp += 1
+                    bcol += 1
+                }
+                let (next_ws, next_col) = skip_up_to_spaces(bs, bp, le, bcol, 3)
+                if next_ws < le && bs[next_ws] == 62 {
+                    bp = next_ws
+                    bcol = next_col
+                    continue
+                }
+                p = bp
+                col = bcol
+                break
+            }
+            opened_new_bq = true
+            let (nb2_p, nb2_col) = count_leading_spaces_col(bs, p, le, col)
+            line_content_p = nb2_p
+            line_content_col = nb2_col
+            if nb2_p == le {
+                // empty blockquote line
+                if le == n { break }
+                ls = le + 1
+                continue
+            }
+        }
+
+        // Now inspect block starters at line_content_p (with indent relative to current container)
+        let base_col: u64 = if !opened_new_bq && matched_lists > 0 && matched_lists <= lists.len() {
+            lists[matched_lists - 1].active_item_req_col
+        } else {
+            col
+        }
+        let rel_indent = if line_content_col >= base_col { line_content_col - base_col } else { 0 }
+
+        // If inside indented code block (and still indented >= 4)
+        if in_indented_code {
+            ind_code_end = le
+            if le == n { break }
+            ls = le + 1
+            continue
+        }
+
+        // 1. Opening fenced code block (``` or ~~~)
+        if rel_indent < 4 && line_content_p < le && (bs[line_content_p] == 96 || bs[line_content_p] == 126) {
+            let fch = bs[line_content_p]
+            let fe = line_content_p
+            while fe < le && bs[fe] == fch {
+                fe += 1
+            }
+            let flen = fe - line_content_p
+            // backtick info string cannot contain backticks
+            let info_ok = true
+            if fch == 96 {
+                for q in fe..le {
+                    if bs[q] == 96 {
+                        info_ok = false
+                        break
+                    }
+                }
+            }
+            if flen >= 3 && info_ok {
+                close_para_if_open(text, mut in_para, para_start, para_end, mut para_in_list_idx, mut lists, mut doc)
+                if !opened_new_bq {
+                    while lists.len() > matched_lists {
+                        close_active_list(mut lists, mut doc)
+                    }
+                    while bqs.len() > matched_bq {
+                        let last = bqs.len() - 1
+                        let bq = bqs[last]
+                        bqs.truncate(last)
+                        doc.blockquotes.push(TextRange { start: bq.start, end: bq.last_end })
+                    }
+                }
+                fence = ActiveFence { active: true, start: line_content_p, ch: fch, len: flen, indent_col: rel_indent, bq_depth: bqs.len() }
+                if le == n { break }
+                ls = le + 1
+                continue
+            }
+        }
+
+        // 2. Opening math block ($$ or more)
+        if rel_indent < 4 && line_content_p + 1 < le && bs[line_content_p] == 36 && bs[line_content_p + 1] == 36 {
+            let de = line_content_p
+            while de < le && bs[de] == 36 {
+                de += 1
+            }
+            let dlen = de - line_content_p
+            let tail = de
+            while tail < le && (bs[tail] == 32 || bs[tail] == 9) {
+                tail += 1
+            }
+            // Opening flow math block: $$ followed by optional info string (no '$' in meta)
+            let no_dollar = true
+            for q in de..le {
+                if bs[q] == 36 {
+                    no_dollar = false
+                    break
+                }
+            }
+            if no_dollar {
+                close_para_if_open(text, mut in_para, para_start, para_end, mut para_in_list_idx, mut lists, mut doc)
+                if !opened_new_bq {
+                    while lists.len() > matched_lists {
+                        close_active_list(mut lists, mut doc)
+                    }
+                    while bqs.len() > matched_bq {
+                        let last = bqs.len() - 1
+                        let bq = bqs[last]
+                        bqs.truncate(last)
+                        doc.blockquotes.push(TextRange { start: bq.start, end: bq.last_end })
+                    }
+                }
+                math_b = ActiveMath { active: true, start: line_content_p, len: dlen, bq_depth: bqs.len() }
+                if le == n { break }
+                ls = le + 1
+                continue
+            }
+            let _ = tail
+        }
+
+        // 3. ATX Heading
+        if rel_indent < 4 && line_content_p < le && bs[line_content_p] == 35 {
+            if (parse_atx_heading(bs, line_content_p, le)) is .Some((_, hcs, hce)) {
+                close_para_if_open(text, mut in_para, para_start, para_end, mut para_in_list_idx, mut lists, mut doc)
+                if !opened_new_bq {
+                    while lists.len() > matched_lists {
+                        close_active_list(mut lists, mut doc)
+                    }
+                    while bqs.len() > matched_bq {
+                        let last = bqs.len() - 1
+                        let bq = bqs[last]
+                        bqs.truncate(last)
+                        doc.blockquotes.push(TextRange { start: bq.start, end: bq.last_end })
+                    }
+                }
+                doc.headings.push(TextRange { start: line_content_p, end: le })
+                if hce > hcs {
+                    doc.header_texts.push(HeaderTextPos { start: hcs, end: hce })
+                    scan_inlines(text, hcs, hce, mut doc)
+                }
+                if le == n { break }
+                ls = le + 1
+                continue
+            }
+        }
+
+        // 4. Thematic break
+        if rel_indent < 4 && is_thematic_break(bs, line_content_p, le) {
+            close_para_if_open(text, mut in_para, para_start, para_end, mut para_in_list_idx, mut lists, mut doc)
+            if !opened_new_bq {
+                while lists.len() > matched_lists {
+                    close_active_list(mut lists, mut doc)
+                }
+                while bqs.len() > matched_bq {
+                    let last = bqs.len() - 1
+                    let bq = bqs[last]
+                    bqs.truncate(last)
+                    doc.blockquotes.push(TextRange { start: bq.start, end: bq.last_end })
+                }
+            }
+            doc.thematic_breaks.push(TextRange { start: line_content_p, end: le })
+            if le == n { break }
+            ls = le + 1
+            continue
+        }
+
+        // 5. HTML block
+        if rel_indent < 4 && line_content_p < le && bs[line_content_p] == 60 {
+            let hk = html_block_start_kind(bs, line_content_p, le)
+            if hk != 0 && (hk != 6 || !in_para) {
+                close_para_if_open(text, mut in_para, para_start, para_end, mut para_in_list_idx, mut lists, mut doc)
+                if !opened_new_bq {
+                    while lists.len() > matched_lists {
+                        close_active_list(mut lists, mut doc)
+                    }
+                    while bqs.len() > matched_bq {
+                        let last = bqs.len() - 1
+                        let bq = bqs[last]
+                        bqs.truncate(last)
+                        doc.blockquotes.push(TextRange { start: bq.start, end: bq.last_end })
+                    }
+                }
+                if hk <= 5 && html_block_closes_on_line(hk, bs, line_content_p, le) {
+                    doc.html.push(TextRange { start: line_content_p, end: le })
+                } else {
+                    html_b = ActiveHtml { kind: hk, start: line_content_p, bq_depth: bqs.len() }
+                }
+                if le == n { break }
+                ls = le + 1
+                continue
+            }
+        }
+
+        // 6. Setext heading underline (if in paragraph)
+        if in_para && rel_indent < 4 && is_setext_underline(bs, line_content_p, le) {
+            doc.headings.push(TextRange { start: para_start, end: le })
+            doc.header_texts.push(HeaderTextPos { start: para_start, end: para_end })
+            scan_inlines(text, para_start, para_end, mut doc)
+            in_para = false
+            para_in_list_idx = .None
+            if le == n { break }
+            ls = le + 1
+            continue
+        }
+
+        // 7. List marker
+        if rel_indent < 4 {
+            if (parse_list_marker(bs, line_content_p, le, line_content_col)) is .Some((mlen, is_ord, delim, c_pos, c_col, item_empty)) {
+                // Close paragraph
+                close_para_if_open(text, mut in_para, para_start, para_end, mut para_in_list_idx, mut lists, mut doc)
+                if !opened_new_bq {
+                    while lists.len() > matched_lists {
+                        close_active_list(mut lists, mut doc)
+                    }
+                    while bqs.len() > matched_bq {
+                        let last = bqs.len() - 1
+                        let bq = bqs[last]
+                        bqs.truncate(last)
+                        doc.blockquotes.push(TextRange { start: bq.start, end: bq.last_end })
+                    }
+                }
+                // Check if this marker continues the top active list
+                let continues_list = false
+                if !lists.is_empty() {
+                    let top = lists.len() - 1
+                    if lists[top].bq_depth == bqs.len() && lists[top].is_ordered == is_ord && lists[top].delim == delim && line_content_col < lists[top].active_item_req_col {
+                        continues_list = true
+                    }
+                }
+                if continues_list {
+                    let top = lists.len() - 1
+                    // Emit previous active item
+                    emit_active_list_item(lists[top], mut doc)
+                    lists[top].last_end = le
+                    lists[top].has_active_item = true
+                    lists[top].active_item_start = line_content_p
+                    lists[top].active_item_last_end = le
+                    lists[top].active_item_indent_col = line_content_col
+                    lists[top].active_item_req_col = c_col
+                    lists[top].active_item_empty = item_empty
+                    lists[top].saw_blank = false
+                } else {
+                    lists.push(ActiveList {
+                        list_idx: lists.len(),
+                        is_ordered: is_ord,
+                        delim,
+                        bq_depth: bqs.len(),
+                        start: line_content_p,
+                        last_end: le,
+                        has_active_item: true,
+                        active_item_idx: 0,
+                        active_item_indent_col: line_content_col,
+                        active_item_req_col: c_col,
+                        active_item_start: line_content_p,
+                        active_item_last_end: le,
+                        active_item_empty: item_empty,
+                        active_item_para_start: c_pos,
+                        active_item_para_end: le,
+                        active_item_in_para: !item_empty,
+                        saw_blank: false,
+                    })
+                }
+                let _ = mlen
+                if !item_empty {
+                    in_para = true
+                    para_start = c_pos
+                    para_end = le
+                    para_bq = bqs.len()
+                    para_in_list_idx = .Some(lists.len() - 1)
+                }
+                if le == n { break }
+                ls = le + 1
+                continue
+            }
+        }
+
+        // 8. Indented code block (only if not inside a paragraph)
+        if !in_para && rel_indent >= 4 {
+            let (code_s, _) = skip_up_to_spaces(bs, if matched_lists > 0 { ls } else { p }, le, if matched_lists > 0 { 0 } else { col }, base_col + 4)
+            in_indented_code = true
+            ind_code_start = code_s
+            ind_code_end = le
+            ind_code_bq = bqs.len()
+            if le == n { break }
+            ls = le + 1
+            continue
+        }
+
+        // 8b. Link reference definition `[label]: url` (not a paragraph — prevents emphasis inside URLs)
+        if !in_para && rel_indent < 4 && is_link_ref_definition_line(bs, line_content_p, le) {
+            if le == n { break }
+            ls = le + 1
+            continue
+        }
+
+        // 9. Paragraph continuation or new paragraph
+        if !opened_new_bq && !in_para {
+            while lists.len() > matched_lists {
+                close_active_list(mut lists, mut doc)
+            }
+            while bqs.len() > matched_bq {
+                let last = bqs.len() - 1
+                let bq = bqs[last]
+                bqs.truncate(last)
+                doc.blockquotes.push(TextRange { start: bq.start, end: bq.last_end })
+            }
+        }
+        if in_para {
+            para_end = le
+            if !lists.is_empty() && para_in_list_idx is .Some(li) && li < lists.len() {
+                lists[li].last_end = le
+                lists[li].active_item_last_end = le
+            }
+        } else {
+            in_para = true
+            para_start = line_content_p
+            para_end = le
+            para_bq = bqs.len()
+            para_in_list_idx = if !lists.is_empty() && matched_lists == lists.len() {
+                .Some(lists.len() - 1)
+            } else {
+                .None
+            }
+        }
+
+        let _ = line_bq_start
+        let _ = para_bq
+        let _ = para_lines
+        if le == n {
+            break
+        }
+        ls = le + 1
+    }
+
+    // Close all remaining open containers at EOF
+    if in_para {
+        scan_inlines(text, para_start, para_end, mut doc)
+        if (para_in_list_idx) is .Some(li) {
+            if li < lists.len() {
+                doc.list_item_texts.push(ListItemTextPos { start: para_start, end: para_end, is_empty: false })
+            }
+        }
+    }
+    if in_indented_code {
+        doc.code.push(TextRange { start: ind_code_start, end: ind_code_end })
+    }
+    if fence.active {
+        doc.code.push(TextRange { start: fence.start, end: n })
+    }
+    if math_b.active {
+        doc.math.push(TextRange { start: math_b.start, end: n })
+    }
+    if html_b.kind != 0 {
+        doc.html.push(TextRange { start: html_b.start, end: n })
+    }
+    while !lists.is_empty() {
+        close_active_list(mut lists, mut doc)
+    }
+    while !bqs.is_empty() {
+        let last = bqs.len() - 1
+        let bq = bqs[last]
+        bqs.truncate(last)
+        doc.blockquotes.push(TextRange { start: bq.start, end: bq.last_end })
+    }
+
+    // Sort all descending-expected collections by start desc (matching obsidian-linter's getPositions)
+    doc.list_items.sort_by({ a, b =>
+        if a.start > b.start { .Less } else if a.start < b.start { .Greater } else { .Equal }
+    })
+    doc.lists.sort_by({ a, b =>
+        if a.start > b.start { .Less } else if a.start < b.start { .Greater } else { .Equal }
+    })
+    doc.blockquotes.sort_by({ a, b =>
+        if a.start > b.start { .Less } else if a.start < b.start { .Greater } else { .Equal }
+    })
+    doc.code.sort_by({ a, b =>
+        if a.start > b.start { .Less } else if a.start < b.start { .Greater } else { .Equal }
+    })
+    doc.math.sort_by({ a, b =>
+        if a.start > b.start { .Less } else if a.start < b.start { .Greater } else { .Equal }
+    })
+    doc.inline_math.sort_by({ a, b =>
+        if a.start > b.start { .Less } else if a.start < b.start { .Greater } else { .Equal }
+    })
+    doc.links.sort_by({ a, b =>
+        if a.start > b.start { .Less } else if a.start < b.start { .Greater } else { .Equal }
+    })
+    doc.emphasis.sort_by({ a, b =>
+        if a.start > b.start { .Less } else if a.start < b.start { .Greater } else { .Equal }
+    })
+    doc.strong.sort_by({ a, b =>
+        if a.start > b.start { .Less } else if a.start < b.start { .Greater } else { .Equal }
+    })
+    doc.tables.sort_by({ a, b =>
+        if a.start > b.start { .Less } else if a.start < b.start { .Greater } else { .Equal }
+    })
+    doc.list_item_texts.sort_by({ a, b =>
+        if a.start > b.start { .Less } else if a.start < b.start { .Greater } else { .Equal }
+    })
+    doc.header_texts.sort_by({ a, b =>
+        if a.start > b.start { .Less } else if a.start < b.start { .Greater } else { .Equal }
+    })
+
+    doc
+}
+
+priv fn is_link_ref_definition_line(bs: [u8], p: u64, end: u64) -> bool {
+    if p + 4 > end || bs[p] != 91 {
+        return false
+    }
+    let q = p + 1
+    let has_non_ws = false
+    while q < end && bs[q] != 93 {
+        if bs[q] == 92 && q + 1 < end {
+            has_non_ws = true
+            q += 2
+            continue
+        }
+        if bs[q] == 91 {
+            return false
+        }
+        if bs[q] != 32 && bs[q] != 9 {
+            has_non_ws = true
+        }
+        q += 1
+    }
+    if !has_non_ws || q + 1 >= end || bs[q] != 93 || bs[q + 1] != 58 {
+        return false
+    }
+    let r = q + 2
+    while r < end && (bs[r] == 32 || bs[r] == 9) {
+        r += 1
+    }
+    r < end
+}
+
+priv fn close_para_if_open(text: str, mut in_para: bool, para_start: u64, para_end: u64, mut para_in_list_idx: Option<u64>, mut lists: Vec<ActiveList>, mut doc: ParsedDoc) {
+    if in_para {
+        scan_inlines(text, para_start, para_end, mut doc)
+        if (para_in_list_idx) is .Some(li) {
+            if li < lists.len() {
+                doc.list_item_texts.push(ListItemTextPos { start: para_start, end: para_end, is_empty: false })
+            }
+        }
+        in_para = false
+        para_in_list_idx = .None
+    }
+}
+
+priv fn emit_active_list_item(al: ActiveList, mut doc: ParsedDoc) {
+    if al.has_active_item {
+        doc.list_items.push(TextRange { start: al.active_item_start, end: al.active_item_last_end })
+        if al.active_item_empty {
+            doc.list_item_texts.push(ListItemTextPos { start: al.active_item_start, end: al.active_item_last_end, is_empty: true })
+        }
+    }
+}
+
+priv fn close_active_list(mut lists: Vec<ActiveList>, mut doc: ParsedDoc) {
+    let last = lists.len() - 1
+    let al = lists[last]
+    lists.truncate(last)
+    emit_active_list_item(al, mut doc)
+    doc.lists.push(TextRange { start: al.start, end: al.last_end })
+}

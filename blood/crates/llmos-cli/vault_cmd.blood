@@ -536,8 +536,51 @@ pub fn cmd_file_inbox(values: Values) -> Outcome needs {
     Outcome.text(msg)
 }
 
-pub fn cmd_source_add(_values: Values) -> Outcome fails { CliError } {
-    fail CliError.Expected { message: "unimplemented command: source add" }
+pub fn cmd_source_add(values: Values) -> Outcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Dns,
+    std.sys.Process,
+    std.sys.Clock,
+} fails { CliError } {
+    let vault = values.get_str("vault") ?? "llmos"
+    let root = require_llmos_only(vault)?
+    let source = values.get_str("source") ?? ""
+    let opts = llmos_sources.CaptureOptions {
+        origin: values.get_str("origin")
+        licence: values.get_str("licence")
+    }
+    let today = host_today()
+    let raw_mineru = match std.sys.Env.var("LLMOS_MINERU") {
+        .Some(v) if !v.is_empty() => v
+        _ => "mineru-kit"
+    }
+    let mineru_cmd = llmos_core.root.expand_user(raw_mineru, host_home())
+    let res = provide {
+        llmos_sources.Fetcher.Live
+        llmos_sources.HtmlExtractor.Live
+        LiveMineruPdfConverter(mineru_cmd)
+        RealSourcesFrontmatter
+    } {
+        llmos_sources.capture_source(root, source, opts, today, "defuddle") catch {
+            llmos_sources.BlockedUrl { msg } => fail CliError.Expected { message: msg }
+            llmos_sources.SourceRefused { msg } => fail CliError.Expected { message: msg }
+        }
+    }
+    let extra = std.text.Builder.new()
+    for line in res.skipped {
+        extra.push_str("\nSkipped image: $line")
+    }
+    for line in res.warnings {
+        extra.push_str("\nWarning: $line")
+    }
+    let suffix = extra.finish()
+    let msg = if res.status == "captured" {
+        "Captured: ${res.source_id} -> ${res.folder} (${res.figures} figures)$suffix"
+    } else {
+        "Already captured: ${res.source_id} at ${res.folder}; nothing changed."
+    }
+    Outcome.text(msg)
 }
 
 pub fn cmd_claims_lint(values: Values) -> Outcome needs { std.sys.Env, std.sys.Fs } fails { CliError } {
@@ -560,8 +603,130 @@ pub fn cmd_claims_lint(values: Values) -> Outcome needs { std.sys.Env, std.sys.F
     }
 }
 
-pub fn cmd_fmt(_values: Values) -> Outcome fails { CliError } {
-    fail CliError.Expected { message: "unimplemented command: fmt" }
+priv fn select_fmt_notes(all: [str], given: [str]) -> Vec<str> fails { CliError } {
+    let chosen: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for raw in given {
+        let bare = raw.clone()
+        if bare.starts_with("./") {
+            bare = bare[2..bare.len()].clone()
+        }
+        while bare.ends_with("/") {
+            bare = bare[0..(bare.len() - 1)].clone()
+        }
+        let hits: Vec<str> = []
+        let md_bare = "$bare.md"
+        let dir_prefix = "$bare/"
+        for note in all {
+            if note == bare || note == md_bare || note.starts_with(dir_prefix) {
+                hits.push(note.clone())
+            }
+        }
+        if hits.is_empty() {
+            fail CliError.Expected { message: "'$raw' is not a note or a folder of notes in the vault" }
+        }
+        for h in hits {
+            if !seen.contains(h) {
+                let _ = seen.insert(h.clone())
+                chosen.push(h.clone())
+            }
+        }
+    }
+    chosen
+}
+
+pub fn cmd_fmt(values: Values) -> Outcome needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+} fails { CliError } {
+    let vault = values.get_str("vault") ?? "llmos"
+    let root = resolve_cli_root(vault)?
+    let check_only = values.get_bool("check")
+    let given = values.get_list("paths") ?? []
+
+    let settings_rel = ".obsidian/plugins/obsidian-linter/data.json"
+    let settings_path = std.path.join(root, settings_rel)
+    let raw_cfg = std.sys.Fs.read_text(settings_path) catch {
+        std.sys.IoError { .. } => fail CliError.Expected {
+            message: "this vault has no Obsidian Linter settings ($settings_rel); install the plugin and save its settings once"
+        }
+        std.Malformed { .. } => fail CliError.Expected { message: "$settings_rel is not valid UTF-8" }
+    }
+    let cfg = llmos_fmt.load_config_json(raw_cfg) catch {
+        llmos_fmt.ConfigError { msg } => fail CliError.Expected { message: msg }
+    }
+
+    let walked = llmos_vault.walk_vault(root) catch {
+        e => fail map_vault_error(e)
+    }
+    let all_md: Vec<str> = []
+    for p in walked {
+        if p.ends_with(".md") {
+            all_md.push(p.clone())
+        }
+    }
+    let targets = if given.is_empty() { all_md } else { select_fmt_notes(all_md.view_of(), given.view_of())? }
+
+    let linted: u64 = 0
+    let skipped: u64 = 0
+    let changed: Vec<str> = []
+    let failed: Vec<(str, str)> = []
+
+    for rel in targets {
+        if llmos_fmt.skip_reason(rel, cfg).is_some() {
+            skipped += 1
+            continue
+        }
+        linted += 1
+        if check_only {
+            let check_res: Result<bool, CliError> = try {
+                let vf = llmos_vault.resolve_in_vault(root, rel) catch {
+                    e => fail map_vault_error(e)
+                }
+                let text = llmos_vault.read_text_file(vf) catch {
+                    e => fail map_vault_error(e)
+                }
+                let out = llmos_fmt.settle(text, cfg) catch {
+                    llmos_fmt.LintError { msg } => fail CliError.Expected { message: msg }
+                }
+                .Ok(out != text)
+            } catch {
+                err => .Err(err)
+            }
+            match check_res {
+                .Ok(true) => changed.push(rel.clone())
+                .Ok(false) => ()
+                .Err(err) => failed.push((rel.clone(), error_message(err)))
+            }
+        } else {
+            let rw_res: Result<bool, str> = provide { CoreNoteLock, CoreDirtySink } {
+                let r = try llmos_vault.rewrite_note(root, rel) { text =>
+                    llmos_fmt.settle(text, cfg) catch {
+                        llmos_fmt.LintError { msg } => fail llmos_vault.VaultError.Other { message: msg }
+                    }
+                }
+                match r {
+                    .Ok(did) => .Ok(did)
+                    .Err(e) => .Err(e.message())
+                }
+            }
+            match rw_res {
+                .Ok(true) => changed.push(rel.clone())
+                .Ok(false) => ()
+                .Err(msg) => failed.push((rel.clone(), msg.clone()))
+            }
+        }
+    }
+
+    let dirty = check_only && !changed.is_empty()
+    let exit_code: u8 = if dirty || !failed.is_empty() { 1 } else { 0 }
+    Outcome.json_with_exit(
+        encode_fmt_report(check_only, linted, changed.view_of(), skipped, failed.view_of()),
+        exit_code,
+    )
 }
 
 pub fn cmd_daily_get_or_create(values: Values) -> Outcome needs {

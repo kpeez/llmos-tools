@@ -1,0 +1,782 @@
+namespace llmos_sources
+
+@derive(std.Eq, std.Show)
+pub struct SourceRefused {
+    pub msg: str,
+}
+
+@derive(std.Eq, std.Show)
+pub struct BlockedUrl {
+    pub msg: str,
+}
+
+pub struct Fetched {
+    pub status: u16,
+    pub url: str,
+    pub content_type: str,
+    pub body: Vec<u8>,
+}
+
+pub shareable service Fetcher {
+    fn fetch(url: str) -> Fetched fails { BlockedUrl, SourceRefused };
+}
+
+pub const MAX_REDIRECTS: u64 = 5
+pub const MAX_BODY_BYTES: u64 = 52428800 // 50 MiB
+pub const FETCH_TIMEOUT_NS: u64 = 60000000000 // 60s
+
+pub struct ParsedUrl {
+    pub scheme: str, // lowercase, without ':'
+    pub host: str,   // lowercase, brackets stripped for IPv6
+    pub port: u16,   // explicit or default (80/443)
+    pub explicit_port: bool,
+    pub path: str,
+    pub query: str,
+    pub fragment: str,
+    pub href: str,
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 { b + 32 } else { b }
+}
+
+pub fn to_ascii_lower(s: str) -> str {
+    let bs: [u8] = s
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    for i in 0..bs.len {
+        out.push_byte(ascii_lower_byte(bs[i]))
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn is_scheme_char(b: u8, first: bool) -> bool {
+    let is_alpha = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+    if first {
+        is_alpha
+    } else {
+        is_alpha || (b >= 48 && b <= 57) || b == 43 || b == 45 || b == 46
+    }
+}
+
+priv fn rebuild_href(scheme: str, host_raw: str, explicit_port: bool, port: u16, path: str, query: str, fragment: str) -> str {
+    let is_default = (scheme == "http" && port == 80) || (scheme == "https" && port == 443)
+    let out = std.bytes.Bytes.new()
+    out.push_str(scheme)
+    out.push_str("://")
+    if host_raw.contains(":") && !host_raw.starts_with("[") {
+        out.push_byte(91)
+        out.push_str(host_raw)
+        out.push_byte(93)
+    } else {
+        out.push_str(host_raw)
+    }
+    if explicit_port && !is_default {
+        out.push_byte(58)
+        out.push_u64(port.to_u64())
+    }
+    if path.is_empty() {
+        out.push_byte(47)
+    } else {
+        out.push_str(path)
+    }
+    if !query.is_empty() {
+        out.push_byte(63)
+        out.push_str(query)
+    }
+    if !fragment.is_empty() {
+        out.push_byte(35)
+        out.push_str(fragment)
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn normalize_url_path(path: str) -> str {
+    if path.is_empty() {
+        return "/"
+    }
+    let bs: [u8] = path
+    let segs: Vec<str> = []
+    let trailing_slash = bs[bs.len - 1] == 47
+    let i: u64 = 0
+    while i < bs.len {
+        while i < bs.len && bs[i] == 47 {
+            i += 1
+        }
+        let s = i
+        while i < bs.len && bs[i] != 47 {
+            i += 1
+        }
+        if i > s {
+            let sv: view str = path[s..i]
+            let seg = sv.to_owned()
+            if seg == "." {
+                continue
+            } else if seg == ".." {
+                if !segs.is_empty() {
+                    segs.truncate(segs.len() - 1)
+                }
+            } else {
+                segs.push(seg)
+            }
+        }
+    }
+    if segs.is_empty() {
+        return "/"
+    }
+    let out = std.bytes.Bytes.new()
+    for seg in segs {
+        out.push_byte(47)
+        out.push_str(seg)
+    }
+    if trailing_slash || path.ends_with("/.") || path.ends_with("/..") {
+        out.push_byte(47)
+    }
+    out.to_str() catch { std.Malformed { .. } => path.clone() }
+}
+
+pub fn parse_url(raw: str) -> Option<ParsedUrl> {
+    let trimmed = raw.trim()
+    let bs: [u8] = trimmed
+    let n = bs.len
+    if n < 3 {
+        return .None
+    }
+    // Parse scheme
+    let colon: Option<u64> = .None
+    for i in 0..n {
+        if bs[i] == 58 {
+            if i > 0 { colon = .Some(i) }
+            break
+        }
+        if !is_scheme_char(bs[i], i == 0) {
+            break
+        }
+    }
+    let .Some(cpos) = colon else { return .None }
+    let sv: view str = trimmed[0..cpos]
+    let scheme = to_ascii_lower(sv.to_owned())
+    let p = cpos + 1
+    if p + 1 >= n || bs[p] != 47 || bs[p + 1] != 47 {
+        // Non-authority URL (e.g. file:///etc/passwd or mailto:...)
+        if scheme == "http" || scheme == "https" {
+            return .None
+        }
+        let rest_v: view str = trimmed[p..n]
+        return .Some(ParsedUrl {
+            scheme,
+            host: "",
+            port: 0,
+            explicit_port: false,
+            path: rest_v.to_owned(),
+            query: "",
+            fragment: "",
+            href: trimmed.clone(),
+        })
+    }
+    p += 2
+
+    // Non-http(s) URL with empty authority (e.g. `file:///etc/passwd`)
+    if (scheme != "http" && scheme != "https") && (p >= n || bs[p] == 47) {
+        let rest_v: view str = trimmed[p..n]
+        return .Some(ParsedUrl {
+            scheme,
+            host: "",
+            port: 0,
+            explicit_port: false,
+            path: rest_v.to_owned(),
+            query: "",
+            fragment: "",
+            href: trimmed.clone(),
+        })
+    }
+
+    // Authority runs until '/', '?', '#', or end
+    let auth_end = p
+    while auth_end < n && bs[auth_end] != 47 && bs[auth_end] != 63 && bs[auth_end] != 35 {
+        auth_end += 1
+    }
+    // Strip userinfo (up to last '@')
+    let host_start = p
+    for j in p..auth_end {
+        if bs[j] == 64 {
+            host_start = j + 1
+        }
+    }
+    if host_start >= auth_end {
+        return .None
+    }
+    let host = ""
+    let port: u16 = if scheme == "https" { 443 } else if scheme == "http" { 80 } else { 0 }
+    let explicit_port = false
+    if bs[host_start] == 91 {
+        // IPv6 literal [...]
+        let rb: Option<u64> = .None
+        for j in (host_start + 1)..auth_end {
+            if bs[j] == 93 {
+                rb = .Some(j)
+                break
+            }
+        }
+        let .Some(rpos) = rb else { return .None }
+        let hv: view str = trimmed[(host_start + 1)..rpos]
+        host = to_ascii_lower(hv.to_owned())
+        if ipv6_groups(host).is_none() {
+            return .None
+        }
+        if rpos + 1 < auth_end {
+            if bs[rpos + 1] != 58 {
+                return .None
+            }
+            let pv: view str = trimmed[(rpos + 2)..auth_end]
+            let ps = pv.to_owned()
+            if !ps.is_empty() {
+                let pnum = std.num.parse_u64(ps) catch {
+                    std.Malformed { .. } => return .None,
+                    std.Overflow { .. } => return .None,
+                }
+                if pnum > 65535 { return .None }
+                port = pnum.to_u16()
+                explicit_port = true
+            }
+        }
+    } else {
+        // Hostname or IPv4 literal
+        let h_end = auth_end
+        let pcolon: Option<u64> = .None
+        for j in host_start..auth_end {
+            if bs[j] == 58 {
+                pcolon = .Some(j)
+                h_end = j
+                break
+            }
+            let b = bs[j]
+            // Reject illegal host chars (spaces, control chars, etc.)
+            if b <= 32 || b == 127 || b == 92 || b == 91 || b == 93 || b == 37 {
+                return .None
+            }
+        }
+        if h_end == host_start {
+            return .None
+        }
+        let hv: view str = trimmed[host_start..h_end]
+        host = to_ascii_lower(hv.to_owned())
+        if pcolon is .Some(pc) {
+            let pv: view str = trimmed[(pc + 1)..auth_end]
+            let ps = pv.to_owned()
+            if !ps.is_empty() {
+                let pnum = std.num.parse_u64(ps) catch {
+                    std.Malformed { .. } => return .None,
+                    std.Overflow { .. } => return .None,
+                }
+                if pnum > 65535 { return .None }
+                port = pnum.to_u16()
+                explicit_port = true
+            }
+        }
+    }
+
+    // Path, query, fragment
+    let path_start = auth_end
+    let q_pos: Option<u64> = .None
+    let f_pos: Option<u64> = .None
+    for j in path_start..n {
+        if bs[j] == 63 && q_pos.is_none() {
+            q_pos = .Some(j)
+        } else if bs[j] == 35 {
+            f_pos = .Some(j)
+            break
+        }
+    }
+    let path_end = match (q_pos, f_pos) {
+        (.Some(q), _) => q,
+        (.None, .Some(f)) => f,
+        (.None, .None) => n,
+    }
+    let raw_path = if path_end > path_start {
+        let pv: view str = trimmed[path_start..path_end]
+        pv.to_owned()
+    } else {
+        "/"
+    }
+    let path = normalize_url_path(raw_path)
+    let query = match (q_pos, f_pos) {
+        (.Some(q), .Some(f)) if f > q + 1 => {
+            let qv: view str = trimmed[(q + 1)..f]
+            qv.to_owned()
+        },
+        (.Some(q), .None) if n > q + 1 => {
+            let qv: view str = trimmed[(q + 1)..n]
+            qv.to_owned()
+        },
+        _ => "",
+    }
+    let fragment = match f_pos {
+        .Some(f) if n > f + 1 => {
+            let fv: view str = trimmed[(f + 1)..n]
+            fv.to_owned()
+        },
+        _ => "",
+    }
+    let href = rebuild_href(scheme, host, explicit_port, port, path, query, fragment)
+    .Some(ParsedUrl { scheme, host, port, explicit_port, path, query, fragment, href })
+}
+
+pub fn clean_url(url: str) -> Option<str> {
+    let .Some(u) = parse_url(url) else { return .None }
+    if u.scheme != "http" && u.scheme != "https" {
+        return .Some(u.href)
+    }
+    .Some(rebuild_href(u.scheme, u.host, u.explicit_port, u.port, u.path, u.query, ""))
+}
+
+pub fn resolve_url(href: str, base: str) -> Option<str> {
+    let h = href.trim()
+    if h.is_empty() {
+        return clean_url(base)
+    }
+    if (parse_url(h)) is .Some(abs) {
+        return .Some(abs.href)
+    }
+    let .Some(b) = parse_url(base) else { return .None }
+    if h.starts_with("//") {
+        return match parse_url("${b.scheme}:$h") {
+            .Some(u) => .Some(u.href),
+            .None => .None,
+        }
+    }
+    if h.starts_with("#") {
+        let fv: view str = h[1..h.len()]
+        return .Some(rebuild_href(b.scheme, b.host, b.explicit_port, b.port, b.path, b.query, fv.to_owned()))
+    }
+    if h.starts_with("?") {
+        let qv: view str = h[1..h.len()]
+        return .Some(rebuild_href(b.scheme, b.host, b.explicit_port, b.port, b.path, qv.to_owned(), ""))
+    }
+    // Separate path, query, fragment from h
+    let hbs: [u8] = h
+    let hn = hbs.len
+    let q_pos: Option<u64> = .None
+    let f_pos: Option<u64> = .None
+    for j in 0..hn {
+        if hbs[j] == 63 && q_pos.is_none() { q_pos = .Some(j) }
+        else if hbs[j] == 35 { f_pos = .Some(j)
+        break }
+    }
+    let p_end = match (q_pos, f_pos) {
+        (.Some(q), _) => q,
+        (.None, .Some(f)) => f,
+        (.None, .None) => hn,
+    }
+    let pv: view str = h[0..p_end]
+    let rel_path = pv.to_owned()
+    let query = match (q_pos, f_pos) {
+        (.Some(q), .Some(f)) if f > q + 1 => {
+            let qv: view str = h[(q + 1)..f]
+            qv.to_owned()
+        },
+        (.Some(q), .None) if hn > q + 1 => {
+            let qv: view str = h[(q + 1)..hn]
+            qv.to_owned()
+        },
+        _ => "",
+    }
+    let fragment = match f_pos {
+        .Some(f) if hn > f + 1 => {
+            let fv: view str = h[(f + 1)..hn]
+            fv.to_owned()
+        },
+        _ => "",
+    }
+    let new_path = if rel_path.starts_with("/") {
+        normalize_url_path(rel_path)
+    } else {
+        // Directory of b.path
+        let bbs: [u8] = b.path
+        let last_slash: u64 = 0
+        for j in 0..bbs.len {
+            if bbs[j] == 47 { last_slash = j }
+        }
+        let dir_v: view str = b.path[0..(last_slash + 1)]
+        normalize_url_path("${dir_v.to_owned()}$rel_path")
+    }
+    .Some(rebuild_href(b.scheme, b.host, b.explicit_port, b.port, new_path, query, fragment))
+}
+
+// ---------- IPv4 & IPv6 SSRF checks (exact port of sources.ts:72-148) ----------
+
+// Strict dotted-quad IPv4 parser (0..=255, no leading zeros except single '0')
+pub fn ipv4_number(addr: str) -> Option<u64> {
+    let bs: [u8] = addr
+    let n = bs.len
+    if n < 7 || n > 15 {
+        return .None
+    }
+    let total: u64 = 0
+    let parts: u64 = 0
+    let i: u64 = 0
+    loop {
+        if parts >= 4 || i >= n {
+            return .None
+        }
+        let s = i
+        while i < n && bs[i] >= 48 && bs[i] <= 57 {
+            i += 1
+        }
+        let dlen = i - s
+        if dlen == 0 || dlen > 3 {
+            return .None
+        }
+        if dlen > 1 && bs[s] == 48 {
+            return .None
+        }
+        let dv: view str = addr[s..i]
+        let val = std.num.parse_u64(dv.to_owned()) catch {
+            std.Malformed { .. } => return .None,
+            std.Overflow { .. } => return .None,
+        }
+        if val > 255 {
+            return .None
+        }
+        total = total * 256 + val
+        parts += 1
+        if i == n {
+            break
+        }
+        if bs[i] != 46 {
+            return .None
+        }
+        i += 1
+    }
+    if parts == 4 { .Some(total) } else { .None }
+}
+
+priv fn parse_hex_group(s: str) -> Option<u16> {
+    let bs: [u8] = s
+    if bs.len == 0 || bs.len > 4 {
+        return .None
+    }
+    let val: u64 = 0
+    for i in 0..bs.len {
+        let .Some(nib) = std.enc.hex_nibble(bs[i]) else { return .None }
+        val = val * 16 + nib.to_u64()
+    }
+    .Some(val.to_u16())
+}
+
+// Parse IPv6 address (strips optional %zone) into 8 16-bit groups.
+pub fn ipv6_groups(addr: str) -> Option<Vec<u16>> {
+    let bare = addr.clone()
+    let bs0: [u8] = addr
+    for i in 0..bs0.len {
+        if bs0[i] == 37 {
+            let bv: view str = addr[0..i]
+            bare = bv.to_owned()
+            break
+        }
+    }
+    if bare.is_empty() || !bare.contains(":") {
+        return .None
+    }
+    // Convert trailing dotted IPv4 (e.g. ::ffff:127.0.0.1) to two hex groups
+    let text = bare
+    let bbs: [u8] = bare
+    let last_colon: u64 = 0
+    let has_dot = false
+    for i in 0..bbs.len {
+        if bbs[i] == 58 { last_colon = i }
+        if bbs[i] == 46 { has_dot = true }
+    }
+    if has_dot {
+        let tv: view str = bare[(last_colon + 1)..bbs.len]
+        let .Some(v4) = ipv4_number(tv.to_owned()) else { return .None }
+        let hi = v4 / 65536
+        let lo = v4 % 65536
+        let prefix_v: view str = bare[0..(last_colon + 1)]
+        let hi_b = std.bytes.Bytes.new()
+        hi_b.push_hex(hi, 4, .Lower)
+        hi_b.push_byte(58)
+        hi_b.push_hex(lo, 4, .Lower)
+        let suf = hi_b.to_str() catch { std.Malformed { .. } => return .None }
+        text = "${prefix_v.to_owned()}$suf"
+    }
+    // Split on at most one "::"
+    let tbs: [u8] = text
+    let dcolon: Option<u64> = .None
+    let j: u64 = 0
+    while j + 1 < tbs.len {
+        if tbs[j] == 58 && tbs[j + 1] == 58 {
+            if dcolon.is_some() {
+                return .None
+            }
+            dcolon = .Some(j)
+            j += 2
+            continue
+        }
+        j += 1
+    }
+    let left: Vec<u16> = []
+    let right: Vec<u16> = []
+    if dcolon is .Some(dc) {
+        if dc > 0 {
+            let lv: view str = text[0..dc]
+            for seg in lv.to_owned().split(":") {
+                let .Some(g) = parse_hex_group(seg) else { return .None }
+                left.push(g)
+            }
+        }
+        if dc + 2 < tbs.len {
+            let rv: view str = text[(dc + 2)..tbs.len]
+            for seg in rv.to_owned().split(":") {
+                let .Some(g) = parse_hex_group(seg) else { return .None }
+                right.push(g)
+            }
+        }
+        if left.len() + right.len() >= 8 {
+            return .None
+        }
+        let fill = 8 - left.len() - right.len()
+        for _ in 0..fill {
+            left.push(0)
+        }
+        for g in right {
+            left.push(g)
+        }
+        return .Some(left)
+    }
+    for seg in text.split(":") {
+        let .Some(g) = parse_hex_group(seg) else { return .None }
+        left.push(g)
+    }
+    if left.len() == 8 { .Some(left) } else { .None }
+}
+
+// Also reject RFC / inet_aton numeric IPv4 literals: 1-4 dot-separated labels
+// (ignoring one trailing dot) where every label is decimal/octal digits or 0x hex.
+priv fn is_numeric_ip_literal(host: str) -> bool {
+    if ipv4_number(host).is_some() || ipv6_groups(host).is_some() {
+        return true
+    }
+    let trimmed = if host.ends_with(".") {
+        let tv: view str = host[0..(host.len() - 1)]
+        tv.to_owned()
+    } else {
+        host.clone()
+    }
+    if trimmed.is_empty() {
+        return false
+    }
+    let labels: u64 = 0
+    for seg in trimmed.split(".") {
+        labels += 1
+        if labels > 4 || seg.is_empty() {
+            return false
+        }
+        let sbs: [u8] = seg
+        let is_hex = sbs.len > 2 && sbs[0] == 48 && (sbs[1] == 120 || sbs[1] == 88)
+        if is_hex {
+            for i in 2..sbs.len {
+                if std.enc.hex_nibble(sbs[i]).is_none() {
+                    return false
+                }
+            }
+        } else {
+            for i in 0..sbs.len {
+                if sbs[i] < 48 || sbs[i] > 57 {
+                    return false
+                }
+            }
+        }
+    }
+    labels >= 1 && labels <= 4
+}
+
+priv fn in_ipv4_cidr(v4: u64, b0: u64, b1: u64, b2: u64, b3: u64, bits: u64) -> bool {
+    let base = ((b0 * 256 + b1) * 256 + b2) * 256 + b3
+    let shift = 32 - bits
+    (v4 >> shift) == (base >> shift)
+}
+
+pub fn is_local_address(address: str) -> bool {
+    if (ipv4_number(address)) is .Some(v4) {
+        return in_ipv4_cidr(v4, 0, 0, 0, 0, 8)
+            || in_ipv4_cidr(v4, 10, 0, 0, 0, 8)
+            || in_ipv4_cidr(v4, 100, 64, 0, 0, 10)
+            || in_ipv4_cidr(v4, 127, 0, 0, 0, 8)
+            || in_ipv4_cidr(v4, 169, 254, 0, 0, 16)
+            || in_ipv4_cidr(v4, 172, 16, 0, 0, 12)
+            || in_ipv4_cidr(v4, 192, 168, 0, 0, 16)
+            || in_ipv4_cidr(v4, 198, 18, 0, 0, 15)
+            || in_ipv4_cidr(v4, 224, 0, 0, 0, 3)
+    }
+    let .Some(groups) = ipv6_groups(address) else {
+        return true
+    }
+    let first = groups[0]
+    let second = groups[1]
+    if (first & 0xE000u16) != 0x2000u16 {
+        return true
+    }
+    first == 0x2002u16 || (first == 0x2001u16 && (second == 0u16 || second == 0x0DB8u16))
+}
+
+// Validates that `url` is http(s) on a named host resolving exclusively to public IPs.
+// Returns the resolved public IPs so live curl can pin `--resolve host:port:ip` (no DNS TOCTOU).
+pub fn assert_public_url(url: str) -> Vec<str> needs { std.sys.Dns } fails { BlockedUrl } {
+    let .Some(parsed) = parse_url(url) else {
+        fail BlockedUrl { msg: "$url is not an http or https URL." }
+    }
+    if parsed.scheme != "http" && parsed.scheme != "https" {
+        fail BlockedUrl { msg: "$url is not an http or https URL." }
+    }
+    if is_numeric_ip_literal(parsed.host) {
+        fail BlockedUrl { msg: "$url names an IP address, not a host." }
+    }
+    let addrs = std.sys.Dns.resolve(parsed.host) catch {
+        _ => fail BlockedUrl { msg: "$url resolves to a local or private address." },
+    }
+    if addrs.is_empty() {
+        fail BlockedUrl { msg: "$url resolves to a local or private address." }
+    }
+    for addr in addrs {
+        if is_local_address(addr) {
+            fail BlockedUrl { msg: "$url resolves to a local or private address." }
+        }
+    }
+    addrs
+}
+
+// ---------- Live curl --resolve fetcher (fixes DNS-rebinding TOCTOU) ----------
+
+priv fn parse_http_headers(raw_hdrs: str) -> (u16, str, str) {
+    // Returns (status, content_type, location) from the last response block
+    let status: u16 = 0
+    let ctype = ""
+    let loc = ""
+    let at: u64 = 0
+    while at < raw_hdrs.len() {
+        let start = at
+        let end = std.bytes.next_line(raw_hdrs, mut at)
+        let lv: view str = raw_hdrs[start..end]
+        let line = lv.to_owned()
+        if line.starts_with("HTTP/") {
+            status = 0
+            ctype = ""
+            loc = ""
+            if (try line.find(" ")) is .Ok(sp) {
+                let rest_v: view str = line[(sp + 1)..line.len()]
+                let rest = rest_v.to_owned()
+                let code_str = if (try rest.find(" ")) is .Ok(sp2) {
+                    let cv: view str = rest[0..sp2]
+                    cv.to_owned()
+                } else {
+                    rest
+                }
+                let code = std.num.parse_u64(code_str) catch {
+                    std.Malformed { .. } => 0,
+                    std.Overflow { .. } => 0,
+                }
+                status = code.to_u16()
+            }
+            continue
+        }
+        if (try line.find(":")) is .Ok(cp) {
+            let kv: view str = line[0..cp]
+            let key = to_ascii_lower(kv.to_owned().trim())
+            let vv: view str = line[(cp + 1)..line.len()]
+            let val = vv.to_owned().trim()
+            if key == "content-type" {
+                ctype = val
+            } else if key == "location" {
+                loc = val
+            }
+        }
+    }
+    (status, ctype, loc)
+}
+
+pub fn live_fetch_curl(start_url: str, max_bytes: u64) -> Fetched needs { std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { BlockedUrl, SourceRefused } {
+    let url = start_url.clone()
+    let pid = std.sys.Process.pid()
+    let now = std.sys.Clock.now()
+    for hops in 0..(MAX_REDIRECTS + 1) {
+        let ips = assert_public_url(url)?
+        let .Some(parsed) = parse_url(url) else {
+            fail BlockedUrl { msg: "$url is not an http or https URL." }
+        }
+        let ip = ips[0].clone()
+        let resolve_val = if ip.contains(":") {
+            "${parsed.host}:${parsed.port.to_u64()}:[$ip]"
+        } else {
+            "${parsed.host}:${parsed.port.to_u64()}:$ip"
+        }
+        let work = "/tmp/llmos-curl-$pid-$now-$hops"
+        std.sys.Fs.create_dir_mode(work, 448) catch {
+            std.sys.IoError { .. } => fail SourceRefused { msg: "could not create curl scratch directory" },
+        }
+        defer {
+            let _ = cleanup_tree(work)
+        }
+        let hdr_path = std.path.join(work, "resp.hdr")
+        let body_path = std.path.join(work, "resp.body")
+        let cmd = std.sys.Command {
+            program: "/usr/bin/curl",
+            args: [
+                "-sS",
+                "--proto", "=http,https",
+                "--max-redirs", "0",
+                "--max-time", "60",
+                "--max-filesize", "${max_bytes}",
+                "-A", "llmos source add",
+                "--resolve", resolve_val,
+                "-D", hdr_path.clone(),
+                "-o", body_path.clone(),
+                "--url", url.clone(),
+            ],
+            cwd: "",
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: FETCH_TIMEOUT_NS,
+        }
+        let out = std.sys.Process.run_status(cmd) catch {
+            std.sys.IoError { .. } => fail SourceRefused { msg: "could not fetch $start_url: curl invocation failed" },
+        }
+        if out.timed_out {
+            fail SourceRefused { msg: "could not fetch $start_url: timed out" }
+        }
+        if out.status != .Code(0) {
+            if out.status == .Code(63) || out.stderr.contains("Maximum file size exceeded") {
+                fail SourceRefused { msg: "$url is larger than $max_bytes bytes." }
+            }
+            fail SourceRefused { msg: "could not fetch $start_url: ${out.stderr.trim()}" }
+        }
+        let raw_hdrs = std.sys.Fs.read_text(hdr_path) catch {
+            std.sys.IoError { .. } => fail SourceRefused { msg: "could not fetch $start_url: missing response headers" },
+            std.Malformed { .. } => fail SourceRefused { msg: "could not fetch $start_url: invalid header encoding" },
+        }
+        let (status, ctype, loc) = parse_http_headers(raw_hdrs)
+        if status >= 300 && status < 400 && !loc.is_empty() {
+            if hops >= MAX_REDIRECTS {
+                fail SourceRefused { msg: "$start_url redirects more than $MAX_REDIRECTS times." }
+            }
+            let .Some(next_url) = resolve_url(loc, url) else {
+                fail SourceRefused { msg: "could not fetch $start_url: bad redirect Location '$loc'" }
+            }
+            url = next_url
+            continue
+        }
+        let body_bytes = std.sys.Fs.read(body_path) catch {
+            std.sys.IoError { .. } => fail SourceRefused { msg: "could not fetch $start_url: missing response body" },
+        }
+        if body_bytes.len() > max_bytes {
+            fail SourceRefused { msg: "$url is larger than $max_bytes bytes." }
+        }
+        return Fetched { status, url, content_type: ctype, body: body_bytes }
+    }
+    fail SourceRefused { msg: "$start_url redirects more than $MAX_REDIRECTS times." }
+}
+
+pub layer Fetcher.Live: Fetcher needs { std.sys.Dns, std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    fn fetch(url: str) -> Fetched fails { BlockedUrl, SourceRefused } {
+        live_fetch_curl(url, MAX_BODY_BYTES)?
+    }
+}

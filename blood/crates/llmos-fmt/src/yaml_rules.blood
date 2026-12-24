@@ -1,0 +1,1272 @@
+namespace llmos_fmt
+
+// ---------- YAML section helpers ----------
+
+priv fn get_yaml_slice(text: str) -> Option<(u64, u64)> {
+    // returns (0, end_of_closing_dashes)
+    if (is_yaml_match_at_start(text)) is .Some(ye) {
+        .Some((0, ye))
+    } else {
+        .None
+    }
+}
+
+priv fn is_yaml_value_start(bs: [u8], i: u64, in_flow: bool) -> bool {
+    if in_flow {
+        let p = i
+        while p > 0 && (bs[p - 1] == 32 || bs[p - 1] == 9) {
+            p -= 1
+        }
+        return p == 0 || bs[p - 1] == 91 || bs[p - 1] == 123 || bs[p - 1] == 44 || bs[p - 1] == 58 || bs[p - 1] == 10
+    }
+    let ls = line_start_of(bs, i)
+    let p = i
+    while p > ls && (bs[p - 1] == 32 || bs[p - 1] == 9) {
+        p -= 1
+    }
+    p == ls || bs[p - 1] == 58 || bs[p - 1] == 45
+}
+
+// Strict validation for malformed YAML frontmatter constructs that `obsidian-linter`
+// rejects in `loadYAML` (unclosed flow sequences/maps, unexpected trailing tokens after
+// closed flow/quoted values, and unclosed quoted strings).
+priv fn validate_yaml_frontmatter(yaml_body: str) fails { LintError } {
+    let bs: [u8] = yaml_body
+    let n = bs.len
+    let i: u64 = 0
+    let flow_stack: Vec<u8> = []
+    while i < n {
+        let ch = bs[i]
+        // Single-quoted string (only when starting a YAML value or key)
+        if ch == 39 && is_yaml_value_start(bs, i, !flow_stack.is_empty()) {
+            i += 1
+            let closed = false
+            while i < n {
+                if bs[i] == 39 {
+                    if i + 1 < n && bs[i + 1] == 39 {
+                        i += 2
+                        continue
+                    }
+                    closed = true
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            if !closed {
+                fail LintError { msg: "\"Dedupe YAML array values\" encountered an error in the YAML: missing closing single quote" }
+            }
+            if flow_stack.is_empty() {
+                while i < n && (bs[i] == 32 || bs[i] == 9) {
+                    i += 1
+                }
+                if i < n && bs[i] != 10 && bs[i] != 13 && bs[i] != 35 && bs[i] != 58 {
+                    fail LintError { msg: "\"Dedupe YAML array values\" encountered an error in the YAML: unexpected trailing content after quoted scalar" }
+                }
+            }
+            continue
+        }
+        // Double-quoted string (only when starting a YAML value or key)
+        if ch == 34 && is_yaml_value_start(bs, i, !flow_stack.is_empty()) {
+            i += 1
+            let closed = false
+            while i < n {
+                if bs[i] == 92 && i + 1 < n {
+                    i += 2
+                    continue
+                }
+                if bs[i] == 34 {
+                    closed = true
+                    i += 1
+                    break
+                }
+                i += 1
+            }
+            if !closed {
+                fail LintError { msg: "\"Dedupe YAML array values\" encountered an error in the YAML: missing closing double quote" }
+            }
+            if flow_stack.is_empty() {
+                while i < n && (bs[i] == 32 || bs[i] == 9) {
+                    i += 1
+                }
+                if i < n && bs[i] != 10 && bs[i] != 13 && bs[i] != 35 && bs[i] != 58 {
+                    fail LintError { msg: "\"Dedupe YAML array values\" encountered an error in the YAML: unexpected trailing content after quoted scalar" }
+                }
+            }
+            continue
+        }
+        // Skip block scalars (`|` / `>`) so quotes/brackets inside block text don't trip flow checks
+        if (ch == 124 || ch == 62) && i > 0 && (bs[i - 1] == 32 || bs[i - 1] == 9) {
+            let ls = line_start_of(bs, i)
+            let le = line_end_of(bs, i)
+            let q = i + 1
+            if q < le && (bs[q] == 45 || bs[q] == 43) { q += 1 }
+            if q < le && bs[q] >= 49 && bs[q] <= 57 { q += 1 }
+            while q < le && (bs[q] == 32 || bs[q] == 9) { q += 1 }
+            if flow_stack.is_empty() && (q == le || bs[q] == 35) {
+                let p = i
+                while p > ls && (bs[p - 1] == 32 || bs[p - 1] == 9) { p -= 1 }
+                if p > ls && bs[p - 1] == 58 {
+                    let indent: u64 = 0
+                    while ls + indent < le && bs[ls + indent] == 32 { indent += 1 }
+                    let cur = if le < n { le + 1 } else { n }
+                    while cur < n {
+                        let cle = line_end_of(bs, cur)
+                        if cur == cle || is_all_js_ws(yaml_body, cur, cle) {
+                            cur = if cle < n { cle + 1 } else { n }
+                            continue
+                        }
+                        let ci: u64 = 0
+                        while cur + ci < cle && bs[cur + ci] == 32 { ci += 1 }
+                        if ci > indent {
+                            cur = if cle < n { cle + 1 } else { n }
+                        } else {
+                            break
+                        }
+                    }
+                    i = cur
+                    continue
+                }
+            }
+        }
+        // Comment to end of line
+        if ch == 35 && (i == 0 || bs[i - 1] == 32 || bs[i - 1] == 9 || bs[i - 1] == 10) {
+            i = line_end_of(bs, i)
+            continue
+        }
+        // Flow opener when starting a value
+        if ch == 91 || ch == 123 {
+            let starts_flow = !flow_stack.is_empty()
+            if !starts_flow {
+                let p = i
+                let ls = line_start_of(bs, i)
+                while p > ls && (bs[p - 1] == 32 || bs[p - 1] == 9) { p -= 1 }
+                if p == ls || bs[p - 1] == 58 || bs[p - 1] == 45 {
+                    starts_flow = true
+                }
+            }
+            if starts_flow {
+                flow_stack.push(ch)
+                i += 1
+                continue
+            }
+        }
+        // Flow closer
+        if (ch == 93 || ch == 125) && !flow_stack.is_empty() {
+            let want: u8 = if ch == 93 { 91 } else { 123 }
+            let top = flow_stack[flow_stack.len() - 1]
+            if top != want {
+                fail LintError { msg: "\"Dedupe YAML array values\" encountered an error in the YAML: mismatched flow delimiter" }
+            }
+            flow_stack.truncate(flow_stack.len() - 1)
+            i += 1
+            if flow_stack.is_empty() {
+                while i < n && (bs[i] == 32 || bs[i] == 9) {
+                    i += 1
+                }
+                if i < n && bs[i] != 10 && bs[i] != 13 && bs[i] != 35 {
+                    fail LintError { msg: "\"Dedupe YAML array values\" encountered an error in the YAML: unexpected trailing content after flow collection" }
+                }
+            }
+            continue
+        }
+        i += 1
+    }
+    if !flow_stack.is_empty() {
+        fail LintError { msg: "\"Dedupe YAML array values\" encountered an error in the YAML: unclosed flow collection" }
+    }
+}
+
+priv fn format_yaml(text: str, f: (str) -> str) -> str {
+    let .Some((_, ye)) = get_yaml_slice(text) else {
+        return text.clone()
+    }
+    let old_v: view str = text[0..ye]
+    let old_yaml = old_v.to_owned()
+    let new_yaml = f(old_yaml)
+    if new_yaml == old_yaml {
+        return text.clone()
+    }
+    let rest: view str = text[ye..text.len()]
+    let out = std.bytes.Bytes.with_capacity(new_yaml.len() + rest.len())
+    out.push_str(new_yaml)
+    out.push_str(rest)
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}
+
+priv fn find_key_colon_in_line(bs: [u8], ls: u64, key_start: u64, le: u64) -> Option<u64> {
+    let _ = ls
+    let quote: u8 = 0
+    let i = key_start
+    while i < le {
+        let ch = bs[i]
+        if quote != 0 {
+            if ch == quote {
+                if quote == 34 {
+                    if i == 0 || bs[i - 1] != 92 {
+                        quote = 0
+                    }
+                } else if i + 1 < le && bs[i + 1] == 39 {
+                    i += 1
+                } else {
+                    quote = 0
+                }
+            }
+            i += 1
+            continue
+        }
+        if ch == 34 || ch == 39 {
+            quote = ch
+            i += 1
+            continue
+        }
+        if ch == 58 {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn strip_outer_quotes(s: str) -> str {
+    let bs: [u8] = s
+    if bs.len >= 2 && ((bs[0] == 34 && bs[bs.len - 1] == 34) || (bs[0] == 39 && bs[bs.len - 1] == 39)) {
+        let v: view str = s[1..(bs.len - 1)]
+        return v.to_owned()
+    }
+    s.clone()
+}
+
+priv fn is_value_escaped(s: str) -> bool {
+    let bs: [u8] = s
+    bs.len > 1 && ((bs[0] == 39 && bs[bs.len - 1] == 39) || (bs[0] == 34 && bs[bs.len - 1] == 34))
+}
+
+priv fn is_js_numeric(s: str) -> bool {
+    let trimmed = trim_js(s)
+    if trimmed.is_empty() {
+        return false
+    }
+    (try std.num.parse_f64(trimmed)).is_ok()
+}
+
+priv fn basic_escape_yaml_str(value: str, default_esc: str, force_escape: bool) -> str {
+    if is_value_escaped(value) {
+        return value.clone()
+    }
+    let has_sq = value.contains("'")
+    let has_dq = value.contains("\"")
+    let has_cs = value.contains(": ")
+    if !has_sq && !has_dq && !has_cs && !force_escape {
+        return value.clone()
+    }
+    if has_sq && has_dq {
+        return value.clone()
+    }
+    if has_sq {
+        return "\"$value\""
+    }
+    if has_dq {
+        return "'$value'"
+    }
+    "$default_esc$value$default_esc"
+}
+
+priv fn is_yaml_plain_scalar_string(value: str) -> bool {
+    if value.is_empty() {
+        return false
+    }
+    let bs: [u8] = value
+    let n = bs.len
+    let c0 = bs[0]
+    // Leading/trailing whitespace
+    if c0 == 32 || c0 == 9 || bs[n - 1] == 32 || bs[n - 1] == 9 {
+        return false
+    }
+    // YAML indicators at start
+    if c0 == 91 || c0 == 93 || c0 == 123 || c0 == 125 || c0 == 42 || c0 == 38
+        || c0 == 33 || c0 == 124 || c0 == 62 || c0 == 39 || c0 == 34
+        || c0 == 37 || c0 == 64 || c0 == 96 || c0 == 44 || c0 == 35
+    {
+        return false
+    }
+    if (c0 == 45 || c0 == 63 || c0 == 58) && (n == 1 || bs[1] == 32 || bs[1] == 9) {
+        return false
+    }
+    // Scan interior for ': ', trailing ':', ' #', control chars
+    for i in 0..n {
+        let ch = bs[i]
+        if ch < 32 && ch != 9 {
+            return false
+        }
+        if ch == 58 && (i + 1 == n || bs[i + 1] == 32 || bs[i + 1] == 9) {
+            return false
+        }
+        if ch == 35 && i > 0 && (bs[i - 1] == 32 || bs[i - 1] == 9) {
+            return false
+        }
+    }
+    // YAML 1.2 Core Schema non-string scalars
+    if value == "null" || value == "Null" || value == "NULL" || value == "~"
+        || value == "true" || value == "True" || value == "TRUE"
+        || value == "false" || value == "False" || value == "FALSE"
+        || value == ".nan" || value == ".NaN" || value == ".NAN"
+        || value == ".inf" || value == ".Inf" || value == ".INF"
+        || value == "+.inf" || value == "+.Inf" || value == "+.INF"
+        || value == "-.inf" || value == "-.Inf" || value == "-.INF"
+    {
+        return false
+    }
+    // Numeric scalar check (integer, octal, hex, float)
+    if is_yaml_numeric_core(value) {
+        return false
+    }
+    true
+}
+
+priv fn is_yaml_numeric_core(value: str) -> bool {
+    let bs: [u8] = value
+    let n = bs.len
+    if n == 0 {
+        return false
+    }
+    let i: u64 = 0
+    if bs[i] == 43 || bs[i] == 45 {
+        i += 1
+        if i == n { return false }
+    }
+    // 0x... or 0o...
+    if bs[i] == 48 && i + 1 < n && (bs[i + 1] == 120 || bs[i + 1] == 111) {
+        let is_hex = bs[i + 1] == 120
+        let j = i + 2
+        if j == n { return false }
+        while j < n {
+            let c = bs[j]
+            let ok = if is_hex {
+                (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+            } else {
+                c >= 48 && c <= 55
+            }
+            if !ok { return false }
+            j += 1
+        }
+        return true
+    }
+    // Decimal int / float
+    let digits: u64 = 0
+    while i < n && bs[i] >= 48 && bs[i] <= 57 {
+        digits += 1
+        i += 1
+    }
+    if i < n && bs[i] == 46 {
+        i += 1
+        while i < n && bs[i] >= 48 && bs[i] <= 57 {
+            digits += 1
+            i += 1
+        }
+    }
+    if digits == 0 {
+        return false
+    }
+    if i < n && (bs[i] == 101 || bs[i] == 69) {
+        i += 1
+        if i < n && (bs[i] == 43 || bs[i] == 45) {
+            i += 1
+        }
+        let ed: u64 = 0
+        while i < n && bs[i] >= 48 && bs[i] <= 57 {
+            ed += 1
+            i += 1
+        }
+        if ed == 0 {
+            return false
+        }
+    }
+    i == n
+}
+
+priv fn yaml_quote_str(value: str, q: str, force: bool) -> str {
+    if !force && is_yaml_plain_scalar_string(value) {
+        return value.clone()
+    }
+    if q == "'" {
+        let esc = value.replace("'", "''")
+        return "'$esc'"
+    }
+    let bs: [u8] = value
+    let out = std.bytes.Bytes.with_capacity(bs.len + 4)
+    out.push_byte(34)
+    for i in 0..bs.len {
+        let ch = bs[i]
+        if ch == 92 {
+            out.push_str("\\\\")
+        } else if ch == 34 {
+            out.push_str("\\\"")
+        } else if ch == 10 {
+            out.push_str("\\n")
+        } else if ch == 13 {
+            out.push_str("\\r")
+        } else if ch == 9 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(ch)
+        }
+    }
+    out.push_byte(34)
+    out.to_str() catch { std.Malformed { .. } => value.clone() }
+}
+
+priv fn yaml_escape_if_needed(value: str, default_esc: str, force_escape: bool) -> str {
+    let basic = basic_escape_yaml_str(value, default_esc, force_escape)
+    // Check if basic parses back to the exact string `value` in YAML 1.2 Core Schema
+    if is_value_escaped(basic) {
+        let inner_v: view str = basic[1..(basic.len() - 1)]
+        let inner = inner_v.to_owned()
+        if basic.starts_with("'") && !inner.contains("'") {
+            return basic
+        }
+        if basic.starts_with("\"") && !inner.contains("\"") && !inner.contains("\\") {
+            return basic
+        }
+    } else if is_yaml_plain_scalar_string(basic) && basic == value {
+        return basic
+    }
+    let other_esc = if default_esc == "\"" { "'" } else { "\"" }
+    let w_def = yaml_quote_str(value, default_esc, force_escape)
+    let w_oth = yaml_quote_str(value, other_esc, force_escape)
+    if w_oth == value || w_oth.len() < w_def.len() {
+        w_oth
+    } else {
+        w_def
+    }
+}
+
+priv struct YamlTopEntry {
+    pub key: str,
+    pub raw_key: str,
+    pub line_start: u64,
+    pub indent_end: u64,
+    pub colon_pos: u64,
+    pub val_start: u64,
+    pub val_end: u64,
+    pub section_end: u64,
+}
+
+// Parse top-level YAML mapping entries inside "---\n...\n---"
+priv fn parse_top_yaml_entries(yaml: str) -> Vec<YamlTopEntry> {
+    let out: Vec<YamlTopEntry> = []
+    let bs: [u8] = yaml
+    let n = bs.len
+    if n < 7 {
+        return out
+    }
+    let start: u64 = 4
+    let end = n
+    if end >= 4 && bs[end - 3] == 45 && bs[end - 2] == 45 && bs[end - 1] == 45 {
+        end -= 3
+    }
+    let ls = start
+    while ls < end {
+        let le = line_end_of(bs, ls)
+        if ls == le || bs[ls] == 35 {
+            if le >= end { break }
+            ls = le + 1
+            continue
+        }
+        // top-level key starts at col 0 (no leading space/tab)
+        if bs[ls] != 32 && bs[ls] != 9 && bs[ls] != 45 {
+            if (find_key_colon_in_line(bs, ls, ls, le)) is .Some(colon) {
+                // Ensure colon is followed by space, tab, or EOL
+                if colon + 1 == le || bs[colon + 1] == 32 || bs[colon + 1] == 9 {
+                    let rk_v: view str = yaml[ls..colon]
+                    let raw_key = trim_end_js(rk_v.to_owned())
+                    let key = strip_outer_quotes(raw_key)
+                    let vs = colon + 1
+                    while vs < le && (bs[vs] == 32 || bs[vs] == 9) {
+                        vs += 1
+                    }
+                    // Find extent of this entry's value (subsequent indented lines, `- ` lines, or blank lines before next col-0 key)
+                    let cur_le = le
+                    let scan = if le < end { le + 1 } else { end }
+                    let val_end = le
+                    let has_inline_val = vs < le && bs[vs] != 35
+                    // Check if single-line flow sequence/map closes on same line or spans lines
+                    while scan < end {
+                        let sle = line_end_of(bs, scan)
+                        if sle == scan {
+                            // blank line — stop if next non-blank is col-0 non-dash
+                            let peek = if sle < end { sle + 1 } else { end }
+                            while peek < end {
+                                let ple = line_end_of(bs, peek)
+                                if ple > peek {
+                                    break
+                                }
+                                peek = if ple < end { ple + 1 } else { end }
+                            }
+                            if peek >= end {
+                                break
+                            }
+                            if bs[peek] == 32 || bs[peek] == 9 || bs[peek] == 45 {
+                                scan = if sle < end { sle + 1 } else { end }
+                                continue
+                            }
+                            break
+                        }
+                        if bs[scan] == 35 {
+                            break
+                        }
+                        if bs[scan] == 32 || bs[scan] == 9 || bs[scan] == 45 {
+                            val_end = sle
+                            scan = if sle < end { sle + 1 } else { end }
+                            continue
+                        }
+                        break
+                    }
+                    // Trim trailing comment-only lines from val_end? No, inline comment on value line is kept.
+                    // If empty inline value (just `key:`), val_end is key line end if no block children.
+                    let sec_end = if val_end < end && bs[val_end] == 10 { val_end + 1 } else { val_end }
+                    let _ = has_inline_val
+                    let _ = cur_le
+                    out.push(YamlTopEntry {
+                        key,
+                        raw_key,
+                        line_start: ls,
+                        indent_end: ls,
+                        colon_pos: colon,
+                        val_start: vs,
+                        val_end,
+                        section_end: sec_end,
+                    })
+                    ls = if val_end < end { val_end + 1 } else { end }
+                    continue
+                }
+            }
+        }
+        if le >= end { break }
+        ls = le + 1
+    }
+    out
+}
+
+// Get `disabled rules` from YAML frontmatter (matching getDisabledRules in rules.ts)
+pub fn get_disabled_rules(text: str) -> (Vec<str>, bool) {
+    let .Some((_, ye)) = get_yaml_slice(text) else {
+        return ([], false)
+    }
+    let yv: view str = text[0..ye]
+    let yaml = yv.to_owned()
+    let entries = parse_top_yaml_entries(yaml)
+    let disabled: Vec<str> = []
+    for i in 0..entries.len() {
+        let ev = entries.get_view(i)
+        if (ev) is .Some(e) {
+            if e.key == "disabled rules" {
+                let val_v: view str = yaml[e.val_start..e.val_end]
+                let raw_val = trim_end_js(val_v.to_owned())
+                if trim_js(raw_val).is_empty() {
+                    continue
+                }
+                let items = if raw_val.contains("\n") {
+                    parse_yaml_array_items(raw_val)
+                } else {
+                    parse_yaml_array_items(trim_js(raw_val))
+                }
+                for it in items {
+                    let s = strip_outer_quotes(trim_js(it))
+                    if s == "all" {
+                        return (["all"], true)
+                    }
+                    disabled.push(s)
+                }
+            }
+        }
+    }
+    (disabled, false)
+}
+
+pub fn is_rule_disabled(disabled: Vec<str>, alias: str) -> bool {
+    for i in 0..disabled.len() {
+        if (disabled.get_view(i)) is .Some(d) {
+            if d == alias {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn convert_yaml_str_to_array(value: str, delim: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let bs: [u8] = value
+    let n = bs.len
+    if n == 0 {
+        return out
+    }
+    let cur = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < n {
+        let ch = bs[i]
+        if ch == delim {
+            let s = cur.to_str() catch { std.Malformed { .. } => {
+                cur.clear()
+                i += 1
+                continue
+            } }
+            out.push(trim_js(s))
+            cur.clear()
+        } else if ch == 34 || ch == 39 {
+            // Find matching closing quote
+            let close: Option<u64> = .None
+            let j = i + 1
+            while j < n {
+                if bs[j] == ch {
+                    close = .Some(j)
+                    break
+                }
+                j += 1
+            }
+            if (close) is .Some(cj) {
+                cur.push_bytes(bs[i..(cj + 1)])
+                i = cj
+            } else {
+                cur.push_byte(ch)
+            }
+        } else {
+            cur.push_byte(ch)
+        }
+        i += 1
+    }
+    let tail = cur.to_str() catch { std.Malformed { .. } => value.clone() }
+    let t = trim_js(tail)
+    if !t.is_empty() {
+        out.push(t)
+    }
+    out
+}
+
+// Mirrors splitValueIfSingleOrMultilineArray
+priv fn split_yaml_array_value(value: str) -> (bool, Vec<str>) {
+    // Returns (is_array, items). If not an array, items holds [value].
+    if value.is_empty() {
+        return (false, [])
+    }
+    let v = trim_end_js(value)
+    if v.is_empty() {
+        return (false, [])
+    }
+    if v.starts_with("[") {
+        let inner_end = if v.ends_with("]") && v.len() >= 2 { v.len() - 1 } else { v.len() }
+        let iv: view str = v[1..inner_end]
+        let inner = iv.to_owned()
+        if inner.is_empty() {
+            return (true, [])
+        }
+        let raw = convert_yaml_str_to_array(inner, 44)
+        let out: Vec<str> = []
+        for el in raw {
+            if !el.is_empty() {
+                out.push(el.clone())
+            }
+        }
+        return (true, out)
+    }
+    if v.contains("\n") {
+        let bs: [u8] = v
+        let n = bs.len
+        // Only treat as block array if lines after first start with optional ws + '-'
+        let items: Vec<str> = []
+        let ls: u64 = 0
+        let first_line = true
+        while ls < n {
+            let le = line_end_of(bs, ls)
+            if first_line {
+                first_line = false
+            } else {
+                let p = ls
+                while p < le && (bs[p] == 32 || bs[p] == 9) {
+                    p += 1
+                }
+                if p < le && bs[p] == 45 && (p + 1 == le || bs[p + 1] == 32 || bs[p + 1] == 9) {
+                    let q = p + 1
+                    while q < le && (bs[q] == 32 || bs[q] == 9) {
+                        q += 1
+                    }
+                    let iv: view str = v[q..le]
+                    let it = iv.to_owned()
+                    if !it.is_empty() {
+                        items.push(it.clone())
+                    }
+                } else if p < le {
+                    // Not a simple sequence (e.g. nested object or mapping)
+                    return (false, [value.clone()])
+                }
+            }
+            if le == n { break }
+            ls = le + 1
+        }
+        return (true, items)
+    }
+    (false, [v])
+}
+
+priv fn parse_yaml_array_items(raw_val: str) -> Vec<str> {
+    let (_, items) = split_yaml_array_value(raw_val)
+    items
+}
+
+priv fn is_block_array_of_objects(items: Vec<str>) -> bool {
+    if items.is_empty() {
+        return false
+    }
+    if (items.get_view(0)) is .Some(first) {
+        let f = trim_js(first)
+        if f.starts_with("{") {
+            return true
+        }
+        // key: value inside array item
+        let bs: [u8] = f
+        if !is_value_escaped(f) {
+            if (find_key_colon_in_line(bs, 0, 0, bs.len)) is .Some(c) {
+                if c + 1 == bs.len || bs[c + 1] == 32 || bs[c + 1] == 9 {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+priv fn strip_quotes_for_dedupe(v: str) -> str {
+    let bs: [u8] = v
+    if bs.len < 2 {
+        return v.clone()
+    }
+    if (bs[0] == 39 && bs[bs.len - 1] == 39) || (bs[0] == 34 && bs[bs.len - 1] == 34) {
+        let inner: view str = v[1..(bs.len - 1)]
+        return inner.to_owned()
+    }
+    v.clone()
+}
+
+priv fn dedupe_items(items: Vec<str>) -> Vec<str> {
+    if items.len() <= 1 {
+        return items.clone()
+    }
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for i in 0..items.len() {
+        if (items.get_view(i)) is .Some(v) {
+            let owned_v = v.to_owned()
+            let norm = strip_quotes_for_dedupe(owned_v)
+            if !seen.contains(norm) {
+                seen.insert(norm)
+                out.push(owned_v)
+            }
+        }
+    }
+    out
+}
+
+priv fn format_yaml_array_value(items_in: Vec<str>, format: str, default_esc: str, remove_esc_multi: bool, escape_numeric: bool) -> str {
+    let items: Vec<str> = []
+    for it in items_in {
+        items.push(it.clone())
+    }
+    if items.is_empty() {
+        if format == "single-line" || format == "single-line space delimited" || format == "multi-line" {
+            return " []"
+        }
+        return " "
+    }
+    let should_remove_esc = remove_esc_multi && (format == "multi-line" || (format == "single string to multi-line" && items.len() > 1))
+    if escape_numeric || should_remove_esc {
+        for i in 0..items.len() {
+            let cur = items[i].clone()
+            let escaped = is_value_escaped(cur)
+            if escaped {
+                let inner_v: view str = cur[1..(cur.len() - 1)]
+                cur = inner_v.to_owned()
+            }
+            let need_esc = escape_numeric && is_js_numeric(cur)
+            if escaped && need_esc {
+                continue
+            } else if need_esc || (escaped && should_remove_esc) {
+                items[i] = yaml_escape_if_needed(cur, default_esc, need_esc)
+            }
+        }
+    }
+    if format == "single string to single-line" && items.len() == 1 {
+        return " ${items[0]}"
+    }
+    if format == "single string to single-line" || format == "single-line" {
+        for i in 0..items.len() {
+            if items[i].contains(",") && !is_value_escaped(items[i]) {
+                items[i] = yaml_escape_if_needed(items[i], default_esc, true)
+            }
+        }
+        return " [${std.text.join(items, ", ")}]"
+    }
+    if format == "single string to multi-line" && items.len() == 1 {
+        return " ${items[0]}"
+    }
+    if format == "single string to multi-line" || format == "multi-line" {
+        return "\n  - ${std.text.join(items, "\n  - ")}"
+    }
+    if format == "single string space delimited" {
+        return " ${std.text.join(items, " ")}"
+    }
+    if format == "single string comma delimited" {
+        for i in 0..items.len() {
+            if items[i].contains(",") && !is_value_escaped(items[i]) {
+                items[i] = yaml_escape_if_needed(items[i], default_esc, true)
+            }
+        }
+        return " ${std.text.join(items, ", ")}"
+    }
+    if format == "single-line space delimited" {
+        if items.len() == 1 {
+            return " ${items[0]}"
+        }
+        return " [${std.text.join(items, " ")}]"
+    }
+    " [${std.text.join(items, ", ")}]"
+}
+
+priv fn vec_contains_str(xs: Vec<str>, target: str) -> bool {
+    for i in 0..xs.len() {
+        if (xs.get_view(i)) is .Some(v) {
+            if v == target {
+                return true
+            }
+        }
+    }
+    false
+}
+
+// ---------- Rule 1: format-tags-in-yaml (pre-rule) ----------
+
+pub fn apply_format_tags_in_yaml(text: str) -> str {
+    format_yaml(text, { yaml =>
+        let bs: [u8] = yaml
+        let n = bs.len
+        let ls: u64 = 0
+        while ls < n {
+            let le = line_end_of(bs, ls)
+            let is_tags = starts_with_bytes(bs, ls, le, "tags:")
+            let is_tag = !is_tags && starts_with_bytes(bs, ls, le, "tag:")
+            if is_tags || is_tag {
+                let after_colon = ls + (if is_tags { 5 } else { 4 })
+                let p = after_colon
+                while p < le && (bs[p] == 32 || bs[p] == 9) {
+                    p += 1
+                }
+                let match_end = le
+                if p < le {
+                    // Single-line value: stop at end of line
+                    match_end = if le < n { le + 1 } else { le }
+                } else {
+                    // Block list / indented lines
+                    let cur = if le < n { le + 1 } else { n }
+                    while cur < n {
+                        let cle = line_end_of(bs, cur)
+                        let cp = cur
+                        while cp < cle && (bs[cp] == 32 || bs[cp] == 9) {
+                            cp += 1
+                        }
+                        if cp < cle && bs[cp] == 45 {
+                            match_end = if cle < n { cle + 1 } else { cle }
+                            cur = if cle < n { cle + 1 } else { n }
+                        } else if cp > cur && cp < cle {
+                            match_end = if cle < n { cle + 1 } else { cle }
+                            cur = if cle < n { cle + 1 } else { n }
+                        } else {
+                            break
+                        }
+                    }
+                    match_end = if match_end < n && bs[match_end] == 10 { match_end + 1 } else { match_end }
+                }
+                let seg_v: view str = yaml[ls..match_end]
+                let seg = seg_v.to_owned()
+                if seg.contains("#") {
+                    let cleaned = seg.replace("#", "")
+                    let pre: view str = yaml[0..ls]
+                    let post: view str = yaml[match_end..n]
+                    let out = std.bytes.Bytes.with_capacity(n)
+                    out.push_str(pre)
+                    out.push_str(cleaned)
+                    out.push_str(post)
+                    return out.to_str() catch { std.Malformed { .. } => yaml.clone() }
+                }
+                return yaml.clone()
+            }
+            if le == n { break }
+            ls = le + 1
+        }
+        yaml.clone()
+    })
+}
+
+priv fn starts_with_bytes(bs: [u8], pos: u64, end: u64, needle: str) -> bool {
+    let nb: [u8] = needle
+    if pos + nb.len > end {
+        return false
+    }
+    for i in 0..nb.len {
+        if bs[pos + i] != nb[i] {
+            return false
+        }
+    }
+    true
+}
+
+// ---------- Rule 2: dedupe-yaml-array-values ----------
+
+priv fn convert_tags_to_items(items: Vec<str>, is_array: bool) -> Vec<str> {
+    let raw: Vec<str> = if is_array {
+        items
+    } else if items.len() == 1 {
+        let s = items[0].clone()
+        if s.contains(",") {
+            convert_yaml_str_to_array(s, 44)
+        } else {
+            convert_yaml_str_to_array(s, 32)
+        }
+    } else {
+        items
+    }
+    let out: Vec<str> = []
+    for r in raw {
+        out.push(trim_js(r))
+    }
+    out
+}
+
+priv fn convert_aliases_to_items(items: Vec<str>, is_array: bool) -> Vec<str> {
+    if is_array {
+        return items.clone()
+    }
+    if items.len() == 1 {
+        return convert_yaml_str_to_array(items[0].clone(), 44)
+    }
+    items.clone()
+}
+
+priv fn rewrite_yaml_entry(yaml: str, key_match: str, new_val: str) -> str {
+    let entries = parse_top_yaml_entries(yaml)
+    for i in 0..entries.len() {
+        if (entries.get_view(i)) is .Some(e) {
+            if e.key == key_match {
+                let pre: view str = yaml[0..e.line_start]
+                let post: view str = yaml[e.section_end..yaml.len()]
+                let out = std.bytes.Bytes.with_capacity(yaml.len() + new_val.len() + 8)
+                out.push_str(pre)
+                out.push_str(e.raw_key)
+                out.push_str(":")
+                out.push_str(new_val)
+                out.push_str("\n")
+                out.push_str(post)
+                return out.to_str() catch { std.Malformed { .. } => yaml.clone() }
+            }
+        }
+    }
+    yaml.clone()
+}
+
+pub fn apply_dedupe_yaml_array_values(text: str, cfg: Config) -> str fails { LintError } {
+    if (get_yaml_slice(text)) is .Some((_, ye)) {
+        if ye >= 7 {
+            let ybs: [u8] = text
+            let body_end = if ybs[ye - 3] == 45 && ybs[ye - 2] == 45 && ybs[ye - 1] == 45 {
+                ye - 3
+            } else {
+                ye
+            }
+            let body_v: view str = text[4..body_end]
+            validate_yaml_frontmatter(body_v.to_owned())?
+        }
+    }
+    format_yaml(text, { yaml_in =>
+        let yaml = yaml_in.clone()
+        let entries = parse_top_yaml_entries(yaml)
+        if entries.is_empty() {
+            return yaml
+        }
+        let esc = cfg.common.escape_character
+        let rm_esc = cfg.common.remove_unnecessary_escape_multi
+
+        // Aliases (alias, aliases)
+        if cfg.dedupe_alias_key {
+            let alias_keys = ["alias", "aliases"]
+            let done_alias = false
+            for ak in alias_keys {
+                if done_alias { break }
+                for i in 0..entries.len() {
+                    if (entries.get_view(i)) is .Some(e) {
+                        if e.key == ak {
+                            let val_v: view str = yaml[e.val_start..e.val_end]
+                            let val = val_v.to_owned()
+                            if val.is_empty() {
+                                let formatted = format_yaml_array_value([], cfg.common.alias_array_style, esc, rm_esc, true)
+                                yaml = rewrite_yaml_entry(yaml, ak, formatted)
+                            } else {
+                                let (is_arr, items) = split_yaml_array_value(val)
+                                let uniq = if is_arr { dedupe_items(items) } else { items }
+                                let final_items = convert_aliases_to_items(uniq, is_arr)
+                                let formatted = format_yaml_array_value(final_items, cfg.common.alias_array_style, esc, rm_esc, true)
+                                yaml = rewrite_yaml_entry(yaml, ak, formatted)
+                            }
+                            done_alias = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
+        // Tags (tag, tags)
+        if cfg.dedupe_tag_key {
+            let entries2 = parse_top_yaml_entries(yaml)
+            let tag_keys = ["tag", "tags"]
+            let done_tag = false
+            for tk in tag_keys {
+                if done_tag { break }
+                for i in 0..entries2.len() {
+                    if (entries2.get_view(i)) is .Some(e) {
+                        if e.key == tk {
+                            let val_v: view str = yaml[e.val_start..e.val_end]
+                            let val = val_v.to_owned()
+                            if val.is_empty() {
+                                let formatted = format_yaml_array_value([], cfg.common.tag_array_style, esc, rm_esc, false)
+                                yaml = rewrite_yaml_entry(yaml, tk, formatted)
+                            } else {
+                                let (is_arr, items) = split_yaml_array_value(val)
+                                let uniq = if is_arr { dedupe_items(items) } else { items }
+                                let final_items = convert_tags_to_items(uniq, is_arr)
+                                let formatted = format_yaml_array_value(final_items, cfg.common.tag_array_style, esc, rm_esc, false)
+                                yaml = rewrite_yaml_entry(yaml, tk, formatted)
+                            }
+                            done_tag = true
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
+        // Other array keys
+        if cfg.dedupe_array_keys {
+            let entries3 = parse_top_yaml_entries(yaml)
+            let keys_to_update: Vec<str> = []
+            for i in 0..entries3.len() {
+                if (entries3.get_view(i)) is .Some(e) {
+                    let k = e.key.clone()
+                    if k == "alias" || k == "aliases" || k == "tag" || k == "tags" {
+                        continue
+                    }
+                    if vec_contains_str(cfg.dedupe_ignore_keys, k) {
+                        continue
+                    }
+                    let val_v: view str = yaml[e.val_start..e.val_end]
+                    let val = val_v.to_owned()
+                    let (is_arr, items) = split_yaml_array_value(val)
+                    if !is_arr {
+                        continue
+                    }
+                    if is_block_array_of_objects(items) {
+                        continue
+                    }
+                    keys_to_update.push(k)
+                }
+            }
+            for ku in keys_to_update {
+                let entries4 = parse_top_yaml_entries(yaml)
+                for i in 0..entries4.len() {
+                    if (entries4.get_view(i)) is .Some(e) {
+                        if e.key == ku {
+                            let val_v: view str = yaml[e.val_start..e.val_end]
+                            let val = val_v.to_owned()
+                            let fmt_style = if val.contains("\n") { "multi-line" } else { "single-line" }
+                            let (_, items) = split_yaml_array_value(val)
+                            let uniq = dedupe_items(items)
+                            let formatted = format_yaml_array_value(uniq, fmt_style, esc, rm_esc, false)
+                            yaml = rewrite_yaml_entry(yaml, ku, formatted)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
+        yaml
+    })
+}
+
+// ---------- Rule 3: compact-yaml ----------
+
+priv fn find_block_scalar_ranges_in_yaml(yaml: str) -> Vec<TextRange> {
+    let out: Vec<TextRange> = []
+    let bs: [u8] = yaml
+    let n = bs.len
+    let ls: u64 = 0
+    while ls < n {
+        let le = line_end_of(bs, ls)
+        // Look for `|`, `|-`, `|+`, `>`, `>-`, `>+` after `: `
+        let indent: u64 = 0
+        while ls + indent < le && bs[ls + indent] == 32 {
+            indent += 1
+        }
+        if (find_key_colon_in_line(bs, ls, ls + indent, le)) is .Some(colon) {
+            let p = colon + 1
+            while p < le && (bs[p] == 32 || bs[p] == 9) {
+                p += 1
+            }
+            if p < le && (bs[p] == 124 || bs[p] == 62) {
+                let q = p + 1
+                if q < le && (bs[q] == 45 || bs[q] == 43) {
+                    q += 1
+                }
+                if q < le && bs[q] >= 49 && bs[q] <= 57 {
+                    q += 1
+                }
+                while q < le && (bs[q] == 32 || bs[q] == 9) {
+                    q += 1
+                }
+                if q == le || bs[q] == 35 {
+                    let b_start = p
+                    let b_end = le
+                    let cur = if le < n { le + 1 } else { n }
+                    while cur < n {
+                        let cle = line_end_of(bs, cur)
+                        if cur == cle || is_all_js_ws(yaml, cur, cle) {
+                            cur = if cle < n { cle + 1 } else { n }
+                            continue
+                        }
+                        let ci: u64 = 0
+                        while cur + ci < cle && bs[cur + ci] == 32 {
+                            ci += 1
+                        }
+                        if ci > indent {
+                            b_end = cle
+                            cur = if cle < n { cle + 1 } else { n }
+                        } else {
+                            break
+                        }
+                    }
+                    out.push(TextRange { start: b_start, end: b_end })
+                    ls = cur
+                    continue
+                }
+            }
+        }
+        if le == n { break }
+        ls = le + 1
+    }
+    out
+}
+
+priv fn remove_blank_lines_outside_block_scalars(yaml: str) -> str {
+    let blocks = find_block_scalar_ranges_in_yaml(yaml)
+    let prot = merge_ranges(blocks)
+    let bs: [u8] = yaml
+    let n = bs.len
+    let reps: Vec<Replacement> = []
+    let i: u64 = 0
+    while i < n {
+        if bs[i] == 10 {
+            let p = i + 1
+            let count: u64 = 1
+            loop {
+                // optional blank-line ws
+                let ws_end = p
+                while ws_end < n && bs[ws_end] != 10 {
+                    let d = std.text.decode_char(yaml, ws_end)
+                    if !is_blank_line_ws(d.c) {
+                        break
+                    }
+                    ws_end += d.len
+                }
+                if ws_end < n && bs[ws_end] == 10 {
+                    count += 1
+                    p = ws_end + 1
+                    continue
+                }
+                break
+            }
+            if count >= 2 {
+                // matches multipleBlankLinesRegex ending in '\n' (at p - 1)
+                let end = p
+                if !prot.is_protected(i, end) {
+                    reps.push(Replacement { start: i, end, value: "\n" })
+                }
+                i = p - 1
+                continue
+            }
+        }
+        i += 1
+    }
+    apply_replacements(yaml, reps)
+}
+
+pub fn apply_compact_yaml(text: str, inner_new_lines: bool) -> str {
+    format_yaml(text, { yaml_in =>
+        let yaml = yaml_in.clone()
+        // /^---\n+/ -> "---\n"
+        let bs: [u8] = yaml
+        if bs.len >= 4 && bs[0] == 45 && bs[1] == 45 && bs[2] == 45 && bs[3] == 10 {
+            let p: u64 = 4
+            while p < bs.len && bs[p] == 10 {
+                p += 1
+            }
+            if p > 4 {
+                let tail: view str = yaml[p..bs.len]
+                yaml = "---\n${tail.to_owned()}"
+            }
+        }
+        // /\n+---/ -> "\n---"
+        let bs2: [u8] = yaml
+        if bs2.len >= 4 && bs2[bs2.len - 3] == 45 && bs2[bs2.len - 2] == 45 && bs2[bs2.len - 1] == 45 {
+            let dstart = bs2.len - 3
+            let p = dstart
+            while p > 0 && bs2[p - 1] == 10 {
+                p -= 1
+            }
+            if dstart - p > 1 {
+                let pre: view str = yaml[0..p]
+                yaml = "${pre.to_owned()}\n---"
+            }
+        }
+        if inner_new_lines {
+            yaml = remove_blank_lines_outside_block_scalars(yaml)
+        }
+        yaml
+    })
+}
+
+// ---------- Rule 4: add-blank-line-after-yaml (post-rule) ----------
+
+pub fn apply_add_blank_line_after_yaml(text: str) -> str {
+    let .Some((_, ye)) = get_yaml_slice(text) else {
+        return text.clone()
+    }
+    let bs: [u8] = text
+    let n = bs.len
+    if ye + 1 >= n {
+        return text.clone()
+    }
+    let trimmed_text = trim_end_js(text)
+    let yv: view str = text[0..ye]
+    let trimmed_yaml = trim_end_js(yv.to_owned())
+    if trimmed_text == trimmed_yaml {
+        return text.clone()
+    }
+    if bs[ye + 1] == 10 {
+        return text.clone()
+    }
+    let pre: view str = text[0..ye]
+    let post: view str = text[ye..n]
+    let out = std.bytes.Bytes.with_capacity(n + 1)
+    out.push_str(pre)
+    out.push_str("\n")
+    out.push_str(post)
+    out.to_str() catch { std.Malformed { .. } => text.clone() }
+}

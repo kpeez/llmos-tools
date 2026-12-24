@@ -1,0 +1,724 @@
+namespace llmos_fmt
+
+// ---------- Shared helpers ----------
+
+priv fn starts_with_list_marker_on_slice(s: str) -> bool {
+    // /^\s*(- |\* |\+ |\d+[.)] |- \[.\] )/m
+    let bs: [u8] = s
+    let n = bs.len
+    let ls: u64 = 0
+    while ls <= n {
+        let le = line_end_of(bs, ls)
+        let p = ls
+        while p < le {
+            let d = std.text.decode_char(s, p)
+            if !is_js_whitespace(d.c) {
+                break
+            }
+            p += d.len
+        }
+        if p + 1 < le && (bs[p] == 45 || bs[p] == 42 || bs[p] == 43) && bs[p + 1] == 32 {
+            return true
+        }
+        if p < le && is_ascii_digit(bs[p]) {
+            let q = p
+            while q < le && is_ascii_digit(bs[q]) {
+                q += 1
+            }
+            if q + 1 < le && (bs[q] == 46 || bs[q] == 41) && bs[q + 1] == 32 {
+                return true
+            }
+        }
+        if le == n { break }
+        ls = le + 1
+    }
+    false
+}
+
+priv fn starts_with_checklist_box(s: str) -> bool {
+    // /^\[.\]/
+    let bs: [u8] = s
+    if bs.len < 3 || bs[0] != 91 {
+        return false
+    }
+    let d = std.text.decode_char(s, 1)
+    let after = 1 + d.len
+    after < bs.len && d.c != 0x0A && bs[after] == 93
+}
+
+pub fn find_list_item_text_start(text: str, pos_start: u64, pos_end: u64, is_empty: bool) -> u64 {
+    let s = pos_start
+    if is_empty {
+        while s < pos_end {
+            let d = std.text.decode_char(text, s)
+            if is_js_whitespace(d.c) {
+                break
+            }
+            s += d.len
+        }
+        if s < pos_end {
+            let d = std.text.decode_char(text, s)
+            s += d.len
+        }
+    } else {
+        while s > 0 {
+            if (decode_prev_cp(text, s)) is .Some((cp, prev)) {
+                if !is_js_whitespace(cp) {
+                    break
+                }
+                s = prev
+            } else {
+                break
+            }
+        }
+        if s == 0 {
+            if s < text.len() {
+                let d = std.text.decode_char(text, s)
+                s += d.len
+            }
+        } else if (decode_prev_cp(text, s)) is .Some((cp, _)) {
+            if !is_js_whitespace(cp) && s < text.len() {
+                let d = std.text.decode_char(text, s)
+                s += d.len
+            }
+        }
+    }
+    if s < pos_end {
+        let sub_v: view str = text[s..pos_end]
+        if starts_with_checklist_box(sub_v.to_owned()) {
+            s += 4
+        }
+    }
+    if s > pos_end { pos_end } else { s }
+}
+
+// ---------- Rule 7: convert-bullet-list-markers ----------
+
+pub fn apply_convert_bullet_list_markers(text: str, doc: ParsedDoc) -> str {
+    let mask = IG_CUSTOM_IGNORE | IG_CODE | IG_MATH | IG_YAML | IG_LINK | IG_WIKI_LINK | IG_TAG
+    let prot = doc.protected_for(mask)
+    let bs: [u8] = text
+    let n = bs.len
+    let reps: Vec<Replacement> = []
+    let ls: u64 = 0
+    while ls <= n {
+        let le = line_end_of(bs, ls)
+        let p = ls
+        while p < le {
+            let d = std.text.decode_char(text, p)
+            let cp = d.c
+            if cp == 0x2022 || cp == 0x00A7 {
+                // • or §
+                if !prot.is_protected(p, p + d.len) {
+                    reps.push(Replacement { start: p, end: p + d.len, value: "-" })
+                }
+                break
+            }
+            if !is_non_nl_ws(cp) {
+                break
+            }
+            p += d.len
+        }
+        if le == n { break }
+        ls = le + 1
+    }
+    apply_replacements(text, reps)
+}
+
+// ---------- Rules 8 & 9: emphasis-style & strong-style ----------
+
+priv fn make_delim_consistent(text: str, style: str, is_bold: bool, doc: ParsedDoc, mask: u64) -> str {
+    let prot = doc.protected_for(mask)
+    let dlen: u64 = if is_bold { 2 } else { 1 }
+    let src_ranges = if is_bold { doc.strong } else { doc.emphasis }
+    let filtered: Vec<TextRange> = []
+    for r in src_ranges {
+        if r.end >= r.start + 2 * dlen
+            && !prot.is_protected(r.start, r.start + dlen)
+            && !prot.is_protected(r.end - dlen, r.end)
+        {
+            filtered.push(r)
+        }
+    }
+    if filtered.is_empty() {
+        return text.clone()
+    }
+    let ch: str = if style == "underscore" {
+        "_"
+    } else if style == "asterisk" {
+        "*"
+    } else {
+        // First in document (filtered is descending by start, so last element is first!)
+        let first = filtered[filtered.len() - 1]
+        let b = text.byte(first.start)
+        if b == 95 { "_" } else { "*" }
+    }
+    let ind = if is_bold { "$ch$ch" } else { ch }
+    let reps: Vec<Replacement> = []
+    for r in filtered {
+        reps.push(Replacement { start: r.start, end: r.start + dlen, value: ind.clone() })
+        reps.push(Replacement { start: r.end - dlen, end: r.end, value: ind.clone() })
+    }
+    apply_replacements(text, reps)
+}
+
+pub fn apply_emphasis_style(text: str, doc: ParsedDoc, style: str) -> str {
+    let mask = IG_CUSTOM_IGNORE | IG_CODE | IG_MATH | IG_YAML | IG_LINK | IG_WIKI_LINK | IG_TAG | IG_INLINE_MATH
+    make_delim_consistent(text, style, false, doc, mask)
+}
+
+pub fn apply_strong_style(text: str, doc: ParsedDoc, style: str) -> str {
+    let mask = IG_CUSTOM_IGNORE | IG_CODE | IG_YAML | IG_LINK | IG_WIKI_LINK | IG_TAG | IG_MATH | IG_INLINE_MATH
+    make_delim_consistent(text, style, true, doc, mask)
+}
+
+// ---------- Rule 10: quote-style ----------
+
+priv fn is_smart_double(cp: u32) -> bool {
+    cp == 0x201C || cp == 0x201D || cp == 0x201E || cp == 0x00AB || cp == 0x00BB
+}
+
+priv fn is_smart_single(cp: u32) -> bool {
+    cp == 0x2018 || cp == 0x2019 || cp == 0x201A || cp == 0x2039 || cp == 0x203A
+}
+
+priv fn collect_straight_to_smart(text: str, target_byte: u8, open_q: str, close_q: str, is_single: bool, prot: ProtectedRanges, mut reps: Vec<Replacement>) {
+    let bs: [u8] = text
+    let n = bs.len
+    let prev_quote = ""
+    let i: u64 = 0
+    while i < n {
+        if bs[i] == target_byte && !prot.is_protected(i, i + 1) {
+            let p_start = if i > 0 { text.floor_char_boundary(i - 1) } else { 0 }
+            let prev_red = redact_protected(text, prot, p_start, i)
+            let next_end = if i + 1 < n {
+                let d = std.text.decode_char(text, i + 1)
+                i + 1 + d.len
+            } else { n }
+            let next_red = redact_protected(text, prot, i + 1, next_end)
+            let prev_cp: Option<u32> = if prev_red.is_empty() {
+                .None
+            } else if (decode_prev_cp(prev_red, prev_red.len())) is .Some((cp, _)) {
+                .Some(cp)
+            } else { .None }
+            let next_cp: Option<u32> = if next_red.is_empty() {
+                .None
+            } else if (decode_next_cp(next_red, 0)) is .Some((cp, _)) {
+                .Some(cp)
+            } else { .None }
+            let prev_letter = match prev_cp { .Some(c) => is_unicode_letter(c), .None => false }
+            let next_letter = match next_cp { .Some(c) => is_unicode_letter(c), .None => false }
+            let prev_ws = match prev_cp { .Some(c) => is_js_whitespace(c), .None => false }
+            let next_ws = match next_cp { .Some(c) => is_js_whitespace(c), .None => false }
+            let repl = if prev_letter && next_letter && is_single {
+                close_q.clone()
+            } else if next_ws && !prev_ws {
+                prev_quote = close_q.clone()
+                close_q.clone()
+            } else if prev_ws && !next_ws {
+                prev_quote = open_q.clone()
+                open_q.clone()
+            } else {
+                let q = if prev_quote.is_empty() || prev_quote == close_q { open_q.clone() } else { close_q.clone() }
+                prev_quote = q.clone()
+                q
+            }
+            reps.push(Replacement { start: i, end: i + 1, value: repl })
+        }
+        i += 1
+    }
+}
+
+pub fn apply_quote_style(text: str, doc: ParsedDoc, cfg: Config) -> str {
+    let mask = IG_CUSTOM_IGNORE | IG_CODE | IG_INLINE_CODE | IG_MATH | IG_YAML | IG_INLINE_MATH | IG_HTML | IG_LINK | IG_WIKI_LINK | IG_TEMPLATER | IG_IMAGE
+    let prot = doc.protected_for(mask)
+    let reps: Vec<Replacement> = []
+    let n = text.len()
+
+    if cfg.double_quote_enabled {
+        if cfg.double_quote_style == "\"\"" {
+            let i: u64 = 0
+            while i < n {
+                let d = std.text.decode_char(text, i)
+                if is_smart_double(d.c) && !prot.is_protected(i, i + d.len) {
+                    reps.push(Replacement { start: i, end: i + d.len, value: "\"" })
+                }
+                i += d.len
+            }
+        } else {
+            collect_straight_to_smart(text, 34, "“", "”", false, prot, mut reps)
+        }
+    }
+
+    if cfg.single_quote_enabled {
+        if cfg.single_quote_style == "''" {
+            let i: u64 = 0
+            while i < n {
+                let d = std.text.decode_char(text, i)
+                if is_smart_single(d.c) && !prot.is_protected(i, i + d.len) {
+                    reps.push(Replacement { start: i, end: i + d.len, value: "'" })
+                }
+                i += d.len
+            }
+        } else {
+            collect_straight_to_smart(text, 39, "‘", "’", true, prot, mut reps)
+        }
+    }
+
+    apply_replacements(text, reps)
+}
+
+// ---------- Rule 11: remove-consecutive-list-markers ----------
+
+pub fn apply_remove_consecutive_list_markers(text: str, doc: ParsedDoc) -> str {
+    let mask = IG_CUSTOM_IGNORE | IG_CODE | IG_MATH | IG_YAML | IG_LINK | IG_WIKI_LINK | IG_TAG
+    let prot = doc.protected_for(mask)
+    let bs: [u8] = text
+    let n = bs.len
+    let reps: Vec<Replacement> = []
+    let ls: u64 = 0
+    while ls <= n {
+        let le = line_end_of(bs, ls)
+        let p = ls
+        while p < le && (bs[p] == 32 || bs[p] == 9) {
+            p += 1
+        }
+        if p + 4 < le && bs[p] == 45 && bs[p + 1] == 32 && bs[p + 2] == 45 && bs[p + 3] == 32 {
+            let d = std.text.decode_char(text, p + 4)
+            if is_unicode_letter(d.c) && !prot.is_protected(ls, p + 4 + d.len) {
+                reps.push(Replacement { start: p + 2, end: p + 4, value: "" })
+            }
+        }
+        if le == n { break }
+        ls = le + 1
+    }
+    apply_replacements(text, reps)
+}
+
+// ---------- Rule 12: remove-empty-list-markers ----------
+
+priv fn is_empty_list_marker_line(s: str, ls: u64, le: u64) -> bool {
+    // ^\s*(>\s*)*(-|\*|\+|\d+[.)]|- \[.\])\s*$
+    let bs: [u8] = s
+    let p = ls
+    while p < le {
+        let d = std.text.decode_char(s, p)
+        let cp = d.c
+        if cp == 62 || is_non_nl_ws(cp) {
+            p += d.len
+        } else {
+            break
+        }
+    }
+    if p >= le {
+        return false
+    }
+    let after: u64 = p
+    if bs[p] == 45 {
+        after = p + 1
+        // Check optional ` [.]`
+        if p + 4 < le && bs[p + 1] == 32 && bs[p + 2] == 91 {
+            let d = std.text.decode_char(s, p + 3)
+            let cb = p + 3 + d.len
+            if d.c != 0x0A && cb < le && bs[cb] == 93 {
+                after = cb + 1
+            }
+        }
+    } else if bs[p] == 42 || bs[p] == 43 {
+        after = p + 1
+    } else if is_ascii_digit(bs[p]) {
+        let q = p
+        while q < le && is_ascii_digit(bs[q]) {
+            q += 1
+        }
+        if q < le && (bs[q] == 46 || bs[q] == 41) {
+            after = q + 1
+        } else {
+            return false
+        }
+    } else {
+        return false
+    }
+    // Rest of line must be non-newline whitespace only
+    while after < le {
+        let d = std.text.decode_char(s, after)
+        if !is_non_nl_ws(d.c) {
+            return false
+        }
+        after += d.len
+    }
+    true
+}
+
+priv fn strip_empty_list_markers_pass(text: str, mode: u8) -> str {
+    // mode 0: marker + '\n', mode 1: '\n' + marker, mode 2: whole-line marker
+    let bs: [u8] = text
+    let n = bs.len
+    let reps: Vec<Replacement> = []
+    let ls: u64 = 0
+    while ls <= n {
+        let le = line_end_of(bs, ls)
+        if is_empty_list_marker_line(text, ls, le) {
+            if mode == 0 && le < n {
+                reps.push(Replacement { start: ls, end: le + 1, value: "" })
+            } else if mode == 1 && ls > 0 {
+                reps.push(Replacement { start: ls - 1, end: le, value: "" })
+            } else if mode == 2 {
+                reps.push(Replacement { start: ls, end: le, value: "" })
+            }
+        }
+        if le == n { break }
+        ls = le + 1
+    }
+    apply_replacements(text, reps)
+}
+
+pub fn apply_remove_empty_list_markers(text: str, doc: ParsedDoc) -> str {
+    let mask = IG_CUSTOM_IGNORE | IG_CODE | IG_MATH | IG_YAML | IG_LINK | IG_WIKI_LINK | IG_TAG
+    let proj = doc.projection_for(text, mask)
+    let ptxt = proj.text.clone()
+    ptxt = strip_empty_list_markers_pass(ptxt, 0)
+    ptxt = strip_empty_list_markers_pass(ptxt, 1)
+    ptxt = strip_empty_list_markers_pass(ptxt, 2)
+    apply_projected_edits_preserving_tokens(proj, ptxt)
+}
+
+// ---------- Rule 13: remove-multiple-spaces ----------
+
+priv fn collect_multi_spaces(text: str, start: u64, end: u64, prot: ProtectedRanges, skip_gt_bol: bool, mut reps: Vec<Replacement>) {
+    let bs: [u8] = text
+    let i = start
+    while i < end {
+        let d1 = std.text.decode_char(text, i)
+        if !is_js_whitespace(d1.c) {
+            let at_bol_gt = skip_gt_bol && d1.c == 62 && (i == 0 || bs[i - 1] == 10)
+            let p = i + d1.len
+            let sp_start = p
+            while p < end && bs[p] == 32 {
+                p += 1
+            }
+            if !at_bol_gt && p - sp_start >= 2 && p < end {
+                let d2 = std.text.decode_char(text, p)
+                if !is_js_whitespace(d2.c) {
+                    if !prot.is_protected(sp_start, p) {
+                        reps.push(Replacement { start: sp_start, end: p, value: " " })
+                    }
+                    // Consume the trailing non-ws char as well (matching JS regex)
+                    i = p
+                    continue
+                }
+            }
+        }
+        i += d1.len
+    }
+}
+
+pub fn apply_remove_multiple_spaces(text: str, doc: ParsedDoc) -> str {
+    let mask = IG_CUSTOM_IGNORE | IG_CODE | IG_INLINE_CODE | IG_MATH | IG_INLINE_MATH | IG_YAML | IG_LINK | IG_WIKI_LINK | IG_TAG | IG_TABLE | IG_IMAGE
+    let prot = doc.protected_for(mask)
+    let prot_non_list = doc.protected_for(mask | IG_LIST)
+    let reps: Vec<Replacement> = []
+    collect_multi_spaces(text, 0, text.len(), prot_non_list, true, mut reps)
+    for it in doc.list_item_texts {
+        if !it.is_empty {
+            let s = find_list_item_text_start(text, it.start, it.end, false)
+            collect_multi_spaces(text, s, it.end, prot, false, mut reps)
+        }
+    }
+    apply_replacements(text, reps)
+}
+
+// ---------- Rule 14: unordered-list-style ----------
+
+priv fn is_ordered_or_checkbox_item(s: str) -> bool {
+    // /^((\d+[.)])|(- \[[ x]\]))/m
+    let bs: [u8] = s
+    let n = bs.len
+    let ls: u64 = 0
+    while ls <= n {
+        let le = line_end_of(bs, ls)
+        if ls < le {
+            if is_ascii_digit(bs[ls]) {
+                let q = ls
+                while q < le && is_ascii_digit(bs[q]) {
+                    q += 1
+                }
+                if q < le && (bs[q] == 46 || bs[q] == 41) {
+                    return true
+                }
+            }
+            if ls + 5 <= le && bs[ls] == 45 && bs[ls + 1] == 32 && bs[ls + 2] == 91 && (bs[ls + 3] == 32 || bs[ls + 3] == 120) && bs[ls + 4] == 93 {
+                return true
+            }
+        }
+        if le == n { break }
+        ls = le + 1
+    }
+    false
+}
+
+pub fn apply_unordered_list_style(text: str, doc: ParsedDoc, style: str) -> str {
+    let mask = IG_CUSTOM_IGNORE | IG_CODE | IG_MATH | IG_YAML | IG_TAG
+    let prot = doc.protected_for(mask)
+    let items: Vec<TextRange> = []
+    for it in doc.list_items {
+        if !prot.is_protected(it.start, it.start + 1) {
+            items.push(it)
+        }
+    }
+    if items.is_empty() {
+        return text.clone()
+    }
+    let chosen = style.clone()
+    if style == "consistent" {
+        let found = false
+        let i = items.len()
+        while i > 0 {
+            i -= 1
+            let iv: view str = text[items[i].start..items[i].end]
+            if is_ordered_or_checkbox_item(iv.to_owned()) {
+                continue
+            }
+            let b = text.byte(items[i].start)
+            chosen = if b == 42 { "*" } else if b == 43 { "+" } else { "-" }
+            found = true
+            break
+        }
+        if !found {
+            return text.clone()
+        }
+    }
+    let reps: Vec<Replacement> = []
+    for it in items {
+        let iv: view str = text[it.start..it.end]
+        if is_ordered_or_checkbox_item(iv.to_owned()) {
+            continue
+        }
+        reps.push(Replacement { start: it.start, end: it.start + 1, value: chosen.clone() })
+    }
+    apply_replacements(text, reps)
+}
+
+// ---------- Rule 15: blockquote-style (post-rule) ----------
+
+priv fn start_of_line_ws_or_bq(text: str, pos: u64) -> (str, u64, bool) {
+    // Mirrors getStartOfLineWhitespaceOrBlockquoteLevel(text, startPosition)
+    // Returns (prefix, index_before_prefix_or_newline, hit_zero)
+    if pos == 0 {
+        return ("", 0, true)
+    }
+    let bs: [u8] = text
+    let n = bs.len
+    let idx = if pos >= n { n - 1 } else { pos }
+    let start_pos = idx
+    let cur_start = idx + 1
+    let found_ws = false
+    loop {
+        let d_start = text.floor_char_boundary(idx)
+        let d = std.text.decode_char(text, d_start)
+        let cp = d.c
+        if cp == 0x0A {
+            if !found_ws {
+                return ("", d_start, false)
+            }
+            let v: view str = text[cur_start..(start_pos + 1)]
+            return (v.to_owned(), d_start, false)
+        }
+        if cp == 62 || is_js_whitespace(cp) {
+            cur_start = d_start
+            found_ws = true
+        } else {
+            return ("", d_start, false)
+        }
+        if d_start == 0 {
+            if !found_ws {
+                return ("", 0, true)
+            }
+            let v: view str = text[cur_start..(start_pos + 1)]
+            return (v.to_owned(), 0, true)
+        }
+        idx = d_start - 1
+    }
+}
+
+priv fn bq_add_space(start_of_line: str, is_list_marker: bool, has_content: bool) -> str {
+    let bs: [u8] = start_of_line
+    let out = std.bytes.Bytes.with_capacity(bs.len + 8)
+    let i: u64 = 0
+    while i < bs.len {
+        let ch = bs[i]
+        out.push_byte(ch)
+        if ch == 62 {
+            if !has_content {
+                if i + 1 < bs.len && bs[i + 1] != 32 && bs[i + 1] != 62 {
+                    out.push_byte(32)
+                } else if i + 1 < bs.len && bs[i + 1] == 62 {
+                    out.push_byte(32)
+                }
+            } else {
+                if i + 1 == bs.len || bs[i + 1] != 32 {
+                    out.push_byte(32)
+                }
+            }
+        }
+        i += 1
+    }
+    let s1 = out.to_str() catch { std.Malformed { .. } => start_of_line.clone() }
+    // Second pass: replace any `>>` with `> >`
+    s1 = s1.replace(">>", "> >").replace(">>", "> >")
+    if !has_content {
+        // trim trailing space/tab
+        let sb: [u8] = s1
+        let e = sb.len
+        while e > 0 && (sb[e - 1] == 32 || sb[e - 1] == 9) {
+            e -= 1
+        }
+        let v: view str = s1[0..e]
+        return v.to_owned()
+    }
+    if is_list_marker {
+        return s1
+    }
+    // Replace />(?:[ \t]{2,}|\t+)/g with "> "
+    let b2: [u8] = s1
+    let o2 = std.bytes.Bytes.with_capacity(b2.len)
+    let j: u64 = 0
+    while j < b2.len {
+        o2.push_byte(b2[j])
+        if b2[j] == 62 {
+            let p = j + 1
+            let has_tab = false
+            while p < b2.len && (b2[p] == 32 || b2[p] == 9) {
+                if b2[p] == 9 { has_tab = true }
+                p += 1
+            }
+            if p - (j + 1) >= 2 || has_tab {
+                o2.push_byte(32)
+                j = p
+                continue
+            }
+        }
+        j += 1
+    }
+    o2.to_str() catch { std.Malformed { .. } => s1 }
+}
+
+priv fn bq_remove_space(start_of_line: str, is_list_marker: bool) -> str {
+    let bs: [u8] = start_of_line
+    let out = std.bytes.Bytes.with_capacity(bs.len)
+    let i: u64 = 0
+    while i < bs.len {
+        out.push_byte(bs[i])
+        if bs[i] == 62 {
+            let p = i + 1
+            while p < bs.len && (bs[p] == 32 || bs[p] == 9) {
+                p += 1
+            }
+            if p > i + 1 {
+                if is_list_marker {
+                    if p < bs.len && bs[p] == 62 {
+                        i = p
+                        continue
+                    }
+                } else {
+                    i = p
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    out.to_str() catch { std.Malformed { .. } => start_of_line.clone() }
+}
+
+priv fn bq_prefix_on_line(text: str, ls: u64, le: u64) -> u64 {
+    let p = ls
+    while p < le {
+        let d = std.text.decode_char(text, p)
+        let cp = d.c
+        if cp == 62 || is_js_whitespace(cp) {
+            p += d.len
+        } else {
+            break
+        }
+    }
+    p
+}
+
+pub fn apply_blockquote_style(text: str, doc: ParsedDoc, style: str) -> str {
+    let mask = IG_CUSTOM_IGNORE | IG_HTML | IG_CODE | IG_MATH
+    let prot = doc.protected_for(mask)
+    let code_math = doc.protected_for(IG_CODE | IG_MATH)
+    let cur = text.clone()
+    let is_space = style == "space"
+
+    for bq in doc.blockquotes {
+        let end = bq.end
+        let cbs: [u8] = cur
+        let cn = cbs.len
+        while end + 1 < cn && cbs[end] != 10 {
+            end += 1
+        }
+        if end > cn { end = cn }
+        let bq_v: view str = cur[bq.start..end]
+        let bq_str = bq_v.to_owned()
+        let bq_bs: [u8] = bq_str
+        let bn = bq_bs.len
+
+        // Precompute per-line decisions from original text
+        let prot_lines: Vec<bool> = []
+        let list_lines: Vec<bool> = []
+        let content_lines: Vec<bool> = []
+        let ls: u64 = 0
+        while ls <= bn {
+            let le = line_end_of(bq_bs, ls)
+            let line_start = bq.start + ls
+            let content_rel = bq_prefix_on_line(bq_str, ls, le)
+            let content_start = bq.start + content_rel
+            let line_end = bq.start + le
+            prot_lines.push(code_math.is_protected(line_start, line_end) || prot.is_protected(line_start, content_start))
+            let rest = redact_protected(text, prot, content_start, line_end)
+            list_lines.push(starts_with_list_marker_on_slice(rest))
+            content_lines.push(!trim_js(rest).is_empty())
+            if le == bn { break }
+            ls = le + 1
+        }
+
+        // Apply per-line replacements
+        let reps: Vec<Replacement> = []
+        let li: u64 = 0
+        let pls: u64 = 0
+        while pls <= bn {
+            let ple = line_end_of(bq_bs, pls)
+            if li < prot_lines.len() && !prot_lines[li] {
+                let pe = bq_prefix_on_line(bq_str, pls, ple)
+                if pe > pls {
+                    let pv: view str = bq_str[pls..pe]
+                    let old_p = pv.to_owned()
+                    let new_p = if is_space {
+                        bq_add_space(old_p, list_lines[li], content_lines[li])
+                    } else {
+                        bq_remove_space(old_p, list_lines[li])
+                    }
+                    if new_p != old_p {
+                        reps.push(Replacement { start: pls, end: pe, value: new_p })
+                    }
+                }
+            }
+            li += 1
+            if ple == bn { break }
+            pls = ple + 1
+        }
+        let new_bq = apply_replacements(bq_str, reps)
+        if new_bq != bq_v {
+            let pre: view str = cur[0..bq.start]
+            let post: view str = cur[end..cn]
+            let out = std.bytes.Bytes.with_capacity(cn + new_bq.len())
+            out.push_str(pre)
+            out.push_str(new_bq)
+            out.push_str(post)
+            cur = out.to_str() catch { std.Malformed { .. } => cur }
+        }
+    }
+    cur
+}
