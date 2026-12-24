@@ -71,8 +71,9 @@ fast.
 There is no CI. `.githooks/check` runs the checks on a clean checkout with the
 Bun version of `cli/.tool-versions`, through [mise](https://mise.jdx.dev):
 
-- `.githooks/check push` runs `just check`. The maintainer's shared
-  `repo-checks` hook runs it on every push.
+- `.githooks/check push` runs `just check` with `CI=true`, so that `bun test`
+  rejects a committed `test.only`. The maintainer's shared `repo-checks` hook
+  runs it on every push.
 - `.githooks/check merge` also runs the model checks. Before you merge, run
   `repo-checks run merge`, or `.githooks/check merge` in a clean clone if you
   do not have `repo-checks`.

@@ -7,6 +7,8 @@ case "${1:-}" in
   *) echo "usage: .githooks/check push|merge" >&2; exit 2 ;;
 esac
 
+# `bun test` then rejects a committed `test.only`, which hides other tests.
+export CI=true
 # At most 4 threads, and no GPU.
 export CUDA_VISIBLE_DEVICES="" GOMAXPROCS=4 RAYON_NUM_THREADS=4 OMP_NUM_THREADS=4
 
