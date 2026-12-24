@@ -13,7 +13,7 @@ and manual jobs").
 The digest is a script, not an agent — fetch, hash, one model call, verify, write — so it cannot
 drift, half-finish, or decide to do something else. It processes both today and
 yesterday on each run, because an evening pass cannot see work that lands after
-it. The command is `llmos daily activity` (`cli/src/digest.ts`), run by Bun.
+it. The command is `llmos daily activity` (`blood/crates/llmos-workflows/lib/digest.blood`).
 
 The digest monitors every project whose landing note has `status: active` and
 whose folder name matches a repository of one of the GitHub owners in
@@ -71,11 +71,9 @@ Persistent=true
 WantedBy=timers.target
 ```
 
-`%h/.local/bin/llmos` is the link that the CLI install creates
-to `cli/bin/llmos.ts` in the installed copy of the tools. The script starts with
-`#!/usr/bin/env bun`, so the unit's `PATH` must find the mise-managed `bun`
-through the mise shims. Do not put `~/.bun/bin` on it when that folder
-holds an older standalone Bun: that Bun would run first.
+`%h/.local/bin/llmos` is the symlink that `scripts/install-native.sh` creates
+to the native binary under `~/.local/share/llmos/<version>/bin/llmos`. It
+needs no Bun or Node runtime; the unit's `PATH` only needs `gh` and `opencode`.
 
 Enable it with `systemctl --user enable --now llmos-daily-activity.timer`. Read
 failures with `journalctl --user -u llmos-daily-activity`. The job needs `gh`

@@ -36,16 +36,16 @@ same, with the socket path and which models are loaded.
   lock, checks whether a live service holds the socket, removes a socket file
   that no process listens on, and binds. The loser exits with code 0.
 - The start lock is an exclusive SQLite transaction on `service.lock.db` in
-  the state folder (`cli/src/lock.ts`, which the memory and sync locks use
-  too). The kernel gives it to one process at a time and drops it when that
-  process exits or crashes, so no process removes another's lock.
-  A starter that waits more than 5 s for the lock exits with an error.
+  the state folder (`blood/crates/llmos-core/src/lock.blood`, which the note
+  and sync locks use too). The kernel gives it to one process at a time and
+  drops it when that process exits or crashes, so no process removes another's
+  lock. A starter that waits more than 5 s for the lock exits with an error.
 - A stopping service removes the socket path only through `server.close()`,
   which unlinks it before the listen ends. A new service binds only after the
   old one stops listening, so a stopping service never removes a newer
   service's socket.
-- `just verify-llmos-service` model-checks these rules with Tear (the
-  `verify-llmos-service` skill).
+- `just blood-test` model-checks these rules with `pkg/verify` and `SimFs` in
+  `blood/crates/llmos-service/`.
 - `LLMOS_SERVICE=off` stops every client from using or starting the service.
 - Stop a service with SIGTERM to the pid that `llmos service status` prints.
 

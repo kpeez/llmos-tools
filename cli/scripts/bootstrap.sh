@@ -25,26 +25,23 @@ plugin="llmos@llmos-tools"
 
 step() { printf '\n== %s\n' "$1"; }
 
-if ! command -v bun >/dev/null 2>&1; then
-  echo "bun is not on PATH. Install it, open a new shell, and run this again:" >&2
-  echo "  curl -fsSL https://bun.sh/install | bash" >&2
+if ! command -v jq >/dev/null 2>&1; then
+  echo "jq is not on PATH. Install jq, open a new shell, and run this again." >&2
   exit 1
 fi
 
-# Exit 0 when the JSON on stdin passes the check, a JavaScript expression of
-# `data`.
+# Exit 0 when the JSON on stdin satisfies the jq filter.
 json_has() {
-  bun -e 'const data = JSON.parse(await Bun.stdin.text()); process.exit(eval(process.argv.at(-1)) ? 0 : 1);' \
-    "$1" 2>/dev/null
+  jq -e "$1" >/dev/null 2>&1
 }
 
 step "Install the llmOS CLI"
-sh "$tools/scripts/install-native.sh"
+bash "$tools/scripts/install-native.sh"
 
 step "Set the vault root"
 if [ -n "${LLMOS_ROOT:-}" ]; then
   echo "LLMOS_ROOT is set ($LLMOS_ROOT) and wins over the config file; no change."
-elif [ -f "$config" ] && json_has '"vault_root" in data' <"$config"; then
+elif [ -f "$config" ] && json_has 'has("vault_root")' <"$config"; then
   echo "$config already sets vault_root; no change:"
   cat "$config"
 elif [ -n "$vault" ]; then
@@ -56,12 +53,12 @@ fi
 
 if command -v claude >/dev/null 2>&1; then
   step "Install the plugin for Claude Code"
-  if claude plugin marketplace list --json | json_has 'data.some((m) => m.name === "llmos-tools")'; then
+  if claude plugin marketplace list --json | json_has 'any(.[]; .name == "llmos-tools")'; then
     echo "marketplace llmos-tools is already registered; no change."
   else
     claude plugin marketplace add "$checkout"
   fi
-  if claude plugin list --json | json_has "data.some((p) => p.id === \"$plugin\")"; then
+  if claude plugin list --json | json_has "any(.[]; .id == \"$plugin\")"; then
     echo "$plugin is already installed; no change."
   else
     claude plugin install "$plugin"
@@ -70,13 +67,13 @@ fi
 
 if command -v codex >/dev/null 2>&1; then
   step "Install the plugin for Codex"
-  if codex plugin marketplace list --json | json_has 'data.marketplaces.some((m) => m.name === "llmos-tools")'; then
+  if codex plugin marketplace list --json | json_has 'any(.marketplaces[]; .name == "llmos-tools")'; then
     echo "marketplace llmos-tools is already registered; no change."
   else
     codex plugin marketplace add "$checkout"
   fi
   if codex plugin list --marketplace llmos-tools --json |
-    json_has "data.installed.some((p) => p.pluginId === \"$plugin\")"; then
+    json_has "any(.installed[]; .pluginId == \"$plugin\")"; then
     echo "$plugin is already installed; no change."
   else
     codex plugin add "$plugin"

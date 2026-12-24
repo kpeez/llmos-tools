@@ -8,34 +8,36 @@ description: Set up and verify llmOS access, agent-plugin activation, and hook c
 Use this workflow on macOS or Linux, the supported llmOS desktop environments.
 The doctor detects the OS and prints platform-specific repairs.
 
-The `llmos` command (with the subcommands `doctor`, `audit`, and
-`daily activity`) and `qmd` come from the llmOS CLI, a TypeScript program run by Bun. Below,
-`<llmos-plugin-root>` means the directory two levels above this `SKILL.md`.
-The host needs `bun` on `PATH`.
+The `llmos` command (with all CLI verbs, hooks, the Unix-socket service daemon,
+and the MCP server) is a single native Blood binary with zero Bun dependency.
+Below, `<llmos-plugin-root>` means the directory two levels above this
+`SKILL.md`.
 
 On a new host with a checkout of the repository,
-`<checkout>/cli/scripts/bootstrap.sh <vault root>` does the install, the vault root, the
-plugin install for each agent on `PATH`, and the first doctor run. Then
-continue at the workflow below.
+`<checkout>/cli/scripts/bootstrap.sh <vault root>` installs the native binary,
+sets the vault root, installs the plugin for each agent on `PATH`, and runs the
+first doctor check. Then continue at the workflow below.
 
-Install or update the CLI from the plugin root:
+Install or update the native CLI binary from a release tarball (or GitHub
+Releases):
 
 ```sh
-bun "<llmos-plugin-root>/cli/scripts/install.ts"
+bash "<llmos-plugin-root>/scripts/install-native.sh"
 ```
 
-The script copies the plugin root to `~/.local/share/llmos/<version>/`, runs
-`bun install --frozen-lockfile --production` there, and links `llmos` and
-`qmd` into `~/.local/bin/`. As its last step it points `~/.local/share/llmos/current` at
-that folder. It never changes the plugin folder or a plugin cache. It
-replaces a `~/.local/bin` entry or `current` only when that entry links to an
-earlier install; any other entry stops it before anything changes. `~/.local/bin`
-must be on `PATH`.
+The script verifies the archive's SHA-256 against `SHA256SUMS.txt`, extracts
+`bin/llmos` and its bundled `libllama`/`libggml*` libraries into
+`~/.local/share/llmos/<version>/bin/`, smoke-tests `--help` and `--version`,
+and atomically links `~/.local/bin/llmos` and `~/.local/share/llmos/current`.
+It never changes the plugin folder or a plugin cache. It replaces a
+`~/.local/bin/llmos` entry or `current` only when that entry links inside
+`~/.local/share/llmos/`; any other entry stops it before anything changes.
+`~/.local/bin` must be on `PATH`.
 
-The `qmd` it links is the qmd version the CLI imports. Keep it the only
-`qmd` on `PATH`: two versions would write the same `~/.cache/qmd` index. If
-the doctor finds another one (for example a global `mise` install of
-`npm:@tobilu/qmd`), get the user's approval before removing it.
+`llmos search`, `llmos reindex`, and `llmos service` access the `~/.cache/qmd`
+index natively via `llmos-qmd`. If a separate `qmd` CLI is also installed on
+`PATH`, confirm it shares the same index cleanly or get the user's approval
+before removing a conflicting install.
 
 Run the doctor before changing anything else:
 
@@ -102,23 +104,22 @@ Advanced → Command line interface).
   and the session D-Bus address are set; otherwise the CLI cannot reach the
   running app.
 
-## Hooks need `bun` on the hook `PATH`
+## Hooks need `llmos` installed and reachable
 
-The plugin hooks run `bun "$CLAUDE_PLUGIN_ROOT"/dist/pre-tool-use.js <event>` (for
-`pre-tool-use`) or `bun "$CLAUDE_PLUGIN_ROOT"/dist/hooks.js <event>` (for the other
-events). The
-harness, not your interactive shell, must find `bun`: Claude Code runs hooks
-with its own environment, and Codex runs them through the login shell. When
-`bun` is missing, every hook fails without blocking anything, and the session
-gets no vault context, stamps, or guards. A `bun` on your shell `PATH` does
-not prove the hooks can see it; the heartbeat check below does.
+The plugin hooks run `sh "$CLAUDE_PLUGIN_ROOT"/hooks/run-hook.sh <event>`,
+which resolves the native `llmos` binary (`$LLMOS_HOOK_BIN`, `$LLMOS_BIN`,
+`$root/dist/bin/llmos`, `~/.local/bin/llmos`, or `PATH` `llmos`) and executes
+`llmos hook <event>` with zero Bun dependency. When no native `llmos` binary
+is installed, hooks fail open without blocking anything, and the session gets
+no vault context, stamps, or guards. The heartbeat check below confirms the
+harness can reach `llmos`.
 
 ## Verify the hooks: one fresh session per agent, then the doctor
 
 Every time the session-start hook runs, it records a heartbeat in
 `${XDG_STATE_HOME:-~/.local/state}/llmos/hooks.json`, keyed by agent
-(`claude`, `codex`, `agy`, `hermes`, `opencode`): the time, the Bun version, the SHA-256 of the hook
-bundle that ran, and the plugin root. `llmos doctor` finds the installed
+(`claude`, `codex`, `agy`, `hermes`, `opencode`): the time, the runtime version,
+the binary fingerprint, and the plugin root. `llmos doctor` finds the installed
 plugin for each agent (Claude's `~/.claude/plugins/installed_plugins.json`, or
 the claude.ai account sync's `~/.claude/plugins/synced/<bucket>/` folder,
 Codex's `[plugins."llmos@llmos-tools"]` in `~/.codex/config.toml` and its
@@ -126,11 +127,11 @@ plugin cache, Antigravity's `~/.gemini/config/plugins/llmos`, Hermes Agent's
 `~/.hermes/plugins/llmos` link, OpenCode's `~/.config/opencode/plugins/llmos.ts`) and checks the heartbeat against it:
 
 - `PASS hooks-<agent>`: the installed hooks have run.
-- `FAIL hooks-<agent>`: no heartbeat, or the last one ran another bundle than
+- `FAIL hooks-<agent>`: no heartbeat, or the last one ran another binary than
   the installed one. Either no session started since the plugin was
-  installed or updated, or the hooks cannot run: `bun` is not on the hook
-  `PATH`, or (Codex) the hooks are not trusted. The `REPAIR` line names
-  which.
+  installed or updated, or the hooks cannot run: `llmos` is not installed at
+  `~/.local/bin/llmos` / on the hook `PATH`, or (Codex) the hooks are not
+  trusted. The `REPAIR` line names which.
 - `WARN hooks-<agent>`: the heartbeat is more than 7 days old.
 - `NOTE hooks-<agent>`: the plugin is not installed for that agent.
 
@@ -178,14 +179,14 @@ claude -p "Do not use any tools. Did you receive a startup message mentioning 'l
 ## Verify the MCP server in a session
 
 The plugin declares an MCP server named `llmos` (`.mcp.json` for Claude Code,
-`.codex-mcp.json` for Codex). It needs `bun` on the `PATH` the agent gives
-its MCP servers and the CLI install. Without the install it offers only a
-`setup` tool, which means: run `cli/scripts/install.ts`, then start a new
-session. In Claude Code, `/mcp` lists the server as `plugin:llmos:llmos`; in
-Codex, `/mcp` lists `llmos`. Codex runs the read tools without a prompt and
-asks before each write tool (`daily_append_thought`, `file_inbox`,
-`set_property`); a user entry for that server in `config.toml` replaces those
-settings.
+`.codex-mcp.json` for Codex, `mcp_config.json` for Antigravity), routed through
+the pure POSIX `hooks/run-mcp.sh` wrapper to `llmos mcp` with zero Bun
+dependency. Without the native binary installed it serves only a `setup` tool,
+which means: run `scripts/install-native.sh`, then start a new session. In
+Claude Code, `/mcp` lists the server as `plugin:llmos:llmos`; in Codex, `/mcp`
+lists `llmos`. Codex runs the read tools without a prompt and asks before each
+write tool (`daily_append_thought`, `file_inbox`, `set_property`); a user entry
+for that server in `config.toml` replaces those settings.
 
 ## Hermes Agent
 
@@ -193,9 +194,9 @@ Hermes Agent has no plugin marketplace for llmOS. Wire it by hand, once in
 the default profile (`~/.hermes`) and once in each profile under
 `~/.hermes/profiles/`; each profile has its own `config.yaml`, `SOUL.md`, and
 `plugins/` folder. Edit `config.yaml` as text and keep its comments. Hermes
-runs the installed copy at `~/.local/share/llmos/current/` (made by
-`install.ts`, above), never a checkout. A checkout changes with its branch and
-its uncommitted files.
+runs the installed binary at `~/.local/bin/llmos` and plugin copy under
+`~/.local/share/llmos/current/` (made by `install-native.sh`, above), never a
+checkout. A checkout changes with its branch and its uncommitted files.
 
 - MCP: add `llmos` under `mcp_servers` with `command:
   ~/.local/bin/llmos` (written out in full) and `args: [mcp]`. Hermes
@@ -214,8 +215,8 @@ its uncommitted files.
   keeps the plugins it loaded at startup. `plugins enable` does nothing for
   a plugin that is already enabled, so after you repoint a link, run
   `hermes gateway restart`. It refuses while a session or delegation is
-  running. `install.ts` moves `current`, so an install updates Hermes after
-  a `hermes gateway restart`.
+  running. `install-native.sh` moves `current`, so an install updates Hermes
+  after a `hermes gateway restart`.
 - Memory: set `memory.provider: llmos` (`hermes -p <profile> config set
   memory.provider llmos`). The adapter plugin registers the provider, so the
   plugin link above is all it needs. It delegates to `repisodic`, puts the
@@ -226,8 +227,9 @@ its uncommitted files.
   working memory lives in `repisodic`. Copy the vault paragraphs of the default
   profile's `SOUL.md`, and keep the words "llmOS vault": the doctor looks for them.
 
-The adapter (`hermes/__init__.py`) runs `dist/pre-tool-use.js` or
-`dist/hooks.js` for each Hermes hook; [hooks.md](../../docs/hooks.md) lists the mapping. The doctor
+The adapter (`hermes/__init__.py`) runs `llmos hook <event>` for each Hermes
+hook with zero Bun dependency; [hooks.md](../../docs/hooks.md) lists the
+mapping. The doctor
 checks `hooks-hermes` when `~/.hermes/plugins/llmos` exists, and fails it
 when that link points at a folder that is gone. Once any profile
 links the plugin, it also checks each profile (`hermes-profile-<name>`) and names
@@ -241,27 +243,24 @@ Hermes session (`hermes chat --oneshot -Q -q ok`) to record its heartbeat.
 
 OpenCode 2 has no plugin marketplace for llmOS. It gets the llmOS skills
 from your own skill bridge, so this section adds the hooks and the MCP server.
-Both run the installed copy at `~/.local/share/llmos/current/` (made by
-`install.ts`, above), never a checkout.
+Both run the installed binary at `~/.local/bin/llmos` (made by
+`install-native.sh`, above), never a checkout.
 
 - Hooks: copy the adapter into OpenCode's global plugin folder as a real file.
   OpenCode skips a plugin file that is a symbolic link, so `ln -s` does not
-  work. Run the copy again after each `install.ts` run that changes
-  `opencode/llmos.ts`:
-  `cp ~/.local/share/llmos/current/opencode/llmos.ts ~/.config/opencode/plugins/llmos.ts`
+  work. Run the copy again after each release that changes `opencode/llmos.ts`:
+  `cp <checkout>/opencode/llmos.ts ~/.config/opencode/plugins/llmos.ts`
   (use `$XDG_CONFIG_HOME/opencode` when that is set).
-- MCP: `opencode mcp add llmos --global -- bun --no-install --no-env-file
-  --config=/dev/null ~/.local/share/llmos/current/dist/mcp.js` (the path
+- MCP: `opencode mcp add llmos --global -- ~/.local/bin/llmos mcp` (the path
   written out in full). The command keeps the comments and the other settings
   of your OpenCode config. Check with `opencode mcp list`. The server needs
-  `llmos` in `~/.local/bin` (`install.ts` links it).
+  `llmos` in `~/.local/bin` (`install-native.sh` links it).
 - Verify: start a new OpenCode session, then run `llmos doctor`. It checks
   `hooks-opencode` when `~/.config/opencode/plugins/llmos.ts` exists.
 
-The adapter (`opencode/llmos.ts`) runs `dist/pre-tool-use.js` and
-`dist/hooks.js` for each OpenCode hook; [hooks.md](../../docs/hooks.md) lists
-the mapping. The hooks need `bun`: the adapter looks on `PATH`, then in the
-mise shims and `~/.bun/bin`.
+The adapter (`opencode/llmos.ts`) runs `llmos hook <event>` for each OpenCode
+hook with zero Bun dependency; [hooks.md](../../docs/hooks.md) lists the
+mapping.
 
 ## Activate and verify each agent and host
 

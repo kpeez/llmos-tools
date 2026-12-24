@@ -35,8 +35,11 @@ blood-test: blood-version
 
 # Build the release native `llmos` binary into OUT (default: ../artifacts/bin/llmos).
 blood-build out="../artifacts/bin/llmos": blood-version
+    #!/bin/sh
+    set -eu
     mkdir -p "$(dirname "{{out}}")"
-    cd ../blood && blood build llmos_cli.main --release -o "$(cd .. && pwd)/{{out}}"
+    out_abs="$(cd "$(dirname "{{out}}")" && pwd)/$(basename "{{out}}")"
+    cd ../blood && blood build llmos_cli.main --release -o "$out_abs"
 
 # End-to-end release tarball build (--verify) and SHA-256 installer tests.
 packaging-test: blood-version

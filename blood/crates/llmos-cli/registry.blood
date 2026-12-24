@@ -343,7 +343,7 @@ pub fn commands() -> Vec<CommandSpec> {
         CommandSpec {
             name: "mcp"
             summary: "Serve the llmOS vault tools to an agent over MCP on stdin and stdout."
-            description: "Use when an agent harness starts the llmOS MCP server -- the plugin's\n`.mcp.json` starts it in every session through `dist/mcp.js`. Read tools:\nread, neighbors, subgraph, check, health, search. Write tools:\ndaily_append_thought, file_inbox, set_property; each stamps `updated` on\nthe notes it changes. It serves only the llmOS vault and its\n`llmos` qmd collection, and refuses any note whose real path is outside the\nvault. One vault model stays loaded (read again when a note file changes),\nand so do the search models after the first semantic search. Runs until\nstdin closes.\nDo NOT use when you want one answer in a shell -- run that verb instead."
+            description: "Use when an agent harness starts the llmOS MCP server -- the plugin's\n`.mcp.json` starts it in every session through `hooks/run-mcp.sh`. Read tools:\nread, neighbors, subgraph, check, health, search. Write tools:\ndaily_append_thought, file_inbox, set_property; each stamps `updated` on\nthe notes it changes. It serves only the llmOS vault and its\n`llmos` qmd collection, and refuses any note whose real path is outside the\nvault. One vault model stays loaded (read again when a note file changes),\nand so do the search models after the first semantic search. Runs until\nstdin closes.\nDo NOT use when you want one answer in a shell -- run that verb instead."
             arguments: []
             options: []
             example_output: "(MCP JSON-RPC messages on stdout until stdin closes)"
