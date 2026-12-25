@@ -878,7 +878,17 @@ pub layer LiveDoctorHost: DoctorHost needs {
     llmos_service.SvcSys,
 } {
     fn os_name() -> str {
-        std.sys.Env.var("LLMOS_DOCTOR_OS") ?? "Darwin"
+        if env_non_empty("LLMOS_DOCTOR_OS") is .Some(v) {
+            return v
+        }
+        let probe = host_run_probe("uname", ["-s"], 2)
+        if probe.exit_code == 0 {
+            let trimmed = probe.output.trim()
+            if !trimmed.is_empty() {
+                return trimmed
+            }
+        }
+        if (std.sys.Fs.exists("/proc/self") ?? false) { "Linux" } else { "Darwin" }
     }
     fn configured_root() -> Option<str> {
         host_configured_root()
