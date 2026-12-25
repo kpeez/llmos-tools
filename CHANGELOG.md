@@ -7,6 +7,24 @@ Newest first. Versions are the `version` field shared by
 
 ## Unreleased
 
+## 2.17.2 — 2026-12-24
+
+- Fix `llmos_hooks.resolved_root()` to delegate to `llmos_core.root.absolute_vault_root()`
+  so hooks resolve `vault_root` from `~/.config/llmos/config.json` when
+  `LLMOS_ROOT` is unset, and switch `llmos_hooks` `is_dir`, `is_file`, and
+  `path_exists` to `stat_follow_os()` so symlinked `.agents/docs` directories
+  deliver project vault context.
+
+- Detect the host OS via `uname -s` in `llmos doctor` (`LiveDoctorHost.os_name`)
+  so Linux hosts print Linux Obsidian repair commands instead of macOS
+  `open -a Obsidian`.
+
+- Fix glibc `-std=c11` compilation of the three Blood FFI C shims
+  (`_XOPEN_SOURCE 700`), add a `ggml_backend_load_all_from_path()` fallback in
+  `llmos_llama.c`, bundle Linux dynamic `libggml-cpu*.so*` backends and
+  `sqlite-vec` `vec0` into release tarballs, and verify isolated Linux `dlopen`
+  plus compute backend discovery in `scripts/build-release.sh --verify`.
+
 ## 2.17.1 — 2026-12-24
 
 - Retire the legacy `@anomaly/tear` verification skills
