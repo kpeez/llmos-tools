@@ -526,6 +526,44 @@ const hooks: Feature = (state) => {
     session_id: "verify",
   });
   check(f, "session-start is silent outside the vault", outside.code === 0 && outside.out === "");
+  const cfgHome = join(state.scratch, "cfg-home");
+  mkdirSync(join(cfgHome, ".config", "llmos"), { recursive: true });
+  writeFileSync(
+    join(cfgHome, ".config", "llmos", "config.json"),
+    JSON.stringify({ vault_root: state.vault }),
+  );
+  const projDocs = join(state.vault, "projects", "demo");
+  mkdirSync(projDocs, { recursive: true });
+  const linkedRepo = join(state.scratch, "linked-repo");
+  mkdirSync(join(linkedRepo, ".agents"), { recursive: true });
+  symlinkSync(projDocs, join(linkedRepo, ".agents", "docs"));
+  const cfgEnv: Record<string, string> = {
+    ...Object.fromEntries(Object.entries(childEnv(state)).filter(([k]) => k !== "LLMOS_ROOT")),
+    HOME: cfgHome,
+    CLAUDECODE: "1",
+  };
+  const fromCfg = record(state, f, "session-start-config-json", hookArgv("session-start"), {
+    stdin: JSON.stringify({ cwd: state.vault, session_id: "verify-cfg" }),
+    cwd: state.scratch,
+    env: cfgEnv,
+  });
+  check(
+    f,
+    "session-start reads vault_root from config.json when LLMOS_ROOT is unset",
+    fromCfg.code === 0 && fromCfg.out.includes(`llmOS root: ${state.vault}`),
+  );
+  const fromLink = record(state, f, "session-start-linked-docs", hookArgv("session-start"), {
+    stdin: JSON.stringify({ cwd: linkedRepo, session_id: "verify-link" }),
+    cwd: state.scratch,
+    env: cfgEnv,
+  });
+  check(
+    f,
+    "session-start follows symlinked .agents/docs into the vault",
+    fromLink.code === 0 &&
+      fromLink.out.includes("This project session reaches llmOS through") &&
+      fromLink.out.includes(projDocs),
+  );
   const pre = run("pre-tool-use-read", "pre-tool-use", {
     tool_name: "Read",
     session_id: "verify",

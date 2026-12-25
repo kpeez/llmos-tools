@@ -20,6 +20,8 @@ Preconditions: launch and doctor passed. The harness sets `CLAUDECODE=1`, as Cla
 
 - **session-start.** `echo '{"cwd":"<vault>","session_id":"verify"}' | llmos hook session-start`. Exit 0. Stdout starts with `llmOS root: <vault>`.
 - **session-start outside.** The same with `cwd` outside the vault. Exit 0, no output.
+- **session-start via config.json.** With `LLMOS_ROOT` unset and `$HOME/.config/llmos/config.json` setting `vault_root`, `session-start` resolves the vault root and prints `llmOS root: <vault>`.
+- **session-start via symlinked `.agents/docs`.** From a repo containing `.agents/docs -> <vault>/projects/demo` (with `LLMOS_ROOT` unset), `session-start` prints `This project session reaches llmOS through ...`.
 - **pre-tool-use (Read).** Payload `{"tool_name":"Read","cwd":"<vault>","session_id":"verify","tool_input":{"file_path":"<vault>/notes/alpha.md"}}`. Stdout is JSON with `hookSpecificOutput.additionalContext` that says "Obsidian vault note".
 - **Bash raw mv.** Payload `{"tool_name":"Bash","cwd":"<vault>","tool_input":{"command":"mv <vault>/notes/alpha.md /tmp/x.md"}}` with event `pre-tool-use`, run with `llmos hook pre-tool-use`. Exit 2. Stderr names `obsidian-cli move`.
 - **Bash untargeted.** Command `obsidian-cli read`. Exit 2. Stderr names `file=`.

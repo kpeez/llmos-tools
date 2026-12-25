@@ -188,12 +188,12 @@ pub fn expand_user(path: str) -> str needs { std.sys.Env } {
 }
 
 pub fn is_dir(path: str) -> bool needs { std.sys.Fs } {
-    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return false }
     st.kind == .Dir
 }
 
 pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
-    let st = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return false }
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return false }
     st.kind == .File
 }
 
@@ -203,7 +203,7 @@ pub fn is_symlink(path: str) -> bool needs { std.sys.Fs } {
 }
 
 pub fn path_exists(path: str) -> bool needs { std.sys.Fs } {
-    (try std.sys.Fs.stat(path)).is_ok()
+    (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))).is_ok()
 }
 
 // Resolve symlinks and `..` one component at a time without calling realpath(3),
@@ -296,19 +296,10 @@ pub fn path_from(val: str, cwd: Option<str>) -> Option<str> needs { std.sys.Env,
 }
 
 pub fn resolved_root() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
-    let raw = std.sys.Env.var("LLMOS_ROOT") ?? ""
-    if raw.trim().is_empty() {
-        return .None
+    let abs = llmos_core.root.absolute_vault_root(llmos_core.root.RootOptions {}) catch {
+        llmos_core.root.VaultRootError { .. } => return .None,
     }
-    let exp = expand_user(raw)
-    if !exp.starts_with("/") {
-        return .None
-    }
-    let .Some(rp) = realpath_nofollow(exp) else { return .None }
-    if !is_dir(rp) || !is_dir(join_path(rp, ".obsidian")) || !is_file(join_path(rp, "AGENTS.md")) {
-        return .None
-    }
-    .Some(rp)
+    realpath_nofollow(abs)
 }
 
 pub fn json_quote(s: str) -> str {
